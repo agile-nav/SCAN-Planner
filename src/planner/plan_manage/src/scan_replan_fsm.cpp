@@ -2124,6 +2124,19 @@ namespace scan_planner
   {
     if (!msg)
       return;
+
+    // 【进程内终态】进入 error 后不再响应 pause/resume：
+    //   此时 FSM 已完全停手（execFSMCallback / checkCollisionCallback 都 early-return），
+    //   pause/resume 只会改 externally_stopped_、触发 callEmergencyStop 重建轨迹，
+    //   而"必须重启节点"的终态不该再被外部控制改动。
+    if (status_fatal_)
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                           "[fsm] event=mission_control_ignored reason=fatal cmd=%s",
+                           msg->data.c_str());
+      return;
+    }
+
     if (msg->data == "pause")
     {
       if (!externally_stopped_)
