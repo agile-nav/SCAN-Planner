@@ -335,7 +335,7 @@ namespace scan_planner
     std::string status_last_state_;
     // 当前状态从何时开始（用于 JSON 的 state_since_s；状态切换时更新）
     rclcpp::Time status_state_since_{0, 0, RCL_ROS_TIME};
-    // 任务序号：每次 armPlannerStatus() 开启一个新任务时 +1，用于关联事件与轨迹。
+    // 逻辑任务号：只有"新目标/新路径被真正接管"时 +1；pause→resume 同一任务不增加。
     uint64_t task_seq_{0};
     // 单发事件序号：每成功发布一次 failed / goal_reached +1，订阅端可据此去重/对齐。
     uint64_t event_seq_{0};
@@ -495,6 +495,9 @@ namespace scan_planner
     // 当前任务目标不再可信：置 target_valid=false 并清到达候选。
     //   新目标/重建任务开始时先调用，只有真正换算成功后才重新置 true。
     void invalidateTaskTarget();
+    // 开始一个“逻辑任务”：task_id 递增。只在新目标/新路径被真正接管时调用；
+    //   resume 继续原任务不调用。
+    void beginLogicalTask();
     // 任务边界：清 pause/门控期间的待应用目标/路径与 world 快照
     void clearResumeLatch();
     // 任务边界：清任务级目标状态（截断/降级标记 + 可达点缓存）

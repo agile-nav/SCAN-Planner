@@ -163,6 +163,9 @@ class ResumeProbe(Node):
     def problems(self):
         return [r for r in self.records if r[2].get("problem")]
 
+    def task_ids(self, states=("running", "stopped", "goal_reached", "failed")):
+        return [r[2].get("task_id") for r in self.records if r[1] in states]
+
 
 def wait_until(probe, pred, timeout, label):
     end = time.time() + timeout
@@ -212,9 +215,13 @@ def case1_normal_pause_resume(probe):
     probe.control("resume")
     got_running = wait_until(
         probe, lambda: probe.seq()[-1:] == ["running"], 10.0, "resume 后回到 running")
-    ok = got_stopped and got_running and probe.count("failed") == 0
+    ids = [i for i in probe.task_ids() if i is not None]
+    same_task = len(set(ids)) <= 1 if ids else True
+    ok = got_stopped and got_running and probe.count("failed") == 0 and same_task
     print(f"  状态序列: {' -> '.join(probe.seq())}")
-    print(f"  failed 次数: {probe.count('failed')}")
+    print(f"  failed 次数: {probe.count('failed')}  task_id: {ids}")
+    if not same_task:
+        print("  FAIL: pause→resume 是同一逻辑任务，task_id 不应变化")
     return ok
 
 
