@@ -407,6 +407,7 @@ namespace scan_planner
     {
       // 首个航点成就一个"新任务"：进入 running。
       //   后续航点由 EXEC_TRAJ 推进，不重复 arm（否则会清掉失败计数与退避）。
+      beginLogicalTask();
       armPlannerStatus();
       // 成功 → 切换到“生成新轨迹”状态
       changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
@@ -577,6 +578,9 @@ namespace scan_planner
       //   （重置已在 adjustGlobalTargetIfOccupied 之前按"是否新目标"做过）。
       if (!mission_goal_degraded_)
         mission_goal_pt_ = end_pt_;
+      // 新目标 → 新逻辑任务（重复收到同一目标不增加 task_id）
+      if (is_new_goal)
+        beginLogicalTask();
       // 新目标 → 运行状态置为 running
       armPlannerStatus();
 
@@ -784,6 +788,11 @@ namespace scan_planner
   {
     status_target_valid_ = false;
     resetArrivalCandidate();
+  }
+
+  void SCANReplanFSM::beginLogicalTask()
+  {
+    ++task_seq_;
   }
 
   // 清掉 pause/门控期间缓存的"待应用目标/路径"与 resume 用的 world 快照。
@@ -1109,7 +1118,10 @@ namespace scan_planner
     {
       status_goal_ref_ = waypoints.back();
       status_goal_valid_ = true;
-      // 新路径意味着新的任务目标：旧 target_valid 与旧到达候选必须先失效。
+      // 新路径意味着新的逻辑任务：即使本次重建暂时失败、后续重试成功，
+      //   task_id 也只在这里递增一次（重试时 status_new_goal 已为 false）。
+      beginLogicalTask();
+      // 旧 target_valid 与旧到达候选必须先失效。
       //   重复收到同一条路径不走这里，避免周期性重发把到达去抖反复清零。
       invalidateTaskTarget();
     }
@@ -1208,7 +1220,7 @@ namespace scan_planner
         resume_waypoints_.clear();
       }
 
-      // 目标变化 → 进入 running（重复路径不重置）
+      // 目标变化 → 进入 running（task_id 已在上面的 status_new_goal 分支递增）
       if (status_new_goal)
         armPlannerStatus();
 
@@ -1440,7 +1452,6 @@ namespace scan_planner
     consecutive_plan_fails_ = 0;
     status_have_goal_ = true;
     status_is_stop_ = false;
-    ++task_seq_;
     resetArrivalCandidate();
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     status_reason_ = ReplanFailure::NONE;
@@ -1531,6 +1542,8 @@ namespace scan_planner
       RCLCPP_INFO(node_->get_logger(),
                   "motion enabled: applying goal received while frozen (%.2f,%.2f,%.2f)",
                   resume_goal_pt_(0), resume_goal_pt_(1), resume_goal_pt_(2));
+      // 冻结期间缓存的新目标 = 新逻辑任务（即使首次重建失败、后续重试成功也不重复计数）
+      beginLogicalTask();
       resetPlanRetry();
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
@@ -2386,6 +2399,11 @@ namespace scan_planner
   {
     externally_stopped_ = false;
     status_is_stop_ = false;  // 恢复后重新判定是否到达
+    // 暂停期间缓存的新目标/新路径属于新逻辑任务；同一任务 resume 不增加 task_id。
+    //   路径分支由 pathCallback() 的 status_new_goal 负责计数，这里只处理"仅新目标"。
+    const bool pending_new_goal = pending_goal_ && !pending_path_;
+    if (pending_new_goal)
+      beginLogicalTask();
     // 若暂停前就在急停，恢复后重新开始计算急停超时（pause 时长不计入）。
     if (exec_state_ == EMERGENCY_STOP)
       emergency_stop_since_ = node_->now();
