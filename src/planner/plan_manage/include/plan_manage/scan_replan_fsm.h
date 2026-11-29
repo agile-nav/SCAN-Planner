@@ -456,6 +456,10 @@ namespace scan_planner
     //   ok=false 表示参考 TF 不可用（仅 mode3 且非 world 快照时会失败）。
     Eigen::Isometry3d effectiveReferenceTransform(bool &ok);
     // 监控参考 TF 的新鲜度与跳变；返回 true 表示当前应停止推进
+    // 复位参考 TF 的停机/跳变状态（任务边界：pause、任务终结）。
+    //   否则 reference_tf_stop_ 一旦置位就再也没有机会清除（清它的地方只有
+    //   EMERGENCY_STOP 的 TF_RECOVERED 分支），resume 后 TF 再丢也不会急停。
+    void resetReferenceTfStopState();
     bool monitorReferenceTransform();
     void finishProcess();
     // 发布机器人自身外形（前后两个圆柱），在 RViz 里看得到

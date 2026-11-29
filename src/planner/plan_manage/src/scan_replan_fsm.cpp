@@ -1997,7 +1997,9 @@ namespace scan_planner
     have_target_ = false;
     have_new_target_ = false;
     trigger_ = false;
-    have_last_reference_transform_ = false;
+    // 参考 TF 的停机/跳变状态属于"这一次执行"：暂停后轨迹已清，恢复会重建任务，
+    //   必须一起复位（见 resetReferenceTfStopState，含参考系跳变检测的基准）。
+    resetReferenceTfStopState();
     // 暂停时若正处于"等到达判定"，恢复后该标志会残留并让主循环每拍提前 return。
     //   resume 会重建任务；这里是"重新开始"，等待态必须一并清掉。
     close_to_goal_waiting_ = false;
@@ -2553,6 +2555,8 @@ namespace scan_planner
     //   否则下一次 pause→resume 会拿上一个已结束任务的目标把机器人重新拉起来。
     have_resume_goal_ = false;
     resume_waypoints_.clear();
+    // 任务终结 = 任务边界：TF 停机/跳变状态不能泄漏到下一个任务
+    resetReferenceTfStopState();
 
     if (isWaypointSequenceMode())
     {
@@ -4178,6 +4182,27 @@ namespace scan_planner
                            "Reference TF unavailable: %s", error.what());
       return false;
     }
+  }
+
+  // 复位参考 TF 的停机/跳变状态。
+  //   清它的地方只有 EMERGENCY_STOP 的 TF_RECOVERED 分支和 pathCallback 里
+  //   "跳变失败"的重建；resume 直接切到 GEN_NEW_TRAJ，永远不会再进那个分支，于是：
+  //     · reference_tf_stop_ 残留为 true → monitorReferenceTransform 的
+  //       "grace 到期 && !reference_tf_stop_" 条件永不成立，本任务后续 TF 丢失
+  //       不再急停，机器人会继续跑在失效的参考轨迹上；
+  //     · reference_tf_missing_since_ 残留 → 下次 TF 丢失时 grace 被当成已用尽，
+  //       第一拍缺失就急停。
+  //   任务边界（pause / 任务终结）必须把这一组状态整体清掉。
+  void SCANReplanFSM::resetReferenceTfStopState()
+  {
+    const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
+    reference_tf_stop_ = false;
+    reference_tf_jump_failed_ = false;
+    reference_jump_replan_ = false;
+    reference_tf_stop_since_ = zero;
+    reference_tf_missing_since_ = zero;
+    // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较
+    have_last_reference_transform_ = false;
   }
 
   // 监控参考坐标系：长时间拿不到就急停；若发生明显跳变（定位修正），
