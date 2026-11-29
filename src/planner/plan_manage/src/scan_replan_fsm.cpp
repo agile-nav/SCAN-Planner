@@ -1425,11 +1425,21 @@ namespace scan_planner
       resetPlanRetry();
       pathCallback(last_global_path_, /*is_resume=*/false);
       if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
+      {
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+      }
       else
+      {
+        // 这条路径暂时建不出可用轨迹：用户按了 START，任务仍然成立，
+        //   回 running 交给"重建重试"（与 resume 共用预算），不要静默丢弃。
         RCLCPP_WARN(node_->get_logger(),
-                    "motion enabled: that /global_path produced no usable global traj; "
-                    "waiting for a new one");
+                    "motion enabled: that /global_path produced no usable global traj yet; "
+                    "retrying rebuild while running");
+        changeFSMExecState(WAIT_TARGET, "MOTION_ENABLE_PENDING");
+        armPlannerStatus();
+        resume_rebuild_pending_ = true;
+        setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+      }
       return;
     }
 
@@ -1446,9 +1456,19 @@ namespace scan_planner
         armPlannerStatus();
       }
       else
+      {
+        // 目标暂时建不出来（例如目标点附近没有可站的位置）：任务仍然成立，
+        //   回 running 交给重建重试；原来只打一条 WARN 就 return，
+        //   pending_goal_ 再也不会被检查（只有 motion_enabled_ 跳变时才看它）——
+        //   用户按了 START、点了目标，结果目标被永久挂起、状态还是 idle。
         RCLCPP_WARN(node_->get_logger(),
-                    "motion enabled: cached goal produced no usable global traj; "
-                    "waiting for a new goal");
+                    "motion enabled: cached goal produced no usable global traj yet; "
+                    "retrying rebuild while running");
+        changeFSMExecState(WAIT_TARGET, "MOTION_ENABLE_PENDING");
+        armPlannerStatus();
+        resume_rebuild_pending_ = true;
+        setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+      }
       return;
     }
 
