@@ -2690,25 +2690,15 @@ namespace scan_planner
       // 【立即上报 failed】状态转移要求"立即上报"，不等下一拍。
       //   为什么不能只靠 updatePlannerStatus：本拍后续的检查（如新目标到达
       //   触发 armPlannerStatus）会清掉 status_task_failed_，导致这次失败被吞掉。
-      //   发完立即清标记：下一拍 status_have_goal_ 已是 false ⇒ 报 idle，
-      //   这正是"单发"语义，也避免 updatePlannerStatus 分支③重复发一次。
+      //   发出去之后才清标记：下一拍 status_have_goal_ 已是 false ⇒ 报 idle，
+      //   这正是"单发"语义；发不出去则保留标记，由下一拍的 Failed 分支补发。
       if (status_task_failed_)
       {
-        // 包 try/catch：本函数可能从"内存紧张"的上下文进入（例如急停收尾），
+        // 用 Safe 版：本函数可能从"内存紧张"的上下文进入（例如急停收尾），
         //   buildStatusJson 的字符串拼接在堆不足时会抛 bad_alloc。
-        //   上报失败不影响状态正确性——下一拍 updatePlannerStatus 还会补发（分支③）。
-        try
-        {
-          publishPlannerStatus("failed");
-        }
-        catch (const std::bad_alloc &)
-        {
-          RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                                "[fsm] event=status_publish_failed rid=%llu reason=bad_alloc "
-                                "detail=will_retry_next_tick",
-                                static_cast<unsigned long long>(replan_rid_));
-        }
-        status_task_failed_ = false;
+        //   若在这里抛出去，异常会打穿定时器回调、让整个节点退出。
+        if (publishPlannerStatusSafe("failed"))
+          status_task_failed_ = false;
       }
       // 非正常结束（卡死放弃 / 连续失败 / 急停退出）：请全局规划器从
       //   机器人当前位置重规划一条到原目标的路径，避免无限停在 WAIT_TARGET。
