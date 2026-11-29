@@ -95,6 +95,18 @@ inline TaskState computeTaskState(const TaskStatusInput &in)
   return in.arrival_debounce_done ? TaskState::GoalReached : TaskState::Running;
 }
 
+// "有问题但可自恢复"的判定：只用于 JSON 的 problem / problem_since_s 字段，
+//   **不参与**状态判定（能自恢复的故障不该升级成 failed/error）。任一成立即为 true：
+//     · 短周期规划失败计数非零；
+//     · 重试退避中（plan_retry_fails_ > 0，含 resume 重建重试）；
+//     · resume 后目标尚未重建出来、正在重试；
+//     · 处于急停。
+inline bool isRecoverableProblem(bool replan_fail_active, bool retry_active,
+                                 bool resume_rebuild_pending, bool emergency_stop)
+{
+  return replan_fail_active || retry_active || resume_rebuild_pending || emergency_stop;
+}
+
 // 是否需要发布：状态变化立即发；同状态只有非单发状态才按 1Hz 心跳重发。
 //   last_published 必须是"门控后实际发出去的名字"，否则会被误判成切换并刷屏。
 inline bool statusNeedsPublish(const std::string &name, const std::string &last_published,

@@ -107,6 +107,8 @@ namespace scan_planner
     close_to_goal_waiting_ = false;
     pending_goal_ = false;
     pending_path_ = false;
+    resume_rebuild_pending_ = false;
+    resume_rebuild_fails_ = 0;
     // 失败原因表预分配：enterFatalError() 是在 bad_alloc 的 catch 里调用的，
     //   那里不能再做新的堆分配（push_back 扩容）。
     status_reasons_.reserve(16);
@@ -748,6 +750,8 @@ namespace scan_planner
     resume_waypoints_.clear();
     pending_goal_ = false;
     pending_path_ = false;
+    resume_rebuild_pending_ = false;
+    resume_rebuild_fails_ = 0;
   }
 
   // 任务级目标状态（截断/降级标记 + 可达点缓存 + "上一次目标"）复位。
@@ -1376,6 +1380,8 @@ namespace scan_planner
     // 任务已正式接管：门控期间缓存的"待应用目标/路径"到此消费完毕
     pending_goal_ = false;
     pending_path_ = false;
+    resume_rebuild_pending_ = false;
+    resume_rebuild_fails_ = 0;
     // 外部停止期间不发 running（状态话题保持 stopped）
     if (!externally_stopped_)
       publishPlannerStatus("running");
@@ -1695,6 +1701,12 @@ namespace scan_planner
     in.reached = status_is_stop_;
     in.target_valid = status_target_valid_;
 
+    // "有问题但可自恢复"：只用于 JSON 的 problem / problem_since_s，不参与状态判定。
+    //   含 resume 重建重试——此时任务仍是 running，但上层应该能看出"它在重试"。
+    const bool problem = isRecoverableProblem(
+        replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
+        exec_state_ == EMERGENCY_STOP);
+
     // 到达判定只在"正常执行"这一层才需要算（其它分支用不到，也不该动计时器）：
     // 分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
     //   - 进入候选：距目标(2D) < status_goal_tol_ 且 速度 < status_speed_tol_
@@ -1735,9 +1747,6 @@ namespace scan_planner
         const bool arrived =
             (arrival_ref.head<2>() - odom_pos_.head<2>()).norm() < status_goal_tol_;
         const bool velocity_zero = speed_now < status_speed_tol_;
-        // problem 只用于诊断（JSON 的 problem / problem_since_s 字段），
-        // **不参与状态判定**：能自恢复的故障不该升级成 failed/error。
-        const bool problem = (replan_fail_count_ != 0) || (exec_state_ == EMERGENCY_STOP);
 
         if (arrived && velocity_zero)
         {
@@ -1763,6 +1772,21 @@ namespace scan_planner
           status_reason_ = ReplanFailure::NONE;
           status_reasons_.clear();
         }
+      }
+    }
+
+    // 非到达分支（resume 重试 / 目标未换算 / 暂停 / 无任务）同样要维护故障计时，
+    //   否则 problem_since_s 会恒为 0，上层无法据此判断"多久没恢复"。
+    if (!run_arrival_check)
+    {
+      if (problem && status_have_goal_)
+      {
+        if (status_problem_since_.nanoseconds() == 0)
+          status_problem_since_ = now;
+      }
+      else if (!problem)
+      {
+        status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
       }
     }
 
@@ -1899,8 +1923,9 @@ namespace scan_planner
     std::string inner = statusInnerState();
     // 故障持续时长（秒）：problem 由"有失败计数或处于急停"定义。
     //   上层可据此自行决定"多久不恢复该报警"——状态话题本身不做时间推断。
-    const bool problem =
-        (replan_fail_count_ != 0) || (exec_state_ == EMERGENCY_STOP);
+    const bool problem = isRecoverableProblem(
+        replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
+        exec_state_ == EMERGENCY_STOP);
     double problem_since_s = 0.0;
     if (problem && status_problem_since_.nanoseconds() != 0)
       problem_since_s = std::max(0.0, (node_->now() - status_problem_since_).seconds());
@@ -2098,7 +2123,9 @@ namespace scan_planner
     //   目标被截断时用 truncated_reachable_pt_（原目标不可达），
     //   否则用 mission_goal_pt_（降级后它已被改写成落点）。
     //   没有任务目标时必须清掉旧锁存，否则 resume 会把上一个已完成的任务重新拉起来。
-    if (status_have_goal_)
+    // 只有"目标真的换算到 world 系"过才锁存：mission_goal_pt_ 在 TF 从未就绪时
+    //   还是初值 (0,0,0)，锁存它会让 resume 把机器人往世界原点拉。
+    if (status_have_goal_ && status_target_valid_)
     {
       resume_goal_pt_ = (mission_goal_truncated_ && have_truncated_reachable_pt_)
                             ? truncated_reachable_pt_
@@ -2148,6 +2175,8 @@ namespace scan_planner
     // 参考 TF 的停机/跳变状态属于"这一次执行"：暂停后轨迹已清，恢复会重建任务，
     //   必须一起复位（见 resetReferenceTfStopState，含参考系跳变检测的基准）。
     resetReferenceTfStopState();
+    resume_rebuild_pending_ = false;
+    resume_rebuild_fails_ = 0;
     // 暂停时若正处于"等到达判定"，恢复后该标志会残留并让主循环每拍提前 return。
     //   resume 会重建任务；这里是"重新开始"，等待态必须一并清掉。
     close_to_goal_waiting_ = false;
@@ -2176,17 +2205,18 @@ namespace scan_planner
                 "External STOP: global/local trajectories cleared; local map kept");
   }
 
-  // 外部继续：按"可用性分级"重建，做到三个导航模式都能继续原任务。
+  // 外部继续：把任务从 stopped 放回 running。
   //
   //   前提：只有"确实处于停止中、且有任务"时才需要恢复。
-  //     无任务的 resume（例如 idle 下 pause 再 resume）是空操作，不应产生 failed。
-  //   第 1 级  参考 TF 可用 && 有缓存的外部路径（mode3）
-  //            → 重放 pathCallback：跟随最新定位修正，最准
-  //   第 2 级  参考 TF 不可用 && 有 world 系路径快照（mode3 兜底）
-  //            → 直接用快照拟合全局轨迹，不再需要 TF
-  //   第 3 级  有锁存的任务目标（mode1/2 主路径，也覆盖前两级都失败的情况）
-  //            → planGlobalTraj(当前位置 → 目标)
-  //   第 4 级  有任务却一级都恢复不出来 → 任务无法继续，按失败收尾（→ failed → idle）
+  //     无任务的 resume（例如 idle 下 pause 再 resume）是空操作，不应产生任何状态变化。
+  //   重建顺序（rebuildTaskTarget()，resume 与"resume 重试"共用）：
+  //     ① 参考 TF 可用 && 有缓存的外部路径（mode3）→ 重放 pathCallback，跟随最新定位修正
+  //     ② 参考 TF 不可用 && 有 world 系路径快照 → 直接用快照拟合全局轨迹，不再需要 TF
+  //     ③ 有锁存的任务目标（mode1/2 主路径，也覆盖前两级都失败的情况）
+  //   重建成功 → running（GEN_NEW_TRAJ）；
+  //   重建不出来 → 也回 running，只是带 resume_rebuild_pending_ 进入退避重试，
+  //     由 execFSMCallback 反复重建、预算（resume_rebuild_fails_）用尽后才 abandonMission 收尾。
+  //   —— resume 是"继续"动作，不是一次规划尝试，所以绝不在这里直接判 failed。
   void SCANReplanFSM::applyExternalResume()
   {
     externally_stopped_ = false;
@@ -2197,8 +2227,7 @@ namespace scan_planner
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
 
     // 【空操作判定】没有任务就没有"恢复"可言（idle 下 pause→resume）。
-    //   若继续往下走，会因四级全空而误判为"恢复失败"→ failed，
-    //   但此刻本就没有任务，不该上报失败。
+    //   若继续往下走，会因四级全空而误判为"恢复失败"，而此刻本就没有任务。
     if (!status_have_goal_)
     {
       // 但仍允许"pause 期间缓存了新目标"的情形恢复它（有锁存就继续尝试）。
@@ -2211,14 +2240,41 @@ namespace scan_planner
       }
     }
 
-    bool resumed = false;
+    // 【状态语义】resume 只负责把任务从 stopped 放回 running：
+    //   能重建出目标就继续执行；重建不出来**也不在这里判 failed**——resume 是"继续"
+    //   动作，不是一次规划尝试。失败必须由任务进行中的重试/看门狗来判
+    //   （见 execFSMCallback 的 resume 重建重试：有独立预算，用尽才 abandonMission）。
+    if (resumeAsArrivalIfAtGoal())
+    {
+      resume_rebuild_pending_ = false;
+      return;
+    }
+    if (rebuildTaskTarget())
+    {
+      resume_rebuild_pending_ = false;
+      changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
+      armPlannerStatus();  // 立即发 running
+      return;
+    }
 
-    // ---- 第 1 级：重放缓存的外部路径（mode3 需要参考 TF 可用）----
-    //   判据必须只看"这条缓存路径自己的坐标系能否换算"，不能看 global_frame_is_world_：
-    //   后者描述的是**当前 global_data_** 的坐标系（上次是否靠 world 快照恢复的），
-    //   而 last_global_path_ 永远是 msg->header.frame_id 下的路径，永远需要 TF。
-    //   混用会让 TF 明明不可用时也放行第 1 级，pathCallback 内部查 TF 失败后又会
-    //   清空 resume_waypoints_（它以为"路径换了"），把第 2 级的 world 快照兜底一并毁掉。
+    // 重建不出来但任务还在：回 running，带退避重试（预算 = max_consecutive_plan_fail）
+    changeFSMExecState(WAIT_TARGET, "RESUME_PENDING");
+    armPlannerStatus();             // 先清计数（重试预算起点）并立即发 running
+    resume_rebuild_pending_ = true; // armPlannerStatus 会清它，所以必须在后面置位
+    setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+    RCLCPP_WARN(node_->get_logger(),
+                "External RESUME: target not rebuilt yet; retrying in running "
+                "(rebuild attempts budget = %d)",
+                max_consecutive_plan_fail_);
+  }
+
+  // 重建本任务的全局参考轨迹（resume 首次尝试与"resume 重建重试"共用，保证判定一致）。
+  //   ① 重放缓存的外部 Path：判据只看"这条路径自己的坐标系能否换算"（它永远是参考系下的），
+  //      不能看 global_frame_is_world_（那描述的是当前 global_data_）；
+  //   ② world 系路径快照：不依赖 TF；
+  //   ③ 锁存的任务目标：mode1/2 的主路径，也覆盖前两级都失败的情况。
+  bool SCANReplanFSM::rebuildTaskTarget()
+  {
     bool ref_tf_ok = true;
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && last_global_path_)
     {
@@ -2234,75 +2290,57 @@ namespace scan_planner
       pathCallback(last_global_path_, /*is_resume=*/true);
       // 必须同时确认"参考轨迹可用"且"目标已换算到 world 系"，
       // 否则 getLocalTarget 会在 duration<=0 或 TF 不可用时退化。
-      resumed = have_target_ && hasUsableGlobalTraj() && status_target_valid_;
-      if (!resumed)
-        RCLCPP_WARN(node_->get_logger(),
-                    "External RESUME: cached /global_path produced no usable global traj; "
-                    "trying world-frame snapshot / latched goal");
+      if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
+        return true;
+      RCLCPP_WARN(node_->get_logger(),
+                  "External RESUME: cached /global_path produced no usable global traj; "
+                  "trying world-frame snapshot / latched goal");
     }
 
-    // ---- 第 2 级：world 系路径快照（不依赖 TF）----
-    if (!resumed && resume_waypoints_.size() >= 2)
+    if (resume_waypoints_.size() >= 2)
     {
       RCLCPP_INFO(node_->get_logger(),
                   "External RESUME: rebuilding from world-frame waypoint snapshot (%zu pts)",
                   resume_waypoints_.size());
-      resumed = planGlobalFromWorldWaypoints(resume_waypoints_);
+      if (planGlobalFromWorldWaypoints(resume_waypoints_))
+        return true;
     }
 
-    // ---- 第 3 级：锁存的任务目标 ----
-    if (!resumed && have_resume_goal_)
+    if (have_resume_goal_)
     {
-      // 【已在目标点】暂停时机器人可能就停在目标容差内（到达判定还没去抖完就收到
-      //   pause，或暂停期间被推到目标点）。此时不能再去造"零长度全局轨迹"：
-      //   dist≈0 时多项式时长≈0 → hasUsableGlobalTraj() 为假 → 会被误判成
-      //   "恢复失败"并上报 failed。按"已到达"处理：进入等到达判定的分支，
-      //   由 updatePlannerStatus 正常发 goal_reached 后收尾（同样有超时兜底）。
-      if ((resume_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() < status_goal_tol_)
-      {
-        RCLCPP_INFO(node_->get_logger(),
-                    "External RESUME: already within %.2fm of the goal; finishing as arrival",
-                    status_goal_tol_);
-        mission_goal_pt_ = resume_goal_pt_;
-        // 不动 status_goal_ref_/status_goal_valid_：这两个字段在 mode3 下是参考系口径，
-        //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较；任务马上收尾，
-        //   交给 abandonMission 统一清掉即可。
-        status_target_valid_ = true;
-        status_is_stop_ = false;
-        changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
-        // armPlannerStatus 会清 close_to_goal_waiting_，因此必须在它之后置位
-        armPlannerStatus();
-        close_to_goal_waiting_ = true;
-        close_to_goal_wait_since_ = node_->now();
-        return;
-      }
       RCLCPP_INFO(node_->get_logger(),
                   "External RESUME: rebuilding to latched goal (%.2f,%.2f,%.2f)",
                   resume_goal_pt_(0), resume_goal_pt_(1), resume_goal_pt_(2));
-      resumed = planGlobalFromWorldGoal(resume_goal_pt_);
+      if (planGlobalFromWorldGoal(resume_goal_pt_))
+        return true;
     }
+    return false;
+  }
 
-    // ---- 第 4 级：恢复不出任何目标 ----
-    if (!resumed)
-    {
-      // 【语义】能进入 stopped 的前提是 status_have_goal_ == true（确有任务在跑），
-      //   所以"恢复不出目标"不是"任务不存在"，而是"这个任务无法继续" → 任务失败。
-      //   stopped 直接回 idle 是错的：idle 的语义是"没有任务"，与 stopped 的前提矛盾。
-      //   正确路径：stopped --resume--> 恢复失败 --> failed --> idle（单发回落）。
-      //   走 abandonMission 保证与其它失败出口同一套判定（status_task_failed_=true、
-      //   立即发布 failed、请求全局重规划），而不是在这里手写一份。
-      RCLCPP_WARN(node_->get_logger(),
-                  "External RESUME: cannot rebuild the task target; task failed");
-      setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
-      // 先清暂停标志：abandonMission 内的"收尾停车"与状态发布不应再被 stopped 门控住。
-      externally_stopped_ = false;
-      abandonMission("RESUME_FAILED");
-      return;
-    }
-
-    changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
-    // 恢复成功：目标已就绪，立即进入 running（状态切换则立即上报）。
+  // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
+  //   dist≈0 时再造全局轨迹只会得到零时长轨迹（hasUsableGlobalTraj 为假），
+  //   那会被误判成"恢复失败"。
+  bool SCANReplanFSM::resumeAsArrivalIfAtGoal()
+  {
+    if (!have_resume_goal_)
+      return false;
+    if ((resume_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() >= status_goal_tol_)
+      return false;
+    RCLCPP_INFO(node_->get_logger(),
+                "External RESUME: already within %.2fm of the goal; finishing as arrival",
+                status_goal_tol_);
+    mission_goal_pt_ = resume_goal_pt_;
+    // 不动 status_goal_ref_/status_goal_valid_：那两个字段在 mode3 下是参考系口径，
+    //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较；任务马上收尾，
+    //   交给 abandonMission 统一清掉即可。
+    status_target_valid_ = true;
+    status_is_stop_ = false;
+    changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
+    // armPlannerStatus 会清 close_to_goal_waiting_，因此必须在它之后置位
     armPlannerStatus();
+    close_to_goal_waiting_ = true;
+    close_to_goal_wait_since_ = node_->now();
+    return true;
   }
 
   // 用 world 系航点直接拟合全局参考轨迹（resume 第 2 级）。
@@ -2962,6 +3000,76 @@ namespace scan_planner
     // 【V14】监控结果不能用来"冻结整个 FSM"：monitorReferenceTransform() 自己会在
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
+
+    // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
+    //   按重试退避（planAttemptAllowed）反复重建，成功即接回任务。
+    //   这样 failed 的判定点在"任务进行中"，而不是 resume 那一瞬间；
+    //   TF 恢复、瞬时故障消失后任务能自己接上（而不是空跑 N 次然后判死）。
+    //
+    //   预算用 resume_rebuild_fails_（上限复用 max_consecutive_plan_fail_），
+    //   与 consecutive_plan_fails_ 分开：这些"重建"不是一次规划尝试，
+    //   混进"连续规划失败"会污染统计，也会让 finishProcess 的兜底提前误触发。
+    if (resume_rebuild_pending_)
+    {
+      if (have_target_)
+      {
+        // 别的路径（例如暂停期间收到的新路径被 pending_path 应用）已经把任务重建好了
+        resume_rebuild_pending_ = false;
+        resume_rebuild_fails_ = 0;
+      }
+      else
+      {
+        // 【先判预算】重建失败到上限 → 任务确实无法继续，走统一收尾（单发 failed）
+        if (max_consecutive_plan_fail_ > 0 &&
+            resume_rebuild_fails_ >= max_consecutive_plan_fail_)
+        {
+          RCLCPP_ERROR(node_->get_logger(),
+                       "[fsm] event=resume_rebuild_exhausted rid=%llu fails=%d",
+                       static_cast<unsigned long long>(replan_rid_), resume_rebuild_fails_);
+          setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+          abandonMission("RESUME_FAILED");
+          return;
+        }
+
+        if (planAttemptAllowed())
+        {
+          notePlanAttempt();
+          if (resumeAsArrivalIfAtGoal())
+          {
+            resume_rebuild_pending_ = false;
+            resume_rebuild_fails_ = 0;
+            resetPlanRetry();
+            status_reason_ = ReplanFailure::NONE;
+            status_reasons_.clear();
+            return;
+          }
+          if (rebuildTaskTarget())
+          {
+            const int tries = resume_rebuild_fails_;
+            resume_rebuild_pending_ = false;
+            resume_rebuild_fails_ = 0;
+            resetPlanRetry();
+            status_reason_ = ReplanFailure::NONE;
+            status_reasons_.clear();
+            changeFSMExecState(GEN_NEW_TRAJ, "RESUME_REBUILT");
+            RCLCPP_INFO(node_->get_logger(),
+                        "[fsm] event=resume_rebuilt rid=%llu retried=%d",
+                        static_cast<unsigned long long>(replan_rid_), tries);
+            return;
+          }
+          // 这一轮没成功：只推进"重建重试"的退避与预算，不碰规划失败计数
+          ++resume_rebuild_fails_;
+          plan_retry_fails_ = std::min(plan_retry_fails_ + 1, 100);
+          setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                               "[fsm] event=resume_rebuild_retry rid=%llu fails=%d/%d",
+                               static_cast<unsigned long long>(replan_rid_),
+                               resume_rebuild_fails_, max_consecutive_plan_fail_);
+        }
+        // 还在退避或等待下一次重试：本拍不推进 FSM
+        return;
+      }
+    }
 
     // 【延迟应用】暂停/冻结期间收到的新路径，若恢复时参考 TF 还不回来（mode3），
     //   当时只能退回 world 快照 / 锁存目标；等 TF 恢复后在这里补应用一次。
@@ -4500,6 +4608,21 @@ namespace scan_planner
     const double max_vel = planner_manager_->pp_.max_vel_;
     const double max_acc = planner_manager_->pp_.max_acc_;
     const double duration = planner_manager_->global_data_.global_duration_;
+
+    // 【护栏】没有可用的全局轨迹时不能往下算：duration<=0 时 projectOntoPath /
+    //   findForwardTarget 会退化成取 global_traj_.evaluate(0)，也就是**上一条**全局
+    //   轨迹的起点（这些路径只把 duration 清零，轨迹对象还在）。
+    //   那会让局部目标指向机身身后/远处的旧起点，规划"成功"后真的把机器人开回去，
+    //   而且失败计数一次都不涨。正常流程里 have_target_ 为真时 duration 必然 >0，
+    //   这里兜的是"全局轨迹退化/为空"的异常态：老老实实失败，交给重试链路。
+    if (duration <= 1e-3)
+    {
+      last_target_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[fsm] event=no_global_traj rid=%llu",
+                           static_cast<unsigned long long>(replan_rid_));
+      return false;
+    }
 
     // 【地图一致性】前视距离不能超过局部地图真正可信的范围。
     double horizon = planning_horizon_;
