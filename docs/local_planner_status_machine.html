@@ -59,23 +59,23 @@
     <h2>优先级（同一时刻只发一个值，从高到低）</h2>
     <div class="prio">
       <span class="pill"><i>1</i>error</span>
-      <span class="pill"><i>2</i>stopped</span>
-      <span class="pill"><i>3</i>failed</span>
+      <span class="pill"><i>2</i>failed</span>
+      <span class="pill"><i>3</i>stopped</span>
       <span class="pill"><i>4</i>idle</span>
       <span class="pill"><i>5</i>goal_reached</span>
       <span class="pill"><i>6</i>running</span>
     </div>
     <div class="note" style="margin-top:10px">
-      <code>updatePlannerStatus()</code> 的<b>实际判定顺序</b>（逐条 <code>if / else if</code>，命中即定值）：
+      判定已收敛到纯函数 <code>task_status.h :: computeTaskState()</code>（有单测），命中即定值：
       <ol style="margin:6px 0 0;padding-left:22px">
-        <li><code>status_fatal_</code> → <b>error</b>（终态，可覆盖任意状态，含 stopped）</li>
-        <li><code>externally_stopped_ &amp;&amp; status_have_goal_</code> → <b>stopped</b></li>
-        <li><code>externally_stopped_</code>（无任务）→ <b>idle</b>（不产生 stopped）</li>
-        <li><code>status_task_failed_</code> → <b>failed</b>（单发；必须排在 idle 之前，否则会被 idle 吃掉）</li>
-        <li><code>!status_have_goal_</code> → <b>idle</b></li>
-        <li><code>status_is_stop_</code> → <b>idle</b>（goal_reached 之后）</li>
-        <li><code>!status_target_valid_</code> → <b>running</b>（mode3 目标尚未换算）</li>
-        <li>否则进入<b>到达判定</b>：保持 <b>running</b> / 满足条件时 <b>goal_reached</b></li>
+        <li><code>fatal</code> → <b>error</b>（终态，可覆盖任意状态，含 stopped）</li>
+        <li><code>task_failed</code> → <b>failed</b>（单发；<b>必须</b>排在稳定态之前——failed 一定
+          <code>!has_task</code>，与 stopped 互斥；排在"无任务 pause→idle"之后会被吞成 idle）</li>
+        <li><code>externally_stopped &amp;&amp; has_task</code> → <b>stopped</b>；无任务 → <b>idle</b>（不产生 stopped）</li>
+        <li><code>!has_task</code> → <b>idle</b></li>
+        <li><code>reached</code> → <b>idle</b>（goal_reached 之后）</li>
+        <li><code>!target_valid</code> → <b>running</b>（mode3 目标尚未换算）</li>
+        <li>否则进入<b>到达判定</b>：保持 <b>running</b> / 去抖满时 <b>goal_reached</b></li>
       </ol>
     </div>
   </div>
@@ -295,7 +295,7 @@
             <ul style="margin-top:4px">
               <li><code>CONSECUTIVE_FAIL_LIMIT</code>：连续失败 ≥ <code>max_consecutive_plan_fail</code>(30)，只认真实进展才清零</li>
               <li><code>STUCK_GIVEUP</code>：卡住 + 重试(<code>max_stuck_retry</code>)与后撤(<code>max_escape_total</code>)全用尽；
-                或 close_to_goal 等待超 <code>finish_timeout_extra</code>(30s)</li>
+                或 close_to_goal 等待超 <code>close_to_goal_wait_timeout</code>(默认 5s)</li>
               <li><code>EMERGENCY_EXIT</code>：急停后无法自动恢复（<code>need_hover_stop_</code> 且已停稳）</li>
             </ul>
           </td>
@@ -339,6 +339,9 @@
         <tr><td><code>last_reason</code></td><td>string</td><td>最近一次失败原因（<code>ReplanFailure</code> 字符串）</td></tr>
         <tr><td><code>degrade</code> / <code>backup</code></td><td>int</td><td>目标降级次数 / 脱困后撤次数</td></tr>
         <tr><td><code>plan_ms_last</code></td><td>number</td><td>上次规划耗时（毫秒）</td></tr>
+        <tr><td><code>fail_events</code> / <code>reached_events</code></td><td>int</td><td>节点启动以来 failed / goal_reached 的次数。<b>粘性记录</b>：单发事件漏掉一帧后仍可追溯</td></tr>
+        <tr><td><code>last_fail_reason</code></td><td>string</td><td>最近一次失败终结的具体原因（<code>ReplanFailure</code> 字符串）；无失败时为空串</td></tr>
+        <tr><td><code>last_fail_age_s</code> / <code>last_reached_age_s</code></td><td>number</td><td>距最近一次 failed / goal_reached 的秒数；从未发生为 0</td></tr>
         <tr><td><code>inner</code></td><td>string</td><td>"若没有门控本该是什么状态"（只看稳定态：<code>idle</code>/<code>running</code>/<code>error</code>）</td></tr>
       </tbody>
     </table>
@@ -389,11 +392,14 @@
   <div class="card">
     <h2>补充说明</h2>
     <ul class="note">
-      <li><b>只由事件迁移</b>：本状态机不做"持续 N 秒就判失败"这类时间推断。唯一的超时是 <code>close_to_goal</code> 等待超过 <code>finish_timeout_extra</code>——它只用于打破 FSM 停摆，结果仍按 <code>STUCK_GIVEUP</code>（任务失败）上报，而不是假报到达。</li>
+      <li><b>只由事件迁移</b>：本状态机不做"持续 N 秒就判失败"这类时间推断。唯一的超时是 <code>close_to_goal</code> 等待超过 <code>fsm.close_to_goal_wait_timeout</code>（默认 5.0s；与执行上限 <code>fsm.finish_timeout_extra</code> 是两个参数）——它只用于打破 FSM 停摆，结果仍按 <code>STUCK_GIVEUP</code>（任务失败）上报，而不是假报到达。</li>
       <li><b>单发语义</b>：<code>goal_reached</code> 与 <code>failed</code> 都只上报一帧，下一拍自动回落 <code>idle</code>。下游若只在"状态变化时"收消息，需要能处理这种瞬时值；<code>transient_local</code> 重连只会拿到最新的 <code>idle</code>。</li>
       <li><b>error 的边界</b>：唯一触发点是"连停车轨迹都分配失败"。这不是"某条轨迹算不出来"，而是堆已无最小可用块——继续规划 / 请求全局重规划只会再次 <code>bad_alloc</code>。因此进入后 FSM 与碰撞检查都停止，等待重启。</li>
       <li><b>error 无持久化</b>：<code>status_fatal_</code> 是普通成员变量，<code>init()</code> 里置 false；不存在"重启后还在 error"的情况，重启即 <code>idle</code>。</li>
-      <li><b>pause/resume 覆盖三个导航模式</b>：pause 时锁存任务目标（与到达判定同口径）；resume 按四级降级重建：① 重放外部 Path（TF 可用）→ ② world 系路径快照 → ③ 锁存目标 → ④ <b>都失败则任务失败</b>（<code>failed</code>，不是 <code>idle</code>）。无任务时的 resume 是空操作，不产生任何状态变化。</li>
+      <li><b>pause/resume 覆盖三个导航模式</b>：pause 时锁存任务目标（与到达判定同口径）；resume 按四级降级重建：① 重放外部 Path（TF 可用）→ ② world 系路径快照 → ③ 锁存目标 → ④ <b>都失败则任务失败</b>（<code>failed</code>，不是 <code>idle</code>）。无任务时的 resume 是空操作，不产生任何状态变化。
+      已在目标容差内 resume 时按"已到达"收尾；门控期间收到的新目标/新路径记为 pending（<code>pending_goal_</code> /
+      <code>pending_path_</code>），解冻或参考 TF 恢复后自动应用——不能用 <code>have_target_</code> 判断"有没有新目标"，
+      冻结期间旧任务还在。</li>
       <li><b>到达判定基准</b>：<code>mission_goal_pt_</code>（任务真实终点），目标被截断时用 <code>truncated_reachable_pt_</code>；滑动地图内判据带滞回（进入 0.20m / 退出 0.30m，速度进入 0.05 / 退出 0.10）。</li>
       <li><b>日志对照</b>：每次状态迁移打 <code>[fsm] event=state from=… to=… trigger=…</code>；失败收尾打 <code>event=mission_failed</code>，正常收尾打 <code>event=mission_done</code>。可用 <code>tools/log_query.py timeline run.log</code> 查看。</li>
     </ul>
