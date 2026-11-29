@@ -329,6 +329,15 @@ namespace scan_planner
     // 上一次发布的状态（用于状态切换时立即上报）
     std::string status_last_state_;
     // 本次 error 期间出现过的所有失败原因（去重、按首次出现顺序）
+    // ---------- 可观测性：单发事件的粘性记录 ----------
+    // failed / goal_reached 只发一帧（下拍回落 idle），晚订阅者或短暂断链会漏掉，
+    //   transient_local 也只保留最新那一帧。这里累计次数与最近一次的原因/时刻，
+    //   随 1Hz 心跳一直带在 JSON 里，便于事后归因。
+    int task_fail_events_{0};
+    int task_reached_events_{0};
+    std::string last_fail_reason_;
+    rclcpp::Time last_fail_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_reached_time_{0, 0, RCL_ROS_TIME};
     std::vector<ReplanFailure> status_reasons_;
     // 【进程内终态】状态不可信、必须重启节点才能恢复。
     //   只在"确定性证据"成立时置位：连最小分配（停车轨迹）都失败。
@@ -530,6 +539,8 @@ namespace scan_planner
     void logRunSummary(const char *event);
     // “如果没有门控，本该报什么状态”（只读、无副作用），供 JSON 的 inner 字段使用
     std::string statusInnerState() const;
+    // 距 stamp 过去的秒数；未置位（0）时返回 0
+    double ageSince(const rclcpp::Time &stamp) const;
     // 记录一次失败原因（设为当前原因，并累积到本次 error 的原因列表）
     void setStatusReason(ReplanFailure r);
     // 任务控制回调：pause / resume

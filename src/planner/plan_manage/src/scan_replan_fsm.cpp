@@ -110,6 +110,10 @@ namespace scan_planner
     // 失败原因表预分配：enterFatalError() 是在 bad_alloc 的 catch 里调用的，
     //   那里不能再做新的堆分配（push_back 扩容）。
     status_reasons_.reserve(16);
+    // 单发事件的粘性记录（累计值，节点生命周期内不清零）
+    task_fail_events_ = 0;
+    task_reached_events_ = 0;
+    last_fail_reason_.clear();
     status_last_state_.clear();
     // 记录当前时间，供“冻结”逻辑计算时间差
     last_freeze_update_time_ = node_->now();
@@ -1810,6 +1814,21 @@ namespace scan_planner
     if (state.empty())
       return;
     const std::string out = gateStatusNameForStatus(state);
+    // 记账放在拼 JSON 之前：保证 failed / goal_reached 这一帧里的 fail_events /
+    //   last_fail_reason 就是"本次事件"，而不是上一次的。
+    //   极端情况下（拼串或发布抛 bad_alloc、由下一拍补发）计数可能多记 1 次——
+    //   "宁可多记不可漏记"，与单发事件的可追溯性取一致。
+    if (out == "failed")
+    {
+      ++task_fail_events_;
+      last_fail_reason_ = replanFailureToString(status_reason_);
+      last_fail_time_ = node_->now();
+    }
+    else if (out == "goal_reached")
+    {
+      ++task_reached_events_;
+      last_reached_time_ = node_->now();
+    }
     std_msgs::msg::String msg;
     msg.data = buildStatusJson(out);
     status_pub_->publish(msg);
@@ -1836,6 +1855,14 @@ namespace scan_planner
                             static_cast<unsigned long long>(replan_rid_), state.c_str());
       return false;
     }
+  }
+
+  // 距 stamp 过去的秒数；未置位（0）时返回 0（供 JSON 里的事件年龄字段使用）。
+  double SCANReplanFSM::ageSince(const rclcpp::Time &stamp) const
+  {
+    if (stamp.nanoseconds() == 0)
+      return 0.0;
+    return std::max(0.0, (node_->now() - stamp).seconds());
   }
 
   // “如果没有门控，本该报什么状态”：只读、无副作用，供 JSON 的 inner 字段使用。
@@ -1899,6 +1926,12 @@ namespace scan_planner
     json += ",\"degrade\":" + std::to_string(degrade_count_);
     json += ",\"backup\":" + std::to_string(backup_count_);
     json += ",\"plan_ms_last\":" + std::to_string(plan_ms_last_);
+    // 单发事件的粘性记录：failed / goal_reached 只发一帧，晚订阅者也能从这里看到
+    json += ",\"fail_events\":" + std::to_string(task_fail_events_);
+    json += ",\"last_fail_reason\":\"" + last_fail_reason_ + "\"";
+    json += ",\"last_fail_age_s\":" + std::to_string(ageSince(last_fail_time_));
+    json += ",\"reached_events\":" + std::to_string(task_reached_events_);
+    json += ",\"last_reached_age_s\":" + std::to_string(ageSince(last_reached_time_));
     json += ",\"inner\":\"" + inner + "\"";
     json += "}";
     return json;
@@ -1947,6 +1980,10 @@ namespace scan_planner
     // 终态标记：与 /local_planner/status 的 latched / fatal_since_s 保持同一口径，
     //   便于仪表盘只订阅一个话题也能判断"是否必须重启"。
     json += ",\"fatal\":" + std::string(status_fatal_ ? "true" : "false");
+    // 与 /local_planner/status 同口径的粘性事件记录
+    json += ",\"fail_events\":" + std::to_string(task_fail_events_);
+    json += ",\"last_fail_reason\":\"" + last_fail_reason_ + "\"";
+    json += ",\"reached_events\":" + std::to_string(task_reached_events_);
     json += ",\"rid\":" + std::to_string(replan_rid_);
     json += ",\"traj_id\":" + std::to_string(planner_manager_ ? planner_manager_->local_data_.traj_id_ : -1);
     json += ",\"replans\":" + std::to_string(replan_total_);
