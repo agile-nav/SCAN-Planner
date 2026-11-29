@@ -3001,6 +3001,20 @@ namespace scan_planner
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
 
+    // 【到达统一收口】goal_reached 一旦发出（status_is_stop_），就结束本段任务。
+    //   不能只在 EXEC_TRAJ 里消费：到达时 FSM 可能停在 GEN_NEW_TRAJ / REPLAN_TRAJ
+    //   （例如到点后重规划一直失败），那样状态话题已经是 goal_reached → idle，
+    //   而 FSM 还在继续重试，最后甚至会再报一个 failed（同一任务两种结局）。
+    //   这里放在所有门控之后：暂停/未使能期间不结束任务。
+    if (status_is_stop_)
+    {
+      RCLCPP_INFO(node_->get_logger(), "[fsm] event=task_arrived rid=%llu state=%s",
+                  static_cast<unsigned long long>(replan_rid_),
+                  exec_state_ == EXEC_TRAJ ? "EXEC_TRAJ" : "not_exec");
+      abandonMission("GOAL_REACHED");
+      return;
+    }
+
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
     //   按重试退避（planAttemptAllowed）反复重建，成功即接回任务。
     //   这样 failed 的判定点在"任务进行中"，而不是 resume 那一瞬间；
@@ -3094,14 +3108,6 @@ namespace scan_planner
     // updatePlannerStatus() 已先发布 goal_reached，这里再清目标转 idle。
     if (close_to_goal_waiting_ && exec_state_ != EMERGENCY_STOP)
     {
-      if (status_is_stop_)
-      {
-        RCLCPP_INFO(node_->get_logger(),
-                    "[fsm] event=close_to_goal_arrived rid=%llu",
-                    static_cast<unsigned long long>(replan_rid_));
-        abandonMission("CLOSE_TO_GOAL");
-        return;
-      }
       // 【超时兜底】到达判定可能永远不成立（机器人被卡住/漂移/目标基准变化），
       //   而本分支会每拍提前 return，FSM 就此停摆且不触发任何看门狗。
       //   注意语义：超时说明"本任务没能真正到达"，不是"到达"——
@@ -3400,8 +3406,9 @@ namespace scan_planner
           wall_since_commit > info->duration_ + finish_timeout_extra_;
       // 【V11】航点模式也必须有看门狗：原实现只看 time_done（依赖被夹的 t_cur），
       //   卡住时永不触发，会永久停在 EXEC_TRAJ。
+      // 注意：这里不再包含 status_is_stop_——到达已由主循环统一收口（见 execFSMCallback 顶部），
+      //   本状态只负责"这一段轨迹是否结束（卡住 / 超时 / 航点走完）"。
       const bool segment_done =
-          status_is_stop_ ||
           no_progress_valid ||
           hard_cap ||
           (isWaypointSequenceMode() && time_done);
@@ -3424,8 +3431,8 @@ namespace scan_planner
 
         // 航点模式下"撞障碍/被卡住"不是到达：必须先重试/脱困，
         // 绝不能在卡住时推进航点下标（否则会静默跳过航点）。
-        const bool waypoint_stuck =
-            isWaypointSequenceMode() && !time_done && !status_is_stop_;
+        //   （到达不再走这些分支：已由主循环统一收口）
+        const bool waypoint_stuck = isWaypointSequenceMode() && !time_done;
 
         // 航点正常走完：还有下一个航点 → 继续前往（先规划成功再推进）
         if (isWaypointSequenceMode() && !waypoint_stuck &&
@@ -3453,14 +3460,8 @@ namespace scan_planner
           return;
         }
 
-        // 【P21】非航点模式（以及"航点模式下的卡住"）：把“到达”和“卡住”分开处理。
-        //   到达 → 正常结束；
-        //   卡住/超时 → 有限重试，重试期内绝不清目标。
-        if (status_is_stop_)
-        {
-          abandonMission("GOAL_REACHED");
-          return;
-        }
+        // 【P21】非航点模式（以及"航点模式下的卡住"）：到这里就只剩"卡住/超时"，
+        //   到达已由主循环统一收口，不在本分支处理。
 
         const char *done_reason = no_progress_valid ? "no_progress" : (hard_cap ? "hard_cap" : "unknown");
 
