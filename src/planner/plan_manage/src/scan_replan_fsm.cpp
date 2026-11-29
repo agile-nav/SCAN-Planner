@@ -998,10 +998,13 @@ namespace scan_planner
     }
     // 走到这里说明这条路径马上要被正式消费，之前挂起的 pending 到此结束
     pending_path_ = false;
-    // 运行状态：目标变了、重复路径、或"已到达(idle)"后又来路径 → 都算新目标
-    const bool status_new_goal =
-        status_is_stop_ || !status_goal_valid_ ||
+    // 运行状态：目标变了、重复路径、或"已到达(idle)"后又来路径 → 都算新目标事件。
+    //   goal_changed 单独记：它是"任务级目标状态（截断/降级标记）要不要重置"的唯一依据。
+    const bool goal_moved =
+        status_goal_valid_ &&
         (waypoints.back() - status_goal_ref_).norm() > status_goal_change_eps_;
+    const bool goal_changed = !status_goal_valid_ || goal_moved;
+    const bool status_new_goal = status_is_stop_ || goal_changed;
     if (status_new_goal)
     {
       status_goal_ref_ = waypoints.back();
@@ -1055,13 +1058,17 @@ namespace scan_planner
       // 【V3】到达判定基准 = 任务的真实最终目标（参考系下记录，换到 world 后再用）。
       //   end_pt_ 之后会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写。
       //
-      // 【降级幂等】只有"真正的新目标"才清降级/截断标记。
-      //   外部全局规划器会周期性重发同一条路径（本函数上方注释已说明），
+      // 【降级幂等】只有"目标真的换了"才清降级/截断标记。
+      //   外部全局规划器会周期性重发同一条路径（见本函数上方注释），
       //   若无条件清零，每收到一次就会重新降级一次 —— 实测同一目标被降级
       //   3~5 次，且落点在小范围内漂移（-5.58,7.13 / -5.42,7.18 …）。
-      //   resume 也属于"同一个任务继续"，因此同样不清（is_resume 是事实，
-      //   比坐标差 > eps 的启发式更可靠）。
-      if (status_new_goal && !is_resume)
+      //
+      //   这里**不能**用 is_resume 一刀切：resume 第 1 级重放的 last_global_path_
+      //   可能正是"暂停期间换过的新目标"，此时旧任务的 truncated/degraded 标记会
+      //   带进新任务，而到达判定读的正是 truncated_reachable_pt_（见 updatePlannerStatus）
+      //   → 机器人还在旧截断点附近时会对新目标误报 goal_reached。
+      //   "目标是否变了"比"是不是 resume"更本质，因此只认 goal_changed。
+      if (goal_changed)
         resetMissionGoalState();
 
       // 目标点必须立刻换算到 world 系，否则 updatePlannerStatus 会拿陈旧/未初始化的
@@ -1130,7 +1137,9 @@ namespace scan_planner
       }
 
       // 打日志确认已接受参考路径
-      RCLCPP_INFO(node_->get_logger(), "Reference path accepted");
+      // resume 只影响日志与"是否同一任务"的语义；任务级目标状态由 goal_changed 决定
+      RCLCPP_INFO(node_->get_logger(), "Reference path accepted (resume=%d new_goal=%d)",
+                  static_cast<int>(is_resume), static_cast<int>(status_new_goal));
     }
     // 失败 → 报错
     else
@@ -2144,7 +2153,7 @@ namespace scan_planner
     if (last_global_path_ && !last_global_path_->poses.empty() && ref_tf_ok)
     {
       RCLCPP_INFO(node_->get_logger(), "External RESUME: rebuilding from cached /global_path");
-      // is_resume=true：同一个任务继续，不重置降级/截断等任务级目标状态
+      // is_resume=true：同一个任务继续；是否重置降级/截断标记由 goal_changed 决定
       pathCallback(last_global_path_, /*is_resume=*/true);
       // 必须同时确认"参考轨迹可用"且"目标已换算到 world 系"，
       // 否则 getLocalTarget 会在 duration<=0 或 TF 不可用时退化。
