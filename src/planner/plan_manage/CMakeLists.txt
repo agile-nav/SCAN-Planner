@@ -137,11 +137,19 @@ if(BUILD_TESTING)
     test/test_robot_profiles.py
     PYTHON_EXECUTABLE /usr/bin/python3
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
+  # 任务状态相关配置默认值：emergency_stop_timeout=30s、max_replan_fail_count>=1
+  ament_add_pytest_test(
+    test_fsm_config
+    test/test_fsm_config.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "${_pytest_disable_plugin_autoload}")
 
-  # 两个启动测试：把发布器 / 规划器真正起起来，验证动态 TF 下的行为
+  # 启动测试：把发布器 / 规划器真正起起来，验证动态 TF / 急停超时下的行为
   add_launch_test(test/test_reference_path_publisher_launch.py TIMEOUT 30)
   add_launch_test(test/test_dynamic_reference_tf_launch.py TIMEOUT 35)
+  add_launch_test(test/test_emergency_stop_timeout.py TIMEOUT 30)
+  add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
 
   # 可选：把 empty_3m 仿真烟测挂进 CTest（默认关闭，避免拖慢日常 colcon test）。
   if(ENABLE_SIM_TESTS)
