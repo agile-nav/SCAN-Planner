@@ -2037,13 +2037,15 @@ namespace scan_planner
 
   // 外部继续：按"可用性分级"重建，做到三个导航模式都能继续原任务。
   //
+  //   前提：只有"确实处于停止中、且有任务"时才需要恢复。
+  //     无任务的 resume（例如 idle 下 pause 再 resume）是空操作，不应产生 failed。
   //   第 1 级  参考 TF 可用 && 有缓存的外部路径（mode3）
   //            → 重放 pathCallback：跟随最新定位修正，最准
   //   第 2 级  参考 TF 不可用 && 有 world 系路径快照（mode3 兜底）
   //            → 直接用快照拟合全局轨迹，不再需要 TF
   //   第 3 级  有锁存的任务目标（mode1/2 主路径，也覆盖前两级都失败的情况）
   //            → planGlobalTraj(当前位置 → 目标)
-  //   第 4 级  都没有 → 回 WAIT_TARGET，状态如实报 idle（不再假报 running）
+  //   第 4 级  有任务却一级都恢复不出来 → 任务无法继续，按失败收尾（→ failed → idle）
   void SCANReplanFSM::applyExternalResume()
   {
     externally_stopped_ = false;
@@ -2052,6 +2054,21 @@ namespace scan_planner
     resetPlanRetry();
     if (!status_fatal_)
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
+
+    // 【空操作判定】没有任务就没有"恢复"可言（idle 下 pause→resume）。
+    //   若继续往下走，会因四级全空而误判为"恢复失败"→ failed，
+    //   但此刻本就没有任务，不该上报失败。
+    if (!status_have_goal_)
+    {
+      // 但仍允许"pause 期间缓存了新目标"的情形恢复它（有锁存就继续尝试）。
+      if (!have_resume_goal_ && resume_waypoints_.size() < 2 &&
+          !(last_global_path_ && !last_global_path_->poses.empty()))
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "External RESUME: no task to resume; staying idle");
+        return;
+      }
+    }
 
     bool resumed = false;
 
@@ -2094,25 +2111,21 @@ namespace scan_planner
       resumed = planGlobalFromWorldGoal(resume_goal_pt_);
     }
 
-    // ---- 第 4 级：什么都恢复不出来 ----
+    // ---- 第 4 级：恢复不出任何目标 ----
     if (!resumed)
     {
+      // 【语义】能进入 stopped 的前提是 status_have_goal_ == true（确有任务在跑），
+      //   所以"恢复不出目标"不是"任务不存在"，而是"这个任务无法继续" → 任务失败。
+      //   stopped 直接回 idle 是错的：idle 的语义是"没有任务"，与 stopped 的前提矛盾。
+      //   正确路径：stopped --resume--> 恢复失败 --> failed --> idle（单发回落）。
+      //   走 abandonMission 保证与其它失败出口同一套判定（status_task_failed_=true、
+      //   立即发布 failed、请求全局重规划），而不是在这里手写一份。
       RCLCPP_WARN(node_->get_logger(),
-                  "External RESUME: no way to rebuild the task target; back to idle");
-      // 【必须清目标标记】applyExternalStop 故意保留了 status_have_goal_（供恢复判断），
-      //   这里确认恢复不出来就必须清掉：否则 updatePlannerStatus 会命中
-      //   "!status_target_valid_ → running"，变成一个永远不动却报 running 的假状态。
-      status_have_goal_ = false;
-      status_target_valid_ = false;
-      status_is_stop_ = false;
-      have_target_ = false;
-      have_new_target_ = false;
-      have_resume_goal_ = false;
-      // 【必须清】否则 execFSMCallback 每拍都会命中 close_to_goal_waiting_ 分支
-      //   并提前 return，FSM 停摆到下一条目标为止。
-      close_to_goal_waiting_ = false;
-      changeFSMExecState(WAIT_TARGET, "RESUME_FAILED");
-      // 不再无条件 publish("running")：让 updatePlannerStatus 按真实状态报 idle。
+                  "External RESUME: cannot rebuild the task target; task failed");
+      setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+      // 先清暂停标志：abandonMission 内的"收尾停车"与状态发布不应再被 stopped 门控住。
+      externally_stopped_ = false;
+      abandonMission("RESUME_FAILED");
       return;
     }
 
