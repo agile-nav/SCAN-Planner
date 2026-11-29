@@ -21,6 +21,7 @@
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/reference_frame_utils.h>
 #include <plan_manage/replan_retry.h>
+#include <plan_manage/fsm_param_utils.h>
 #include <plan_manage/local_target_utils.h>
 #include <plan_manage/task_status.h>
 #include <cmath>
@@ -135,15 +136,14 @@ namespace scan_planner
     // 是否允许自动从急停恢复
     enable_fail_safe_ = load_parameter<bool>(node_, "fsm.fail_safe", true);
     // 连续规划失败超过这个次数 → 强制急停
-    max_replan_fail_count_ = load_parameter<int>(node_, "fsm.max_replan_fail_count", 20);
-    // 该参数是"第几次失败开始脱困"，0 没有合理语义（finishProcess 里 >=0 会每拍触发）。
-    //   显式钳到 1，避免配置成 0 时一启动就反复后撤/急停。
-    if (max_replan_fail_count_ < 1)
+    const int configured_max_replan_fail =
+        load_parameter<int>(node_, "fsm.max_replan_fail_count", 20);
+    max_replan_fail_count_ = sanitizeMaxReplanFailCount(configured_max_replan_fail);
+    if (configured_max_replan_fail < 1)
     {
       RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] fsm.max_replan_fail_count=%d is invalid; clamped to 1",
-                  max_replan_fail_count_);
-      max_replan_fail_count_ = 1;
+                  "[fsm] fsm.max_replan_fail_count=%d is invalid; clamped to %d",
+                  configured_max_replan_fail, max_replan_fail_count_);
     }
     // 脱困后撤的全局次数上限：防止「重试→后撤→重试」无限循环
     max_escape_total_ = load_parameter<int>(node_, "fsm.max_escape_total", 6);
