@@ -49,6 +49,9 @@ namespace
   //   取值依据：正常平地行走 z 波动 < 0.2 m；四足可跨 0.30 m 台阶，
   //   留一倍余量到 0.8 m。真正出现"轨迹升到 4 m"时远超此值，必然被捕获。
   constexpr double kLocalTargetZJump = 0.8;
+  // pending 路径的 TF 探测周期(s)：恢复时参考 TF 不可用会让新路径挂起等待，
+  //   每拍都查 TF 太费，5Hz 足够。
+  constexpr double kPendingPathCheckPeriod = 0.2;
 } // namespace
 
 namespace scan_planner
@@ -102,6 +105,11 @@ namespace scan_planner
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
     close_to_goal_waiting_ = false;
+    pending_goal_ = false;
+    pending_path_ = false;
+    // 失败原因表预分配：enterFatalError() 是在 bad_alloc 的 catch 里调用的，
+    //   那里不能再做新的堆分配（push_back 扩容）。
+    status_reasons_.reserve(16);
     status_last_state_.clear();
     // 记录当前时间，供“冻结”逻辑计算时间差
     last_freeze_update_time_ = node_->now();
@@ -404,6 +412,21 @@ namespace scan_planner
     waypointCallback(path);
   }
 
+  // 门控（未使能 / 暂停）期间收到新目标：不能规划、不能改 FSM 状态，只锁存。
+  //   必须置 pending_goal_：解冻时要靠它区分"用户点了新目标"和"继续跑冻结前的旧任务"。
+  //   不能用 have_target_ 判断——冻结期间旧任务还在，have_target_ 仍为 true，
+  //   原来的 `if (motion_enabled_ && !have_target_ && have_resume_goal_)` 会把新目标静默丢掉。
+  void SCANReplanFSM::cacheGoalWhileGated(const Eigen::Vector3d &goal_pt, const char *why)
+  {
+    resume_goal_pt_ = goal_pt;
+    have_resume_goal_ = true;
+    pending_goal_ = true;
+    resume_waypoints_.clear();  // 新目标是新任务：上一个任务的 world 路径快照作废
+    RCLCPP_INFO(node_->get_logger(),
+                "%s: goal cached (%.2f,%.2f,%.2f), not planning",
+                why, goal_pt(0), goal_pt(1), goal_pt(2));
+  }
+
   // 目标点处理的“主入口”：把目标点转成全局轨迹，并决定进入哪个状态。
   // （RViz 点选的目标会先被包装成只有 1 个点的 Path，再交给这里）
   void SCANReplanFSM::waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
@@ -425,26 +448,16 @@ namespace scan_planner
                             msg->poses[0].pose.position.y, rviz_goal_height_);
 
     // 【暂停/未使能期间只缓存】与 mode3 的 pathCallback 对齐：
-    //   pause 时不能改 FSM 状态、不能规划；只把新目标覆盖到锁存里，
-    //   resume 时按它重建（否则 mode1/2 暂停期间收到的新目标会丢失）。
+    //   pause 时不能改 FSM 状态、不能规划；只把新目标覆盖到锁存里并置 pending，
+    //   resume/解冻时按它重建（否则门控期间收到的新目标会丢失）。
     if (externally_stopped_)
     {
-      resume_goal_pt_ = new_goal;
-      have_resume_goal_ = true;
-      resume_waypoints_.clear();
-      RCLCPP_INFO(node_->get_logger(),
-                  "External STOP active: goal cached (%.2f,%.2f,%.2f), not planning",
-                  new_goal(0), new_goal(1), new_goal(2));
+      cacheGoalWhileGated(new_goal, "External STOP active");
       return;
     }
     if (!motion_enabled_)
     {
-      resume_goal_pt_ = new_goal;
-      have_resume_goal_ = true;
-      resume_waypoints_.clear();
-      RCLCPP_INFO(node_->get_logger(),
-                  "motion disabled: goal cached (%.2f,%.2f,%.2f), not planning",
-                  new_goal(0), new_goal(1), new_goal(2));
+      cacheGoalWhileGated(new_goal, "motion disabled");
       return;
     }
 
@@ -459,6 +472,7 @@ namespace scan_planner
     // 新目标走 mode1/2 的"自己造参考线"路径：global_data_ 一定是 world 系
     global_frame_is_world_ = true;
     resume_waypoints_.clear();
+    pending_goal_ = false;  // 新目标已正式接管，门控期的 pending 到此消费
     // 【降级幂等】只有"真正的新目标"才重置任务级目标状态，且必须在
     //   adjustGlobalTargetIfOccupied（会写降级/截断标记）之前做。
     //   原来这三个标记在 adjust 之后被无条件清零，等于把刚算出的降级/截断
@@ -966,19 +980,24 @@ namespace scan_planner
 
     // 缓存最近一条可用的全局路径：外部 resume 时用它重建
     last_global_path_ = msg;
-    // 外部停止期间只缓存、不规划（恢复时再重建）
+    // 外部停止期间只缓存、不规划（恢复时再重建）。
+    //   同时置 pending_path_：恢复时若参考 TF 还不回来（mode3），本次路径没法换算，
+    //   只有等 TF 恢复后再补应用一次——全局规划器通常只发一次，错过就永久丢失。
     if (externally_stopped_)
     {
+      pending_path_ = true;
       RCLCPP_INFO(node_->get_logger(), "External STOP active: /global_path cached, not planning");
       return;
     }
-    // 外部未使能期间只缓存、不规划（解冻时由 motionEnabledCallback 重建）
+    // 外部未使能期间同理：解冻时由 motionEnabledCallback 应用（它不会因为旧任务还在而丢掉）
     if (!motion_enabled_)
     {
+      pending_path_ = true;
       RCLCPP_INFO(node_->get_logger(), "motion disabled: /global_path cached, not planning");
       return;
     }
-
+    // 走到这里说明这条路径马上要被正式消费，之前挂起的 pending 到此结束
+    pending_path_ = false;
     // 运行状态：目标变了、重复路径、或"已到达(idle)"后又来路径 → 都算新目标
     const bool status_new_goal =
         status_is_stop_ || !status_goal_valid_ ||
@@ -1315,6 +1334,9 @@ namespace scan_planner
     last_global_replan_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     if (!status_fatal_)
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
+    // 任务已正式接管：门控期间缓存的"待应用目标/路径"到此消费完毕
+    pending_goal_ = false;
+    pending_path_ = false;
     // 外部停止期间不发 running（状态话题保持 stopped）
     if (!externally_stopped_)
       publishPlannerStatus("running");
@@ -1322,7 +1344,12 @@ namespace scan_planner
 
   // 统计"执行进展"：只用物理量（到目标的实际距离 + 实际速度），不看时间。
   // 用"距离包络"：只有比历史最近还近 eps 才算有进展，绕路/回摆不算。
-  // 外部使能回调：false → 冻结轨迹时钟、不规划、不发布；true → 从原处继续
+  // 外部使能回调：false → 冻结轨迹时钟、不规划、不发布；true → 恢复。
+  //   解冻要区分两件事，顺序不能反：
+  //     ① 冻结期间收到了新路径/新目标 → 那是**新任务**，必须优先应用。原来用
+  //        `!have_target_` 当代价：冻结时旧任务的 have_target_ 仍为 true，新目标
+  //        会被静默丢掉（mode1 的 RViz 目标只发一次，丢了就再也不会来）；
+  //     ② 什么都没收到 → 回到"继续旧任务"（轨迹时钟解冻即可，不需要重建）。
   void SCANReplanFSM::motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
   {
     if (!msg)
@@ -1337,19 +1364,55 @@ namespace scan_planner
       return;
     }
     motion_enabled_ = msg->data;
-    if (motion_enabled_)
-      RCLCPP_INFO(node_->get_logger(), "motion_enabled=true: resume planning / cmd_vel");
-    else
+    if (!motion_enabled_)
+    {
+      // 冻结：新目标/新路径由各自回调缓存并置 pending，这里不规划、不改 FSM 状态
       RCLCPP_WARN(node_->get_logger(), "motion_enabled=false: freeze trajectory, stop cmd_vel");
+      return;
+    }
+    RCLCPP_INFO(node_->get_logger(), "motion_enabled=true: resume planning / cmd_vel");
 
-    // 冻结期间缓存了新的全局路径、且当前没有目标 → 解冻时重建并规划
-    if (motion_enabled_ && !have_target_ && last_global_path_ && !last_global_path_->poses.empty())
+    // ① 冻结期间收到的新路径（mode3）：按新任务处理
+    if (pending_path_ && last_global_path_ && !last_global_path_->poses.empty())
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "motion enabled: applying /global_path received while frozen");
+      resetPlanRetry();
+      pathCallback(last_global_path_, /*is_resume=*/false);
+      if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
+        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+      else
+        RCLCPP_WARN(node_->get_logger(),
+                    "motion enabled: that /global_path produced no usable global traj; "
+                    "waiting for a new one");
+      return;
+    }
+
+    // ① 冻结期间收到的新目标（mode1/2）
+    if (pending_goal_ && have_resume_goal_)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "motion enabled: applying goal received while frozen (%.2f,%.2f,%.2f)",
+                  resume_goal_pt_(0), resume_goal_pt_(1), resume_goal_pt_(2));
+      resetPlanRetry();
+      if (planGlobalFromWorldGoal(resume_goal_pt_))
+      {
+        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+        armPlannerStatus();
+      }
+      else
+        RCLCPP_WARN(node_->get_logger(),
+                    "motion enabled: cached goal produced no usable global traj; "
+                    "waiting for a new goal");
+      return;
+    }
+
+    // ② 没有新目标：只有"已经没目标"时才需要从缓存重建，否则轨迹还在、继续执行即可
+    if (!have_target_ && last_global_path_ && !last_global_path_->poses.empty())
     {
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning from cached /global_path");
       resetPlanRetry();
       pathCallback(last_global_path_, /*is_resume=*/true);
-      // 只有参考轨迹真的建好了才进 GEN_NEW_TRAJ：
-      //   否则 getLocalTarget 会在 duration<=0 时退化成"直奔远处终点"。
       if (have_target_ && hasUsableGlobalTraj())
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
       else
@@ -1357,8 +1420,7 @@ namespace scan_planner
                     "motion enabled: cached /global_path did not yield a usable global traj; "
                     "waiting for a new one");
     }
-    // 同理：mode1/2 冻结期间缓存了起始目标 → 解冻时按它重建
-    else if (motion_enabled_ && !have_target_ && have_resume_goal_)
+    else if (!have_target_ && have_resume_goal_)
     {
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning to cached goal");
       resetPlanRetry();
@@ -2557,6 +2619,9 @@ namespace scan_planner
     resume_waypoints_.clear();
     // 任务终结 = 任务边界：TF 停机/跳变状态不能泄漏到下一个任务
     resetReferenceTfStopState();
+    pending_goal_ = false;
+    // 新路径也一并作废：任务都没了，再补应用一条旧路径只会把机器人拉起来
+    pending_path_ = false;
 
     if (isWaypointSequenceMode())
     {
@@ -2787,6 +2852,25 @@ namespace scan_planner
     // 【V14】监控结果不能用来"冻结整个 FSM"：monitorReferenceTransform() 自己会在
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
+
+    // 【延迟应用】暂停/冻结期间收到的新路径，若恢复时参考 TF 还不回来（mode3），
+    //   当时只能退回 world 快照 / 锁存目标；等 TF 恢复后在这里补应用一次。
+    //   全局规划器通常只在收到目标时发一次路径，错过这次，新目标就永久丢了。
+    //   探测按 5Hz 节流（lookupTransformToWorld 内部另有 1s 的告警节流）。
+    if (pending_path_ && navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
+        last_global_path_ && !last_global_path_->poses.empty() &&
+        (node_->now() - last_pending_path_check_).seconds() >= kPendingPathCheckPeriod)
+    {
+      last_pending_path_check_ = node_->now();
+      Eigen::Isometry3d world_from_path;
+      if (lookupTransformToWorld(last_global_path_->header.frame_id, world_from_path))
+      {
+        RCLCPP_INFO(node_->get_logger(), "[fsm] event=pending_path_applied rid=%llu",
+                    static_cast<unsigned long long>(replan_rid_));
+        pathCallback(last_global_path_, /*is_resume=*/true);
+        return;
+      }
+    }
 
     // 正常 CLOSE_TO_GOAL 后不立即清目标：等待到达判定。
     // updatePlannerStatus() 已先发布 goal_reached，这里再清目标转 idle。
@@ -4155,54 +4239,42 @@ namespace scan_planner
     return t;
   }
 
-  // 查询“参考坐标系 → world 系”的变换。
-  // 参考系与 world 系相同时直接返回单位变换；TF 查不到、或数据太旧，都算失败。
+  // 查询“参考坐标系 → world 系”的变换（用当前执行中那条路径的坐标系）。
   bool SCANReplanFSM::lookupReferenceTransform(Eigen::Isometry3d &reference_to_world)
   {
-    reference_to_world.setIdentity();
-    if (reference_frame_id_ == self_inflation_frame_id_)
+    return lookupTransformToWorld(reference_frame_id_, reference_to_world);
+  }
+
+  // 按显式 frame_id 查 "frame -> world"。参考系与 world 相同时直接返回单位变换；
+  //   TF 查不到、或数据太旧，都算失败。
+  //   与 lookupReferenceTransform() 的分工：后者用成员 reference_frame_id_（当前任务），
+  //   前者用于"还没被应用的那条路径"（pending），两者可能不是同一个坐标系。
+  bool SCANReplanFSM::lookupTransformToWorld(const std::string &frame_id,
+                                             Eigen::Isometry3d &frame_to_world)
+  {
+    frame_to_world.setIdentity();
+    if (frame_id == self_inflation_frame_id_)
       return true;
-    if (reference_frame_id_.empty())
+    if (frame_id.empty())
       return false;
     try
     {
       const auto transform = tf_buffer_->lookupTransform(
-          self_inflation_frame_id_, reference_frame_id_, tf2::TimePointZero);
+          self_inflation_frame_id_, frame_id, tf2::TimePointZero);
       // 变换的“新鲜度”：太旧的 TF 不可信，当成拿不到
       const double age = (node_->now() - rclcpp::Time(
           transform.header.stamp, node_->get_clock()->get_clock_type())).seconds();
       if (!referenceTransformFresh(age, reference_tf_max_age_))
         return false;
-      reference_to_world = referenceToWorld(transform);
+      frame_to_world = referenceToWorld(transform);
       return true;
     }
     catch (const tf2::TransformException &error)
     {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                           "Reference TF unavailable: %s", error.what());
+                           "Reference TF unavailable (%s): %s", frame_id.c_str(), error.what());
       return false;
     }
-  }
-
-  // 复位参考 TF 的停机/跳变状态。
-  //   清它的地方只有 EMERGENCY_STOP 的 TF_RECOVERED 分支和 pathCallback 里
-  //   "跳变失败"的重建；resume 直接切到 GEN_NEW_TRAJ，永远不会再进那个分支，于是：
-  //     · reference_tf_stop_ 残留为 true → monitorReferenceTransform 的
-  //       "grace 到期 && !reference_tf_stop_" 条件永不成立，本任务后续 TF 丢失
-  //       不再急停，机器人会继续跑在失效的参考轨迹上；
-  //     · reference_tf_missing_since_ 残留 → 下次 TF 丢失时 grace 被当成已用尽，
-  //       第一拍缺失就急停。
-  //   任务边界（pause / 任务终结）必须把这一组状态整体清掉。
-  void SCANReplanFSM::resetReferenceTfStopState()
-  {
-    const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
-    reference_tf_stop_ = false;
-    reference_tf_jump_failed_ = false;
-    reference_jump_replan_ = false;
-    reference_tf_stop_since_ = zero;
-    reference_tf_missing_since_ = zero;
-    // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较
-    have_last_reference_transform_ = false;
   }
 
   // 监控参考坐标系：长时间拿不到就急停；若发生明显跳变（定位修正），

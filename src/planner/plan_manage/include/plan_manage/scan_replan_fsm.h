@@ -375,6 +375,16 @@ namespace scan_planner
     //   true 时 getLocalTarget / monitorReferenceTransform 跳过参考系变换，
     //   避免对已经是 world 系的轨迹再做一次 toWorld（双重变换）。
     bool global_frame_is_world_{false};
+    // ---------- 门控期间收到的"待应用"目标 ----------
+    // 冻结(motion_enabled=false)/暂停(pause)期间不能改 FSM 状态、不能规划，
+    //   但收到的新目标/新路径要能生效：先记成 pending，解冻/恢复时统一应用。
+    //   pending_goal_ 只能由 waypointCallback 在门控分支置位——
+    //   不能用 have_target_ 判断"有没有新目标"：冻结时旧任务的 have_target_ 仍为真。
+    bool pending_goal_{false};
+    // 暂停/冻结期间收到的新 /global_path（mode3），等参考 TF 可用后再重放一次
+    bool pending_path_{false};
+    // pending_path_ 的 TF 探测节流时刻（每拍查 TF 太费，5Hz 足够）
+    rclcpp::Time last_pending_path_check_{0, 0, RCL_ROS_TIME};
 
     bool flag_escape_emergency_;
 
@@ -452,6 +462,11 @@ namespace scan_planner
     bool getLocalTarget();
     // 查询“参考坐标系 → world”的变换；查不到（超时等）时返回 false
     bool lookupReferenceTransform(Eigen::Isometry3d &reference_to_world);
+    // 按显式 frame_id 查 "frame -> world" 变换。
+    //   lookupReferenceTransform() 等价于 lookupTransformToWorld(reference_frame_id_, ...)；
+    //   pending 路径必须用它自己 header 里的坐标系探测，不能复用 reference_frame_id_
+    //   （后者记的是"当前正在执行的那条路径"的坐标系）。
+    bool lookupTransformToWorld(const std::string &frame_id, Eigen::Isometry3d &frame_to_world);
     // 取“本次规划实际要用的”参考系变换：global_data_ 已是 world 系时返回单位阵。
     //   ok=false 表示参考 TF 不可用（仅 mode3 且非 world 快照时会失败）。
     Eigen::Isometry3d effectiveReferenceTransform(bool &ok);
@@ -530,6 +545,8 @@ namespace scan_planner
     void checkCollisionCallback();
     void rvizGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg);
     void waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
+    // 门控（未使能/暂停）期间收到新目标：只锁存 + 置 pending，不改 FSM 状态
+    void cacheGoalWhileGated(const Eigen::Vector3d &goal_pt, const char *why);
     // is_resume=true 表示"同一个任务继续"（pause 后的重建），不重置任务级目标状态
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
