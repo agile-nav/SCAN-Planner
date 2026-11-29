@@ -547,7 +547,9 @@ namespace scan_planner
     void waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
     // 门控（未使能/暂停）期间收到新目标：只锁存 + 置 pending，不改 FSM 状态
     void cacheGoalWhileGated(const Eigen::Vector3d &goal_pt, const char *why);
-    // is_resume=true 表示"同一个任务继续"（pause 后的重建），不重置任务级目标状态
+    // is_resume=true 表示"同一个任务继续"（pause 后的重建）。
+    //   它**不**决定是否重置任务级目标状态：那由"目标是否真的变了"决定——
+    //   同一条路径被周期性重发时必须保持幂等，暂停期间换了目标则必须重置。
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
     void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
