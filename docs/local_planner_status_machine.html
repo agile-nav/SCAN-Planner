@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>局部规划器 · 任务状态机（/local_planner/status）</title>
+<style>
+  :root{
+    --bg:#0a1120; --panel:#101a2e; --panel2:#0d1526; --line:#22304b;
+    --text:#e7eefa; --muted:#9fb0cc; --sub:#7c8db0;
+    --idle:#5b6b85; --running:#17914a; --goal:#2463eb; --error:#d23c3c; --failed:#8a5cf6; --stopped:#c9770c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1100px 640px at 25% -10%, #16233d 0%, var(--bg) 58%);
+       color:var(--text);line-height:1.6;
+       font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+       padding:26px 18px 56px;font-size:15px}
+  .wrap{max-width:1240px;margin:0 auto}
+  h1{font-size:23px;margin:0 0 6px;letter-spacing:.4px}
+  .sub{color:var(--muted);font-size:13.5px;margin-bottom:18px}
+  .sub code, td code, .note code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    background:#0b1526;border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:#cfe0ff;font-size:.92em}
+  .card{background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);border:1px solid var(--line);
+        border-radius:16px;padding:18px 18px 14px;margin:16px 0;box-shadow:0 12px 34px rgba(0,0,0,.28)}
+  .card h2{font-size:15px;margin:0 0 12px;color:#cfe0ff;font-weight:700;letter-spacing:.5px}
+  .prio{display:flex;gap:8px;flex-wrap:wrap}
+  .pill{font-size:12.5px;padding:4px 11px;border-radius:999px;border:1px solid var(--line);background:#0b1526;color:#dbe7ff}
+  .pill i{font-style:normal;color:var(--sub);margin-right:6px}
+  svg{width:100%;height:auto;display:block}
+  .node text{font-weight:700;fill:#fff;text-anchor:middle}
+  .node .nm{font-size:18px}
+  .node .fr{font-size:11.5px;font-weight:500;fill:rgba(255,255,255,.85)}
+  .edge{fill:none;stroke:#9db0cf;stroke-width:2.4}
+  .lbl{font-size:13px;font-weight:600;fill:#dbe6f7;paint-order:stroke;stroke:#0a1120;stroke-width:4.5;stroke-linejoin:round}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-top:10px}
+  .chip{display:inline-flex;align-items:center;gap:7px}
+  .dot{width:12px;height:12px;border-radius:50%}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:10px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:#9fb0cc;font-weight:700;font-size:12.5px;letter-spacing:.3px;background:#0b1526}
+  tr:nth-child(even) td{background:rgba(255,255,255,.015)}
+  .note{font-size:13.5px;color:var(--muted)}
+  .note b{color:#dbe7ff}
+  .one{color:#fbbf24;font-weight:700}
+  .term{color:#f87171;font-weight:700}
+  ul{margin:4px 0 0;padding-left:20px}
+  li{margin:4px 0}
+  .kbd{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em;background:#0b1526;
+       border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:#cfe0ff}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>局部规划器 · 任务状态机（<code>/local_planner/status</code>）</h1>
+  <div class="sub">由 <code>scan_planner_node</code>（FSM）发布 · 判定在 <code>updatePlannerStatus()</code> 每拍按优先级计算 ·
+    <b>只由事件驱动迁移，不做任何时间推断</b> · 状态切换瞬间立即上报（约 10ms 内），1Hz 仅用于"同状态"心跳</div>
+
+  <div class="card">
+    <h2>优先级（同一时刻只发一个值，从高到低）</h2>
+    <div class="prio">
+      <span class="pill"><i>1</i>error</span>
+      <span class="pill"><i>2</i>stopped</span>
+      <span class="pill"><i>3</i>failed</span>
+      <span class="pill"><i>4</i>idle</span>
+      <span class="pill"><i>5</i>goal_reached</span>
+      <span class="pill"><i>6</i>running</span>
+    </div>
+    <div class="note" style="margin-top:10px">
+      <code>updatePlannerStatus()</code> 的<b>实际判定顺序</b>（逐条 <code>if / else if</code>，命中即定值）：
+      <ol style="margin:6px 0 0;padding-left:22px">
+        <li><code>status_fatal_</code> → <b>error</b>（终态，可覆盖任意状态，含 stopped）</li>
+        <li><code>externally_stopped_ &amp;&amp; status_have_goal_</code> → <b>stopped</b></li>
+        <li><code>externally_stopped_</code>（无任务）→ <b>idle</b>（不产生 stopped）</li>
+        <li><code>status_task_failed_</code> → <b>failed</b>（单发；必须排在 idle 之前，否则会被 idle 吃掉）</li>
+        <li><code>!status_have_goal_</code> → <b>idle</b></li>
+        <li><code>status_is_stop_</code> → <b>idle</b>（goal_reached 之后）</li>
+        <li><code>!status_target_valid_</code> → <b>running</b>（mode3 目标尚未换算）</li>
+        <li>否则进入<b>到达判定</b>：保持 <b>running</b> / 满足条件时 <b>goal_reached</b></li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>状态转移图</h2>
+    <svg viewBox="0 0 1280 1030" role="img" aria-label="局部规划器任务状态转移图">
+      <defs>
+        <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#9db0cf"></path>
+        </marker>
+        <marker id="arwR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#f87171"></path>
+        </marker>
+      </defs>
+
+      <!-- ===== 话题/类型 说明框 ===== -->
+      <rect x="90" y="12" width="1100" height="64" rx="12" fill="#0b1526" stroke="#22304b"></rect>
+      <text x="640" y="38" text-anchor="middle" font-size="15" font-weight="700" fill="#cfe0ff">发布话题：/local_planner/status 　·　类型：std_msgs/String（内容为 JSON）　·　QoS：reliable + transient_local</text>
+      <text x="640" y="60" text-anchor="middle" font-size="12.5" fill="#8fa3c4">state ∈ idle / running / goal_reached / stopped / failed / error　·　只由事件迁移，无时间窗推断</text>
+
+      <!-- ===== 转移箭头 ===== -->
+      <!-- idle -> running （收到目标） -->
+      <path class="edge" marker-end="url(#arw)" d="M300,200 Q410,300 548,420"></path>
+      <text class="lbl" x="428" y="296" text-anchor="middle" transform="rotate(41 428 296)">收到目标 (G)</text>
+
+      <!-- running -> goal_reached （到达判定成立） -->
+      <path class="edge" marker-end="url(#arw)" d="M732,412 Q880,306 1002,196"></path>
+      <text class="lbl" x="862" y="290" text-anchor="middle" transform="rotate(-39 862 290)">ARRIVE（三条判定）</text>
+
+      <!-- goal_reached -> idle （单发回落） -->
+      <path class="edge" marker-end="url(#arw)" d="M972,152 L320,152"></path>
+      <text class="lbl" x="646" y="137" text-anchor="middle">goal_reached 只发一帧 → idle（下一拍）</text>
+
+      <!-- running -> stopped （pause）：从 running 底部偏左出发，向左下弯 -->
+      <path class="edge" marker-end="url(#arw)" d="M560,500 Q430,590 306,704"></path>
+      <text class="lbl" x="398" y="580" text-anchor="middle" transform="rotate(42 398 580)">PAUSE</text>
+
+      <!-- stopped -> running （resume 成功）：从 stopped 右侧出发，向右上弯到 running 底部 -->
+      <path class="edge" marker-end="url(#arw)" d="M312,752 Q470,730 636,506"></path>
+      <text class="lbl" x="452" y="717" text-anchor="middle" transform="rotate(-11 452 717)">RESUME 成功</text>
+
+      <!-- stopped -> failed （resume 恢复不出目标）：任务无法继续 → 失败（再单发回落 idle） -->
+      <path class="edge" marker-end="url(#arw)" d="M190,720 L190,860 L560,860 L560,814"></path>
+      <text class="lbl" x="330" y="846" text-anchor="middle">RESUME 失败 → failed（任务无法继续）</text>
+
+      <!-- running -> failed （EXHAUST 单发）：竖直向下 -->
+      <path class="edge" marker-end="url(#arw)" d="M676,496 L676,726"></path>
+      <text class="lbl" x="690" y="616" text-anchor="start">EXHAUST（单发）</text>
+
+      <!-- failed -> idle （单发回落）：走画布最底部通道，再沿 x=246 上行 -->
+      <path class="edge" marker-end="url(#arw)" d="M700,822 L700,932 L246,932 L246,206"></path>
+      <text class="lbl" x="520" y="950" text-anchor="middle">failed 只发一帧 → idle（下一拍）</text>
+
+      <!-- 任意 -> error （FATAL）：从画布右侧向 error 汇聚，避免暗示某个具体源状态 -->
+      <path class="edge" marker-end="url(#arwR)" stroke="#f87171" stroke-dasharray="7 5"
+            d="M1216,430 Q1206,620 1096,742"></path>
+      <text class="lbl" x="1212" y="360" text-anchor="middle" fill="#f9a8a8">FATAL</text>
+      <text class="lbl" x="1212" y="379" text-anchor="middle" fill="#f9a8a8" font-size="11.5">任意状态</text>
+
+      <!-- ===== 节点 ===== -->
+      <g class="node">
+        <rect x="110" y="110" width="200" height="86" rx="16" fill="var(--idle)" stroke="#93a3bb"></rect>
+        <text class="nm" x="210" y="148">idle</text>
+        <text class="fr" x="210" y="172">无任务：无目标 / 已到达</text>
+      </g>
+
+      <g class="node">
+        <rect x="970" y="110" width="200" height="86" rx="16" fill="var(--goal)" stroke="#60a5fa"></rect>
+        <text class="nm" x="1070" y="148">goal_reached</text>
+        <text class="fr" x="1070" y="172">到达 · 单发一帧</text>
+      </g>
+
+      <g class="node">
+        <rect x="540" y="410" width="200" height="86" rx="16" fill="var(--running)" stroke="#4ade80" stroke-width="2.2"></rect>
+        <text class="nm" x="640" y="448">running</text>
+        <text class="fr" x="640" y="472">有目标 · 未到达 · 未失败</text>
+      </g>
+
+      <g class="node">
+        <rect x="110" y="712" width="200" height="86" rx="16" fill="var(--stopped)" stroke="#fbbf24"></rect>
+        <text class="nm" x="210" y="750">stopped</text>
+        <text class="fr" x="210" y="774">外部 pause · 挂起任务</text>
+      </g>
+
+      <g class="node">
+        <rect x="540" y="726" width="200" height="86" rx="16" fill="var(--failed)" stroke="#a78bfa"></rect>
+        <text class="nm" x="640" y="764">failed</text>
+        <text class="fr" x="640" y="788">任务终结且未成功 · 单发一帧</text>
+      </g>
+
+      <g class="node">
+        <rect x="970" y="726" width="200" height="86" rx="16" fill="var(--error)" stroke="#f87171"></rect>
+        <text class="nm" x="1070" y="764">error</text>
+        <text class="fr" x="1070" y="788">进程内终态 · 只能重启</text>
+      </g>
+
+      <!-- ===== 底部规则 ===== -->
+      <rect x="286" y="972" width="708" height="46" rx="23" fill="#1a0e14" stroke="#6b2230"></rect>
+      <text x="640" y="1001" text-anchor="middle" font-size="13.5" font-weight="700" fill="#f9a8a8">
+        error 是进程内终态：进入后 FSM 与碰撞检查均停止，只有重启节点才清除（重启后内存重建 → idle）
+      </text>
+    </svg>
+
+    <div class="legend">
+      <span class="chip"><span class="dot" style="background:var(--idle)"></span>idle 无任务</span>
+      <span class="chip"><span class="dot" style="background:var(--running)"></span>running 执行中</span>
+      <span class="chip"><span class="dot" style="background:var(--goal)"></span>goal_reached 到达（单发）</span>
+      <span class="chip"><span class="dot" style="background:var(--stopped)"></span>stopped 外部挂起</span>
+      <span class="chip"><span class="dot" style="background:var(--failed)"></span>failed 任务失败（单发）</span>
+      <span class="chip"><span class="dot" style="background:var(--error)"></span>error 终态（需重启）</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>话题 / 类型</h2>
+    <ul class="note">
+      <li><b>话题</b>：<code>/local_planner/status</code>　·　<b>类型</b>：<code>std_msgs/String</code>（内容为 JSON）　·　<b>QoS</b>：<code>reliable + transient_local</code>　·　<b>发布者</b>：<code>scan_planner_node</code>（FSM）</li>
+      <li><b>查看</b>：<code>ros2 topic echo /local_planner/status</code>（可管道给 <code>jq</code>）</li>
+      <li><b>配套诊断</b>：<code>/local_planner/diagnostics</code>（每秒一次，含计数器 / 失败分布 / 耗时 / <code>fatal</code> 标记）</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>状态定义 / 进入条件 / 生命期</h2>
+    <table>
+      <thead>
+        <tr><th style="width:13%">state</th><th style="width:34%">进入条件（事件）</th><th style="width:23%">生命期</th><th>代码位置</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>error</code></td>
+          <td><b>FATAL</b>：<code>callEmergencyStop()</code> 连停车轨迹都分配失败（<code>bad_alloc</code>）→ <code>enterFatalError()</code></td>
+          <td><b>进程内终态</b>：不再自动清除，进入后 FSM / 碰撞检查 early-return</td>
+          <td><code>enterFatalError()</code></td>
+        </tr>
+        <tr>
+          <td><code>stopped</code></td>
+          <td><b>PAUSE</b>：收到 <code>/mission/control = "pause"</code>，<b>且</b> <code>status_have_goal_ == true</code>（确有任务在跑）</td>
+          <td>稳定态：直到 <code>resume</code></td>
+          <td><code>applyExternalStop()</code></td>
+        </tr>
+        <tr>
+          <td><code>failed</code></td>
+          <td><b>EXHAUST</b>：<code>abandonMission()</code> 判定本次收尾<code>!normal_done</code>（重试 / 后撤 / 连续失败全部用尽）</td>
+          <td><b>单发一帧</b>：<code>abandonMission()</code> 当拍立即发布，下一拍回落 <code>idle</code></td>
+          <td><code>abandonMission()</code></td>
+        </tr>
+        <tr>
+          <td><code>idle</code></td>
+          <td>无任务：<code>!status_have_goal_</code>；或已到达（<code>status_is_stop_</code>）</td>
+          <td>稳定态：直到收到目标</td>
+          <td><code>updatePlannerStatus()</code> ④⑤</td>
+        </tr>
+        <tr>
+          <td><code>running</code></td>
+          <td>有目标、未到达、未失败。包含两种子情况：目标尚未换算到 world 系（mode3 等 TF），或正常执行中</td>
+          <td>稳定态</td>
+          <td><code>updatePlannerStatus()</code> ⑥ 与到达判定</td>
+        </tr>
+        <tr>
+          <td><code>goal_reached</code></td>
+          <td><b>ARRIVE</b>：距任务目标 2D &lt; <code>status_goal_tol</code>(0.20m) 且速度 &lt; <code>status_speed_tol</code>(0.05)，持续 <code>status_stop_debounce</code>(1.0s)</td>
+          <td><b>单发一帧</b>：下一拍回落 <code>idle</code></td>
+          <td><code>updatePlannerStatus()</code> 到达判定</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="note" style="margin-top:10px">
+      <b>关键语义</b>：
+      ① 能自恢复的故障（零星 <code>bad_alloc</code>、碰撞急停、TF 短暂缺失、目标不可达）<b>不</b>升级状态，只体现为
+      <code>running</code> + <code>problem:true</code>，由 <code>problem_since_s</code> 交给上层自行判断告警时机。
+      ② <code>stopped</code> 需要"确有任务"：idle 时收到 pause 维持 <code>idle</code>（任务还没开始，谈不上暂停）。
+      ③ <code>idle</code> 与 <code>goal_reached</code> 的判定基准是 <code>mission_goal_pt_</code>（任务真实终点），
+      目标被截断时改用 <code>truncated_reachable_pt_</code>。
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>转移表（精确触发条件）</h2>
+    <table>
+      <thead>
+        <tr><th style="width:15%">从</th><th style="width:16%">到</th><th style="width:40%">触发条件</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>idle</code></td><td><code>running</code></td>
+          <td>收到目标 <b>G</b>：<code>move_base_simple/goal</code>（mode1）、预设航点首个（mode2）、<code>/global_path</code>（mode3），或 resume 重建成功</td>
+          <td><code>armPlannerStatus()</code> 置 <code>status_have_goal_=true</code>、<code>status_is_stop_=false</code>，并立即 publish <code>running</code></td></tr>
+
+        <tr><td><code>running</code></td><td><code>goal_reached</code></td>
+          <td>到任务目标 2D &lt; 0.20m 且速度 &lt; 0.05，持续 1.0s（带 0.30m / 0.10 滞回 + 目标点快照）</td>
+          <td><b>单发一帧</b>；<code>status_is_stop_=true</code></td></tr>
+
+        <tr><td><code>goal_reached</code></td><td><code>idle</code></td>
+          <td>下一拍（<code>status_is_stop_</code> 命中分支 ⑤）</td>
+          <td>到达事件作废，等新目标</td></tr>
+
+        <tr><td><code>running</code></td><td><code>stopped</code></td>
+          <td><code>/mission/control = "pause"</code></td>
+          <td>立即清全局+局部轨迹并刹停（地图保留）；锁存本任务目标供 resume</td></tr>
+
+        <tr><td><code>stopped</code></td><td><code>running</code></td>
+          <td><code>resume</code> 且四级恢复中任一成功（① 重放 Path ② world 快照 ③ 锁存目标）</td>
+          <td>恢复成功 → <code>GEN_NEW_TRAJ</code> + <code>armPlannerStatus()</code></td></tr>
+
+        <tr><td><code>stopped</code></td><td><code>failed</code></td>
+          <td><code>resume</code> 但四级全部失败（无缓存路径 / 无快照 / 无锁存目标无法重建）</td>
+          <td><b>不是</b>回 idle：能进 stopped 就说明确有任务，恢复不出目标 = 该任务无法继续 → 任务失败。
+            由 <code>abandonMission("RESUME_FAILED")</code> 收尾，单发 <code>failed</code> 后回落 <code>idle</code></td></tr>
+
+        <tr><td><code>stopped</code></td><td><code>idle</code>（仅"无任务时 pause"）</td>
+          <td>收到 pause 时 <code>status_have_goal_ == false</code></td>
+          <td>此时压根不进入 <code>stopped</code>，一直维持 <code>idle</code>；不存在 stopped→idle 的恢复边</td></tr>
+
+        <tr><td><code>running</code></td><td><code>failed</code></td>
+          <td><b>EXHAUST</b>：三个放弃出口之一触发
+            <ul style="margin-top:4px">
+              <li><code>CONSECUTIVE_FAIL_LIMIT</code>：连续失败 ≥ <code>max_consecutive_plan_fail</code>(30)，只认真实进展才清零</li>
+              <li><code>STUCK_GIVEUP</code>：卡住 + 重试(<code>max_stuck_retry</code>)与后撤(<code>max_escape_total</code>)全用尽；
+                或 close_to_goal 等待超 <code>finish_timeout_extra</code>(30s)</li>
+              <li><code>EMERGENCY_EXIT</code>：急停后无法自动恢复（<code>need_hover_stop_</code> 且已停稳）</li>
+            </ul>
+          </td>
+          <td>由 <code>abandonMission()</code> 统一按 <code>!normal_done</code> 判定，<b>当拍立即发布</b>，随后回落 idle</td></tr>
+
+        <tr><td><code>failed</code></td><td><code>idle</code></td>
+          <td>下一拍（<code>status_have_goal_</code> 已被 <code>abandonMission</code> 清零）</td>
+          <td>单发语义；同时可能向 <code>/goal_3d</code> 请求全局重规划</td></tr>
+
+        <tr><td>任意</td><td><code>error</code></td>
+          <td><b>FATAL</b>：<code>callEmergencyStop()</code> 中 <code>std::bad_alloc</code>（连 3×6 控制点的停车轨迹都分配失败）</td>
+          <td><span class="term">进程内终态</span>：<code>status_fatal_=true</code>，FSM / 碰撞检查全部 early-return</td></tr>
+
+        <tr><td><code>error</code></td><td>—（终态）</td>
+          <td>无自动出口；<b>只有重启节点</b></td>
+          <td>重启后 <code>init()</code> 内存重建 → 无目标 → <code>idle</code>（无任何持久化）</td></tr>
+
+        <tr><td><code>idle</code></td><td><code>idle</code></td>
+          <td><code>/mission/control = "pause"</code> 但无任务</td>
+          <td>不产生 <code>stopped</code>；维持 <code>idle</code>（任务未开始，无暂停可言）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>JSON 字段</h2>
+    <table>
+      <thead><tr><th style="width:20%">字段</th><th style="width:12%">类型</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>state</code></td><td>string</td><td>门控后的状态名（<code>idle/running/goal_reached/stopped/failed/error</code>）</td></tr>
+        <tr><td><code>msgs</code></td><td>array</td><td><b>仅 error / failed 非空</b>：本次故障期间出现过的失败原因（去重、按首次出现顺序）</td></tr>
+        <tr><td><code>enabled</code></td><td>bool</td><td><code>/motion_enabled</code>（遥控器 START/B）。false 时 FSM 冻结，但不改变 state</td></tr>
+        <tr><td><code>paused</code></td><td>bool</td><td><code>/mission/control</code> 是否 pause</td></tr>
+        <tr><td><code>latched</code></td><td>bool</td><td>是否已进入终态 error（等同 <code>status_fatal_</code>）</td></tr>
+        <tr><td><code>fatal_since_s</code></td><td>number</td><td>进入 error 后已经过多少秒；未进入为 0</td></tr>
+        <tr><td><code>problem</code></td><td>bool</td><td>存在故障（<code>replan_fail_count_ != 0</code> 或处于 <code>EMERGENCY_STOP</code>）。<b>仅诊断用，不影响 state</b></td></tr>
+        <tr><td><code>problem_since_s</code></td><td>number</td><td>故障已持续秒数。上层可据此自行决定"多久不恢复该报警"</td></tr>
+        <tr><td><code>have_goal</code></td><td>bool</td><td>是否还有有效任务目标</td></tr>
+        <tr><td><code>rid</code> / <code>traj_id</code></td><td>int</td><td>本轮重规划号 / 当前轨迹号（串日志用）</td></tr>
+        <tr><td><code>replan_fail</code> / <code>retry</code></td><td>int</td><td>短周期失败计数 / 退避重试计数</td></tr>
+        <tr><td><code>last_reason</code></td><td>string</td><td>最近一次失败原因（<code>ReplanFailure</code> 字符串）</td></tr>
+        <tr><td><code>degrade</code> / <code>backup</code></td><td>int</td><td>目标降级次数 / 脱困后撤次数</td></tr>
+        <tr><td><code>plan_ms_last</code></td><td>number</td><td>上次规划耗时（毫秒）</td></tr>
+        <tr><td><code>inner</code></td><td>string</td><td>"若没有门控本该是什么状态"（只看稳定态：<code>idle</code>/<code>running</code>/<code>error</code>）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2><code>failed</code> 的 <code>msgs</code> 取值</h2>
+    <table>
+      <thead>
+        <tr><th style="width:26%">msgs</th><th style="width:40%">含义</th><th>来源</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>max_replan_fail</code></td><td>连续失败达上限；或兜底原因（出口无更具体原因时）</td><td><code>finishProcess</code></td></tr>
+        <tr><td><code>stuck_giveup</code></td><td>卡死：重试与后撤都用尽；或 close_to_goal 等待超时</td><td><code>completeCurrentSegment</code> / <code>execFSMCallback</code></td></tr>
+        <tr><td><code>emergency_exit</code></td><td>急停后无法自动恢复，退出并放弃任务</td><td><code>EMERGENCY_STOP</code> 分支</td></tr>
+        <tr><td><code>astar_no_path</code> / <code>astar_init_err</code></td><td>A* 搜不到路 / 起终点问题</td><td><code>bspline_optimizer</code></td></tr>
+        <tr><td><code>no_free_target</code></td><td>局部目标被障碍占据且找不到空闲替代点</td><td><code>getLocalTarget</code></td></tr>
+        <tr><td><code>target_occupied</code> / <code>global_traj_failed</code></td><td>整条全局路径被占 / 全局轨迹生成失败</td><td><code>scan_replan_fsm</code></td></tr>
+        <tr><td><code>optimize_failed</code> / <code>refine_unsafe</code> / <code>start_in_obstacle</code></td><td>优化未收敛 / 细化后仍碰撞 / 前 3 控制点在障碍</td><td><code>bspline_optimizer</code></td></tr>
+        <tr><td><code>parameterize_failed</code> / <code>dynamic_infeasible</code></td><td>B 样条拟合失败 / 速度加速度超限</td><td><code>planner_manager</code></td></tr>
+        <tr><td><code>tf_unavailable</code> / <code>emergency_tf_*</code></td><td>参考 TF 不可用 / 超时 / 跳变失败 / 缺失期间碰撞</td><td><code>scan_replan_fsm</code></td></tr>
+      </tbody>
+    </table>
+    <div class="note" style="margin-top:10px">
+      <b><code>error</code> 的 <code>msgs</code> 只有一个来源</b>：<code>memory_error</code>（停车轨迹分配失败）。
+      其余所有可自恢复原因都不会进入 <code>error</code>——这是"只认确定性证据"的直接体现。
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>上报示例</h2>
+    <table>
+      <thead><tr><th style="width:40%">场景</th><th>消息内容（节选）</th></tr></thead>
+      <tbody>
+        <tr><td>刚启动、未收到目标</td><td><code>{"state":"idle","msgs":[],"have_goal":false}</code></td></tr>
+        <tr><td>已收到目标、正常行走</td><td><code>{"state":"running","msgs":[],"have_goal":true}</code></td></tr>
+        <tr><td>正在失败但可自恢复（<b>仍是 running</b>）</td><td><code>{"state":"running","problem":true,"problem_since_s":2.4,"last_reason":"optimize_failed"}</code></td></tr>
+        <tr><td>到达并停稳（只发一帧）</td><td><code>{"state":"goal_reached","msgs":[]}</code></td></tr>
+        <tr><td>到达后（下一拍）</td><td><code>{"state":"idle","msgs":[]}</code></td></tr>
+        <tr><td>外部 pause（有任务）</td><td><code>{"state":"stopped","paused":true,"have_goal":true}</code></td></tr>
+        <tr><td>外部 pause（无任务）</td><td><code>{"state":"idle","paused":true,"have_goal":false}</code></td></tr>
+        <tr><td>任务失败终结（只发一帧）</td><td><code>{"state":"failed","msgs":["dynamic_infeasible","max_replan_fail"]}</code></td></tr>
+        <tr><td>进程内终态</td><td><code>{"state":"error","msgs":["memory_error"],"latched":true,"fatal_since_s":3.1}</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>补充说明</h2>
+    <ul class="note">
+      <li><b>只由事件迁移</b>：本状态机不做"持续 N 秒就判失败"这类时间推断。唯一的超时是 <code>close_to_goal</code> 等待超过 <code>finish_timeout_extra</code>——它只用于打破 FSM 停摆，结果仍按 <code>STUCK_GIVEUP</code>（任务失败）上报，而不是假报到达。</li>
+      <li><b>单发语义</b>：<code>goal_reached</code> 与 <code>failed</code> 都只上报一帧，下一拍自动回落 <code>idle</code>。下游若只在"状态变化时"收消息，需要能处理这种瞬时值；<code>transient_local</code> 重连只会拿到最新的 <code>idle</code>。</li>
+      <li><b>error 的边界</b>：唯一触发点是"连停车轨迹都分配失败"。这不是"某条轨迹算不出来"，而是堆已无最小可用块——继续规划 / 请求全局重规划只会再次 <code>bad_alloc</code>。因此进入后 FSM 与碰撞检查都停止，等待重启。</li>
+      <li><b>error 无持久化</b>：<code>status_fatal_</code> 是普通成员变量，<code>init()</code> 里置 false；不存在"重启后还在 error"的情况，重启即 <code>idle</code>。</li>
+      <li><b>pause/resume 覆盖三个导航模式</b>：pause 时锁存任务目标（与到达判定同口径）；resume 按四级降级重建：① 重放外部 Path（TF 可用）→ ② world 系路径快照 → ③ 锁存目标 → ④ <b>都失败则任务失败</b>（<code>failed</code>，不是 <code>idle</code>）。无任务时的 resume 是空操作，不产生任何状态变化。</li>
+      <li><b>到达判定基准</b>：<code>mission_goal_pt_</code>（任务真实终点），目标被截断时用 <code>truncated_reachable_pt_</code>；滑动地图内判据带滞回（进入 0.20m / 退出 0.30m，速度进入 0.05 / 退出 0.10）。</li>
+      <li><b>日志对照</b>：每次状态迁移打 <code>[fsm] event=state from=… to=… trigger=…</code>；失败收尾打 <code>event=mission_failed</code>，正常收尾打 <code>event=mission_done</code>。可用 <code>tools/log_query.py timeline run.log</code> 查看。</li>
+    </ul>
+  </div>
+</div>
+</body>
+</html>
