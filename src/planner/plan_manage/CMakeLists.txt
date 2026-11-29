@@ -109,6 +109,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_replan_retry test/test_replan_retry.cpp)
   target_include_directories(test_replan_retry PRIVATE include)
 
+  # 任务状态话题的判定纯函数：优先级顺序、单发语义、pause/idle 互斥
+  ament_add_gtest(test_task_status test/test_task_status.cpp)
+  target_include_directories(test_task_status PRIVATE include)
+
   # 目标降级的同心环几何：接受/拒绝、环密度、由近到远顺序
   ament_add_gtest(test_goal_degrade_utils test/test_goal_degrade_utils.cpp)
   target_include_directories(test_goal_degrade_utils PRIVATE include)

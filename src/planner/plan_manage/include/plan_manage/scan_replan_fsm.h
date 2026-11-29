@@ -57,6 +57,7 @@
 #include <bspline_opt/bspline_optimizer.h>
 #include <plan_env/grid_map.h>
 #include <plan_env/replan_failure.h>
+#include <plan_manage/task_status.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
 #include <plan_manage/planner_manager.h>
@@ -483,6 +484,9 @@ namespace scan_planner
     void publishCurrentTrajectory();
     // 向 /local_planner/status 发布状态（空串不发布）
     void publishPlannerStatus(const std::string &state);
+    // 同上，但把内存分配失败挡在 FSM 之外（fatal 期间堆可能仍不可用）。
+    //   返回 false = 这一帧没发出去，调用方据此保留单发标记以便下一拍补发。
+    bool publishPlannerStatusSafe(const std::string &state);
     // 把门控（未使能/暂停/error 锁存）施加到状态名上。
     //   发布与"是否算状态切换"两处必须用同一个函数，否则会出现
     //   "比较用原始值、存储用门控值"导致每拍都判定为切换并重复发布。
