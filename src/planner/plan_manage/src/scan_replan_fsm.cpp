@@ -2128,11 +2128,18 @@ namespace scan_planner
     bool resumed = false;
 
     // ---- 第 1 级：重放缓存的外部路径（mode3 需要参考 TF 可用）----
+    //   判据必须只看"这条缓存路径自己的坐标系能否换算"，不能看 global_frame_is_world_：
+    //   后者描述的是**当前 global_data_** 的坐标系（上次是否靠 world 快照恢复的），
+    //   而 last_global_path_ 永远是 msg->header.frame_id 下的路径，永远需要 TF。
+    //   混用会让 TF 明明不可用时也放行第 1 级，pathCallback 内部查 TF 失败后又会
+    //   清空 resume_waypoints_（它以为"路径换了"），把第 2 级的 world 快照兜底一并毁掉。
     bool ref_tf_ok = true;
-    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !global_frame_is_world_)
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && last_global_path_)
     {
+      // 用缓存路径自己的坐标系探测：reference_frame_id_ 记的是"当前在跑的那条路径"，
+      //   而这里要判断的恰恰是"另一条还没被应用的路径"。
       Eigen::Isometry3d unused;
-      ref_tf_ok = lookupReferenceTransform(unused);
+      ref_tf_ok = lookupTransformToWorld(last_global_path_->header.frame_id, unused);
     }
     if (last_global_path_ && !last_global_path_->poses.empty() && ref_tf_ok)
     {
