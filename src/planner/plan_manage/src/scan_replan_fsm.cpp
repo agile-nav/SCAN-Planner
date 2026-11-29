@@ -2176,6 +2176,28 @@ namespace scan_planner
     // ---- 第 3 级：锁存的任务目标 ----
     if (!resumed && have_resume_goal_)
     {
+      // 【已在目标点】暂停时机器人可能就停在目标容差内（到达判定还没去抖完就收到
+      //   pause，或暂停期间被推到目标点）。此时不能再去造"零长度全局轨迹"：
+      //   dist≈0 时多项式时长≈0 → hasUsableGlobalTraj() 为假 → 会被误判成
+      //   "恢复失败"并上报 failed。按"已到达"处理：进入等到达判定的分支，
+      //   由 updatePlannerStatus 正常发 goal_reached 后收尾（同样有超时兜底）。
+      if ((resume_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() < status_goal_tol_)
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "External RESUME: already within %.2fm of the goal; finishing as arrival",
+                    status_goal_tol_);
+        mission_goal_pt_ = resume_goal_pt_;
+        status_goal_ref_ = resume_goal_pt_;
+        status_goal_valid_ = true;
+        status_target_valid_ = true;
+        status_is_stop_ = false;
+        changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
+        // armPlannerStatus 会清 close_to_goal_waiting_，因此必须在它之后置位
+        armPlannerStatus();
+        close_to_goal_waiting_ = true;
+        close_to_goal_wait_since_ = node_->now();
+        return;
+      }
       RCLCPP_INFO(node_->get_logger(),
                   "External RESUME: rebuilding to latched goal (%.2f,%.2f,%.2f)",
                   resume_goal_pt_(0), resume_goal_pt_(1), resume_goal_pt_(2));
@@ -2230,8 +2252,15 @@ namespace scan_planner
     if (rest.empty())
       return false;
 
+    // 起点用机器人当前实测位置，并且必须写回成员：随后的
+    //   adjustGlobalTargetIfOccupied → tryDegradeTarget 会用 start_pt_/start_vel_/
+    //   start_acc_ 重建全局轨迹，留着上一个任务的起点会造出一条从旧起点出发的路径。
+    start_pt_ = odom_pos_;
+    start_vel_ = odom_vel_;
+    start_acc_.setZero();
+
     const bool ok = planner_manager_->planGlobalTrajWaypoints(
-        odom_pos_, odom_vel_, Eigen::Vector3d::Zero(), rest,
+        start_pt_, start_vel_, start_acc_, rest,
         Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
     if (!ok)
       return false;
@@ -2249,8 +2278,11 @@ namespace scan_planner
     if (!mission_goal_degraded_)
       mission_goal_pt_ = end_pt_;
 
-    // 目标仍可能落在障碍里 → 走一遍既有的降级/截断处理
-    adjustGlobalTargetIfOccupied();
+    // 目标仍可能落在障碍里 → 走一遍既有的降级/截断处理。
+    //   返回 false = 整条轨迹都找不到可站的点，恢复失败（交给调用方按任务失败收尾）；
+    //   原来忽略返回值，会出现"resume 成功但整段轨迹不可用"的假成功。
+    if (!adjustGlobalTargetIfOccupied())
+      return false;
     return hasUsableGlobalTraj();
   }
 
@@ -2260,10 +2292,12 @@ namespace scan_planner
     if (!planner_manager_)
       return false;
 
-    // 起点用当前实测状态（暂停期间机器人可能已经动过/被推过）
-    Eigen::Vector3d start = odom_pos_;
-    Eigen::Vector3d start_vel = odom_vel_;
-    Eigen::Vector3d start_acc = Eigen::Vector3d::Zero();
+    // 起点用当前实测状态（暂停期间机器人可能已经动过/被推过），并且必须写回成员：
+    //   随后的 adjustGlobalTargetIfOccupied → tryDegradeTarget 会用
+    //   start_pt_/start_vel_/start_acc_ 重建全局轨迹。
+    start_pt_ = odom_pos_;
+    start_vel_ = odom_vel_;
+    start_acc_.setZero();
 
     // world 系目标：参考系就是 world，跳过后续的 TF 换算
     global_frame_is_world_ = true;
@@ -2272,7 +2306,7 @@ namespace scan_planner
     end_pt_ = goal_pt;
     end_vel_.setZero();
     reference_end_pt_ = goal_pt;
-    if (!planner_manager_->planGlobalTraj(start, start_vel, start_acc, end_pt_,
+    if (!planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_,
                                          Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()))
       return false;
 
@@ -2282,7 +2316,10 @@ namespace scan_planner
     if (!mission_goal_degraded_)
       mission_goal_pt_ = end_pt_;
 
-    adjustGlobalTargetIfOccupied();
+    // 目标仍可能落在障碍里 → 走一遍既有的降级/截断处理；
+    //   返回 false = 整条轨迹都找不到可站的点，恢复失败。
+    if (!adjustGlobalTargetIfOccupied())
+      return false;
     return hasUsableGlobalTraj();
   }
 
