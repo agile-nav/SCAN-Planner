@@ -114,13 +114,10 @@
       <path class="edge" marker-end="url(#arw)" d="M560,500 Q430,590 306,704"></path>
       <text class="lbl" x="398" y="580" text-anchor="middle" transform="rotate(42 398 580)">PAUSE</text>
 
-      <!-- stopped -> running （resume 成功）：从 stopped 右侧出发，向右上弯到 running 底部 -->
+      <!-- stopped -> running （resume）：无条件迁移。重建成功直接跑；重建不出参考轨迹也先回
+           running，在 running 里带退避重试重建（独立预算），用尽才判 failed -->
       <path class="edge" marker-end="url(#arw)" d="M312,752 Q470,730 636,506"></path>
-      <text class="lbl" x="452" y="717" text-anchor="middle" transform="rotate(-11 452 717)">RESUME 成功</text>
-
-      <!-- stopped -> failed （resume 恢复不出目标）：任务无法继续 → 失败（再单发回落 idle） -->
-      <path class="edge" marker-end="url(#arw)" d="M190,720 L190,860 L560,860 L560,814"></path>
-      <text class="lbl" x="330" y="846" text-anchor="middle">RESUME 失败 → failed（任务无法继续）</text>
+      <text class="lbl" x="452" y="717" text-anchor="middle" transform="rotate(-11 452 717)">RESUME</text>
 
       <!-- running -> failed （EXHAUST 单发）：竖直向下 -->
       <path class="edge" marker-end="url(#arw)" d="M676,496 L676,726"></path>
@@ -215,12 +212,13 @@
         <tr>
           <td><code>stopped</code></td>
           <td><b>PAUSE</b>：收到 <code>/mission/control = "pause"</code>，<b>且</b> <code>status_have_goal_ == true</code>（确有任务在跑）</td>
-          <td>稳定态：直到 <code>resume</code></td>
+          <td>稳定态：直到 <code>resume</code>（resume 只负责回到 running，不在暂停里判失败）</td>
           <td><code>applyExternalStop()</code></td>
         </tr>
         <tr>
           <td><code>failed</code></td>
-          <td><b>EXHAUST</b>：<code>abandonMission()</code> 判定本次收尾<code>!normal_done</code>（重试 / 后撤 / 连续失败全部用尽）</td>
+          <td><b>EXHAUST</b>：<code>abandonMission()</code> 判定本次收尾<code>!normal_done</code>（重试 / 后撤 / 连续失败全部用尽）。
+            含"resume 后重建不出目标、重试 <code>max_consecutive_plan_fail</code> 次仍失败"——它发生在任务<b>进行中</b>，不是 resume 那一瞬间</td>
           <td><b>单发一帧</b>：<code>abandonMission()</code> 当拍立即发布，下一拍回落 <code>idle</code></td>
           <td><code>abandonMission()</code></td>
         </tr>
@@ -278,13 +276,11 @@
           <td>立即清全局+局部轨迹并刹停（地图保留）；锁存本任务目标供 resume</td></tr>
 
         <tr><td><code>stopped</code></td><td><code>running</code></td>
-          <td><code>resume</code> 且四级恢复中任一成功（① 重放 Path ② world 快照 ③ 锁存目标）</td>
-          <td>恢复成功 → <code>GEN_NEW_TRAJ</code> + <code>armPlannerStatus()</code></td></tr>
-
-        <tr><td><code>stopped</code></td><td><code>failed</code></td>
-          <td><code>resume</code> 但四级全部失败（无缓存路径 / 无快照 / 无锁存目标无法重建）</td>
-          <td><b>不是</b>回 idle：能进 stopped 就说明确有任务，恢复不出目标 = 该任务无法继续 → 任务失败。
-            由 <code>abandonMission("RESUME_FAILED")</code> 收尾，单发 <code>failed</code> 后回落 <code>idle</code></td></tr>
+          <td><code>/mission/control = "resume"</code>（<b>无条件</b>）</td>
+          <td>按 ① 重放缓存 Path ② world 快照 ③ 锁存目标 重建：
+            成功 → <code>GEN_NEW_TRAJ</code>；重建不出来 → 同样回 <code>running</code>，
+            置 <code>resume_rebuild_pending_</code> 带退避<b>重试重建</b>（成功即
+            <code>event=resume_rebuilt</code> 接回任务）。<b>resume 本身不判 failed</b></td></tr>
 
         <tr><td><code>stopped</code></td><td><code>idle</code>（仅"无任务时 pause"）</td>
           <td>收到 pause 时 <code>status_have_goal_ == false</code></td>
@@ -297,6 +293,10 @@
               <li><code>STUCK_GIVEUP</code>：卡住 + 重试(<code>max_stuck_retry</code>)与后撤(<code>max_escape_total</code>)全用尽；
                 或 close_to_goal 等待超 <code>close_to_goal_wait_timeout</code>(默认 5s)</li>
               <li><code>EMERGENCY_EXIT</code>：急停后无法自动恢复（<code>need_hover_stop_</code> 且已停稳）</li>
+              <li><code>RESUME_FAILED</code>：resume 后重建不出目标，且重试达
+                <code>max_consecutive_plan_fail</code>（约 30s）仍失败。
+                判定点在任务进行中，用独立预算 <code>resume_rebuild_fails_</code>，
+                不污染"连续规划失败"统计</li>
             </ul>
           </td>
           <td>由 <code>abandonMission()</code> 统一按 <code>!normal_done</code> 判定，<b>当拍立即发布</b>，随后回落 idle</td></tr>
@@ -331,7 +331,8 @@
         <tr><td><code>paused</code></td><td>bool</td><td><code>/mission/control</code> 是否 pause</td></tr>
         <tr><td><code>latched</code></td><td>bool</td><td>是否已进入终态 error（等同 <code>status_fatal_</code>）</td></tr>
         <tr><td><code>fatal_since_s</code></td><td>number</td><td>进入 error 后已经过多少秒；未进入为 0</td></tr>
-        <tr><td><code>problem</code></td><td>bool</td><td>存在故障（<code>replan_fail_count_ != 0</code> 或处于 <code>EMERGENCY_STOP</code>）。<b>仅诊断用，不影响 state</b></td></tr>
+        <tr><td><code>problem</code></td><td>bool</td><td>存在"可自恢复的故障"：<code>replan_fail_count_ != 0</code> / 重试退避中（<code>plan_retry_fails_ &gt; 0</code>，
+            含 resume 重建重试）/ resume 重建待完成 / 处于 <code>EMERGENCY_STOP</code>。<b>仅诊断用，不影响 state</b></td></tr>
         <tr><td><code>problem_since_s</code></td><td>number</td><td>故障已持续秒数。上层可据此自行决定"多久不恢复该报警"</td></tr>
         <tr><td><code>have_goal</code></td><td>bool</td><td>是否还有有效任务目标</td></tr>
         <tr><td><code>rid</code> / <code>traj_id</code></td><td>int</td><td>本轮重规划号 / 当前轨迹号（串日志用）</td></tr>
@@ -399,7 +400,12 @@
       <li><b>pause/resume 覆盖三个导航模式</b>：pause 时锁存任务目标（与到达判定同口径）；resume 按四级降级重建：① 重放外部 Path（TF 可用）→ ② world 系路径快照 → ③ 锁存目标 → ④ <b>都失败则任务失败</b>（<code>failed</code>，不是 <code>idle</code>）。无任务时的 resume 是空操作，不产生任何状态变化。
       已在目标容差内 resume 时按"已到达"收尾；门控期间收到的新目标/新路径记为 pending（<code>pending_goal_</code> /
       <code>pending_path_</code>），解冻或参考 TF 恢复后自动应用——不能用 <code>have_target_</code> 判断"有没有新目标"，
-      冻结期间旧任务还在。</li>
+      冻结期间旧任务还在。
+      <br><b>resume 不是一次规划尝试</b>：它只负责 <code>stopped → running</code>。重建不出目标时先回 <code>running</code>
+      并带退避重试重建（<code>resume_rebuild_pending_</code> + 独立预算 <code>resume_rebuild_fails_</code>），
+      所以 TF 恢复、瞬时故障消失后任务能自己接上；只有重试预算用尽才 <code>abandonMission("RESUME_FAILED")</code>。
+      重试期间状态为 <code>running</code> + <code>problem:true</code>，日志 <code>event=resume_rebuild_retry</code> /
+      <code>event=resume_rebuilt</code>。</li>
       <li><b>到达判定基准</b>：<code>mission_goal_pt_</code>（任务真实终点），目标被截断时用 <code>truncated_reachable_pt_</code>；滑动地图内判据带滞回（进入 0.20m / 退出 0.30m，速度进入 0.05 / 退出 0.10）。</li>
       <li><b>日志对照</b>：每次状态迁移打 <code>[fsm] event=state from=… to=… trigger=…</code>；失败收尾打 <code>event=mission_failed</code>，正常收尾打 <code>event=mission_done</code>。可用 <code>tools/log_query.py timeline run.log</code> 查看。</li>
     </ul>
