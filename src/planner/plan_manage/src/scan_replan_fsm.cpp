@@ -183,6 +183,11 @@ namespace scan_planner
     stuck_window_ = load_parameter<double>(node_, "fsm.finish_stuck_window", 3.0);
     stuck_progress_eps_ = load_parameter<double>(node_, "fsm.finish_progress_eps", 0.10);
     finish_timeout_extra_ = load_parameter<double>(node_, "fsm.finish_timeout_extra", 30.0);
+    // 等待到达判定的超时(秒)：只用于打破"close_to_goal 等待"分支的停摆
+    close_to_goal_wait_timeout_ =
+        load_parameter<double>(node_, "fsm.close_to_goal_wait_timeout", 5.0);
+    if (close_to_goal_wait_timeout_ <= 0.0)
+      close_to_goal_wait_timeout_ = 5.0;
     // 卡住后有限重试，重试期内不清目标
     max_stuck_retry_ = load_parameter<int>(node_, "fsm.max_stuck_retry", 3);
     // 重试用尽后的脱困后撤距离
@@ -2957,7 +2962,7 @@ namespace scan_planner
       //     所以走 STUCK_GIVEUP 而不是 CLOSE_TO_GOAL，让状态如实上报 failed，
       //     并由 updatePlannerStatus 在下一拍回落 idle。
       if (close_to_goal_wait_since_.nanoseconds() != 0 &&
-          (node_->now() - close_to_goal_wait_since_).seconds() > finish_timeout_extra_)
+          (node_->now() - close_to_goal_wait_since_).seconds() > close_to_goal_wait_timeout_)
       {
         RCLCPP_WARN(node_->get_logger(),
                     "[fsm] event=close_to_goal_wait_timeout rid=%llu waited=%.1fs "

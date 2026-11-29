@@ -72,6 +72,10 @@ scan_planner_node:
     fsm.status_speed_tol_exit: 0.10
     # 到达且停稳持续多久才判为 goal_reached(秒)
     fsm.status_stop_debounce: 1.0
+    # 等待"到达判定"的超时(秒)：CLOSE_TO_GOAL 之后主循环每拍提前 return 等 goal_reached，
+    # 该分支必须有兜底，否则 FSM 停摆。超时按 STUCK_GIVEUP(任务失败) 上报，不假报到达。
+    # 与 fsm.finish_timeout_extra 分开：后者是"执行一条轨迹的墙钟绝对上限"，调参动机不同。
+    fsm.close_to_goal_wait_timeout: 5.0
     # 心跳频率(Hz)：周期性重发当前状态；0 表示关闭
     fsm.status_heartbeat_hz: 1.0
     # 判定"目标变了"的位置阈值(米)：新目标点与上一次相差超过它才算新目标
