@@ -875,13 +875,33 @@ namespace scan_planner
                 goal_pt(0), goal_pt(1), goal_pt(2),
                 degraded(0), degraded(1), degraded(2), shift);
 
-    // 降级点成为新目标：规划、到达判定都以它为准
+    // 降级点成为新目标：规划、到达判定都以它为准。
+    //   先保存旧任务目标状态：下面任一重建步骤失败时必须整体回滚，
+    //   否则 mission_goal_pt_ 会停留在降级点，而 mission_goal_degraded_ 已回滚为
+    //   false，到达判定会拿一个"并未真正采用的降级点"做基准。
+    const Eigen::Vector3d saved_end_pt = end_pt_;
+    const Eigen::Vector3d saved_reference_end_pt = reference_end_pt_;
+    const Eigen::Vector3d saved_mission_goal_pt = mission_goal_pt_;
+    const bool saved_degraded = mission_goal_degraded_;
+    const bool saved_truncated = mission_goal_truncated_;
+    const bool saved_have_truncated_pt = have_truncated_reachable_pt_;
+    const Eigen::Vector3d saved_truncated_pt = truncated_reachable_pt_;
     end_pt_ = degraded;
     mission_goal_pt_ = degraded;
     mission_goal_degraded_ = true;
     mission_goal_truncated_ = false;
     truncated_reachable_pt_ = degraded;
     have_truncated_reachable_pt_ = true;
+
+    auto rollback_goal_state = [&]() {
+      end_pt_ = saved_end_pt;
+      reference_end_pt_ = saved_reference_end_pt;
+      mission_goal_pt_ = saved_mission_goal_pt;
+      mission_goal_degraded_ = saved_degraded;
+      mission_goal_truncated_ = saved_truncated;
+      have_truncated_reachable_pt_ = saved_have_truncated_pt;
+      truncated_reachable_pt_ = saved_truncated_pt;
+    };
 
     // 【必须在降级点确定后立刻重建全局轨迹】
     //   否则 getLocalTarget 仍从旧轨迹取样，前视点还指着原障碍终点，
@@ -912,10 +932,7 @@ namespace scan_planner
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                              "[fsm] event=goal_degrade_rollback rid=%llu reason=tf_unavailable to=(%.2f,%.2f)",
                              static_cast<unsigned long long>(replan_rid_), degraded(0), degraded(1));
-        end_pt_ = goal_pt;
-        mission_goal_degraded_ = false;
-        have_truncated_reachable_pt_ = false;
-        truncated_reachable_pt_ = Eigen::Vector3d::Zero();
+        rollback_goal_state();
         return false;
       }
       reference_end_pt_ = ref_to_world.inverse() * end_pt_;
@@ -936,9 +953,7 @@ namespace scan_planner
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                            "[fsm] event=goal_degrade_rollback rid=%llu reason=global_traj_failed to=(%.2f,%.2f)",
                            static_cast<unsigned long long>(replan_rid_), degraded(0), degraded(1));
-      end_pt_ = goal_pt;
-      mission_goal_degraded_ = false;
-      have_truncated_reachable_pt_ = false;
+      rollback_goal_state();
       return false;
     }
     // 判定基准变了，已进入的"到达候选"要重新计
