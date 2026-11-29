@@ -2264,8 +2264,9 @@ namespace scan_planner
                     "External RESUME: already within %.2fm of the goal; finishing as arrival",
                     status_goal_tol_);
         mission_goal_pt_ = resume_goal_pt_;
-        status_goal_ref_ = resume_goal_pt_;
-        status_goal_valid_ = true;
+        // 不动 status_goal_ref_/status_goal_valid_：这两个字段在 mode3 下是参考系口径，
+        //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较；任务马上收尾，
+        //   交给 abandonMission 统一清掉即可。
         status_target_valid_ = true;
         status_is_stop_ = false;
         changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
