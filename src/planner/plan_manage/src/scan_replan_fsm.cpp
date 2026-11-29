@@ -730,6 +730,27 @@ namespace scan_planner
     truncated_reachable_pt_ = Eigen::Vector3d::Zero();
   }
 
+  // 清掉 pause/门控期间缓存的"待应用目标/路径"与 resume 用的 world 快照。
+  //   任务终结时必须清：否则下一次 pause→resume 会拿上一个已结束任务的目标
+  //   把机器人重新拉起来；新目标接管时也必须清（armPlannerStatus 只清 pending）。
+  void SCANReplanFSM::clearResumeLatch()
+  {
+    have_resume_goal_ = false;
+    resume_waypoints_.clear();
+    pending_goal_ = false;
+    pending_path_ = false;
+  }
+
+  // 任务级目标状态（截断/降级标记 + 可达点缓存 + "上一次目标"）复位。
+  //   残留会让下一个任务的到达基准仍指向上一个任务的可达点（误报 goal_reached）；
+  //   status_goal_valid_ 也要清，否则在同一位置再下发目标时 is_new_goal 判 false，
+  //   不会走 resetMissionGoalState，残留标记会一直带下去。
+  void SCANReplanFSM::clearMissionGoalState()
+  {
+    resetMissionGoalState();
+    status_goal_valid_ = false;
+  }
+
   bool SCANReplanFSM::tryDegradeTarget(const Eigen::Vector3d &goal_pt)
   {
     auto map = planner_manager_ ? planner_manager_->grid_map_ : nullptr;
@@ -1960,14 +1981,27 @@ namespace scan_planner
 
   void SCANReplanFSM::updateHealthSummary()
   {
-    if (!node_) return;
+    if (!node_)
+      return;
     const rclcpp::Time now = node_->now();
     if (diagnostics_pub_ &&
         (last_diag_pub_time_.nanoseconds() == 0 || (now - last_diag_pub_time_).seconds() >= 1.0))
     {
-      std_msgs::msg::String msg;
-      msg.data = buildDiagnosticsJson();
-      diagnostics_pub_->publish(msg);
+      // buildDiagnosticsJson() 同样要拼接大量字符串；fatal 期间堆可能仍不可用，
+      //   异常若打穿定时器回调会让节点直接退出，与"恒报 error、等人工重启"的语义冲突。
+      //   诊断漏发一帧无所谓，状态话题（Safe 版发布）才是契约。
+      try
+      {
+        std_msgs::msg::String msg;
+        msg.data = buildDiagnosticsJson();
+        diagnostics_pub_->publish(msg);
+      }
+      catch (const std::bad_alloc &)
+      {
+        RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                              "[fsm] event=diagnostics_publish_failed rid=%llu reason=bad_alloc",
+                              static_cast<unsigned long long>(replan_rid_));
+      }
       last_diag_pub_time_ = now;
     }
     if (last_health_log_time_.nanoseconds() == 0 || (now - last_health_log_time_).seconds() >= 10.0)
@@ -2027,7 +2061,8 @@ namespace scan_planner
       resume_goal_pt_ = (mission_goal_truncated_ && have_truncated_reachable_pt_)
                             ? truncated_reachable_pt_
                             : mission_goal_pt_;
-      have_resume_goal_ = resume_goal_pt_.allFinite() && resume_goal_pt_.squaredNorm() > 1e-6;
+      // 只校验有限性：世界原点 (0,0,0) 是合法目标，不能拿坐标值当"有没有目标"的标志
+      have_resume_goal_ = resume_goal_pt_.allFinite();
     }
     else
     {
@@ -2635,8 +2670,10 @@ namespace scan_planner
       status_target_valid_ = false;
       status_is_stop_ = false;
       close_to_goal_waiting_ = false;
-      have_resume_goal_ = false;
-      resume_waypoints_.clear();
+      // 终态分支也要按"任务边界"清理，否则两套收尾会逐渐分叉
+      resetReferenceTfStopState();
+      clearResumeLatch();
+      clearMissionGoalState();
       changeFSMExecState(WAIT_TARGET, "FATAL");
       return;
     }
@@ -2666,15 +2703,10 @@ namespace scan_planner
     close_to_goal_waiting_ = false;
     status_hold_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 【必须清 pause 锁存】任务已经结束，锁存的目标/路径快照不能再留着：
-    //   否则下一次 pause→resume 会拿上一个已结束任务的目标把机器人重新拉起来。
-    have_resume_goal_ = false;
-    resume_waypoints_.clear();
-    // 任务终结 = 任务边界：TF 停机/跳变状态不能泄漏到下一个任务
+    // 【任务边界清理】任务已经结束：TF 停机状态、pause/门控缓存的目标与 world 快照
+    //   都不能留着，否则下一次 pause→resume 会拿上一个任务的目标把机器人重新拉起来。
     resetReferenceTfStopState();
-    pending_goal_ = false;
-    // 新路径也一并作废：任务都没了，再补应用一条旧路径只会把机器人拉起来
-    pending_path_ = false;
+    clearResumeLatch();
 
     if (isWaypointSequenceMode())
     {
@@ -2746,15 +2778,7 @@ namespace scan_planner
     // 【重置任务级目标状态】必须放在 requestGlobalReplan 之后：
     //   它靠 mission_goal_truncated_ 判断"截断任务不该再请求全局重规划"，
     //   提前清掉会改变这条既有行为。
-    //   降级/截断标记属于"这一次任务"，残留会让下一个任务被误判
-    //   （arrival_ref 仍指向上一个任务的可达点）。
-    //   status_goal_valid_ 也要清：否则在同一位置再下发目标时 is_new_goal 判 false，
-    //   不会走 resetMissionGoalState，残留标记会一直带下去。
-    mission_goal_truncated_ = false;
-    have_truncated_reachable_pt_ = false;
-    truncated_reachable_pt_ = Eigen::Vector3d::Zero();
-    mission_goal_degraded_ = false;
-    status_goal_valid_ = false;
+    clearMissionGoalState();
   }
 
   // 异常终止后请求全局规划器重规划。
@@ -3547,27 +3571,27 @@ namespace scan_planner
       return;
     status_fatal_ = true;
     status_fatal_since_ = node_->now();
-    setStatusReason(ReplanFailure::MEMORY_ERROR);
-    RCLCPP_ERROR(node_->get_logger(),
-                 "[fsm] event=fatal reason=%s rid=%llu detail=memory_unavailable "
-                 "action=restart_node",
-                 reason, static_cast<unsigned long long>(replan_rid_));
-    // 立即上报 error（状态转移要求立即上报，不等下一拍）。
-    //   【必须包 try/catch】buildStatusJson 会拼接大量 std::string；本函数是从
-    //   bad_alloc 的 catch 里调进来的，堆仍不可用时这里会二次抛出并打穿节点。
-    //   上报失败不影响正确性：状态标志已置位，下一次 tick 的
-    //   updatePlannerStatus() 仍会尝试上报（那时堆可能已恢复）。
+    // 【内存安全】本函数只会从 bad_alloc 的 catch 里被调用，因此每一步都可能再次抛出。
+    //   最危险的两条分配路径已经排除：原因表在 init() 里 reserve 过（push_back 不扩容），
+    //   状态发布走 publishPlannerStatusSafe()。剩下只有日志格式化，包在 try 里：
+    //   日志写不出来也不影响"终态已置位"这个事实，下一拍仍会尝试上报 error。
+    status_reason_ = ReplanFailure::MEMORY_ERROR;
     try
     {
-      publishPlannerStatus("error");
+      if (std::find(status_reasons_.begin(), status_reasons_.end(),
+                    ReplanFailure::MEMORY_ERROR) == status_reasons_.end())
+        status_reasons_.push_back(ReplanFailure::MEMORY_ERROR);
+      RCLCPP_ERROR(node_->get_logger(),
+                   "[fsm] event=fatal reason=%s rid=%llu detail=memory_unavailable "
+                   "action=restart_node",
+                   reason, static_cast<unsigned long long>(replan_rid_));
     }
     catch (const std::bad_alloc &)
     {
-      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                            "[fsm] event=status_publish_failed rid=%llu reason=bad_alloc "
-                            "detail=will_retry_next_tick",
-                            static_cast<unsigned long long>(replan_rid_));
+      // 堆已不可用：连日志都放弃，状态标志已经置位，语义不受影响
     }
+    // 立即上报 error（状态转移要求立即上报，不等下一拍）
+    publishPlannerStatusSafe("error");
   }
 
   // 从“当前轨迹”出发重新规划：

@@ -457,6 +457,10 @@ namespace scan_planner
     //   三个目标入口在确认"这是新目标"后、且必须在
     //   adjustGlobalTargetIfOccupied 之前调用。
     void resetMissionGoalState();
+    // 任务边界：清 pause/门控期间的待应用目标/路径与 world 快照
+    void clearResumeLatch();
+    // 任务边界：清任务级目标状态（截断/降级标记 + 可达点缓存）
+    void clearMissionGoalState();
     bool tryDegradeTarget(const Eigen::Vector3d &goal_pt);
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
