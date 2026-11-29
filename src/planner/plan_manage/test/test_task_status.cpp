@@ -5,6 +5,7 @@
 #include "plan_manage/task_status.h"
 
 using scan_planner::computeTaskState;
+using scan_planner::isRecoverableProblem;
 using scan_planner::statusNeedsPublish;
 using scan_planner::TaskState;
 using scan_planner::TaskStatusInput;
@@ -152,4 +153,32 @@ TEST(TaskStatusPublish, HeartbeatOnlyForStableStates)
   EXPECT_FALSE(statusNeedsPublish("failed", "failed", true, false));
   // 单发状态再次出现（不同名）仍要发
   EXPECT_TRUE(statusNeedsPublish("failed", "idle", true, false));
+}
+
+// resume 后"目标还没重建出来、正在重试"：任务仍在且目标未换算 → 必须报 running，
+//   不能因为"暂时没有目标"就掉成 idle，更不能在 resume 里直接判 failed。
+TEST(TaskStatus, ResumeRebuildRetryStaysRunning)
+{
+  TaskStatusInput in;
+  in.has_task = true;        // armPlannerStatus() 已把任务放回 running
+  in.target_valid = false;   // 重建没成功，end_pt_ 不可信
+  EXPECT_EQ(computeTaskState(in), TaskState::Running);
+
+  // 重建成功（目标换算完成）后依旧 running，直到到达判定成立
+  in.target_valid = true;
+  EXPECT_EQ(computeTaskState(in), TaskState::Running);
+  in.arrival_debounce_done = true;
+  EXPECT_EQ(computeTaskState(in), TaskState::GoalReached);
+}
+
+TEST(TaskStatusAvailability, RecoverableProblemTruthTable)
+{
+  // 无任何故障
+  EXPECT_FALSE(isRecoverableProblem(false, false, false, false));
+  // 任一成立即为问题（只影响 JSON 的 problem / problem_since_s）
+  EXPECT_TRUE(isRecoverableProblem(true, false, false, false));   // 短周期失败计数
+  EXPECT_TRUE(isRecoverableProblem(false, true, false, false));   // 重试退避中
+  EXPECT_TRUE(isRecoverableProblem(false, false, true, false));   // resume 待重建
+  EXPECT_TRUE(isRecoverableProblem(false, false, false, true));   // 急停
+  EXPECT_TRUE(isRecoverableProblem(true, true, true, true));
 }

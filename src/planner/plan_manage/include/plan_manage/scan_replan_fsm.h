@@ -388,6 +388,14 @@ namespace scan_planner
     //   true 时 getLocalTarget / monitorReferenceTransform 跳过参考系变换，
     //   避免对已经是 world 系的轨迹再做一次 toWorld（双重变换）。
     bool global_frame_is_world_{false};
+
+    // resume 后"目标还没重建出来、正在重试"：任务仍属于 running（不是 failed），
+    //   由 execFSMCallback 带退避重试重建；预算用尽后 abandonMission("RESUME_FAILED")。
+    bool resume_rebuild_pending_{false};
+    // resume 重建已失败次数（预算 = max_consecutive_plan_fail_）。
+    //   与 consecutive_plan_fails_ 分开：那些"重建"不是一次规划尝试，
+    //   混进去会污染"连续规划失败"这条统计（也会让 finishProcess 误触发）。
+    int resume_rebuild_fails_{0};
     // ---------- 门控期间收到的"待应用"目标 ----------
     // 冻结(motion_enabled=false)/暂停(pause)期间不能改 FSM 状态、不能规划，
     //   但收到的新目标/新路径要能生效：先记成 pending，解冻/恢复时统一应用。
@@ -474,6 +482,12 @@ namespace scan_planner
     void clearResumeLatch();
     // 任务边界：清任务级目标状态（截断/降级标记 + 可达点缓存）
     void clearMissionGoalState();
+    // 重建本任务的全局参考轨迹：① 缓存 Path（需其坐标系可换算）→ ② world 快照
+    //   → ③ 锁存目标。返回 true 表示 have_target_ 已就绪。
+    //   resume 首次调用与"重建失败后的重试"共用，保证两条路径判定一致。
+    bool rebuildTaskTarget();
+    // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
+    bool resumeAsArrivalIfAtGoal();
     bool tryDegradeTarget(const Eigen::Vector3d &goal_pt);
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
