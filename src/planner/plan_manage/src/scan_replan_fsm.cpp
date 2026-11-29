@@ -22,6 +22,7 @@
 #include <plan_manage/reference_frame_utils.h>
 #include <plan_manage/replan_retry.h>
 #include <plan_manage/local_target_utils.h>
+#include <plan_manage/task_status.h>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -1563,7 +1564,8 @@ namespace scan_planner
     publishLocalPath(info->position_traj_);
   }
 
-  // 状态发生切换时【立即发布】；同一状态才按 1Hz 心跳。
+  // 每个 tick 判定任务状态，按优先级发到 /local_planner/status：
+  //   状态发生切换时【立即发布】；同一状态才按 1Hz 心跳。
   //
   // 【设计】status 只描述**任务生命周期**，只由事件驱动迁移（不做时间推断）：
   //   · error       ← 确定性不可恢复（连停车轨迹都分配失败）
@@ -1573,6 +1575,10 @@ namespace scan_planner
   //   · running     ← 有目标、未到达、未失败
   //   · goal_reached← 到达三条条件成立且去抖满（单发）
   // 能自恢复的故障一律留在 running，用 problem 字段表达，不升级状态。
+  //
+  // 【可测试性】"该报哪个状态"与"要不要发"都是纯函数，见 task_status.h
+  //   （computeTaskState / statusNeedsPublish，配 test/test_task_status.cpp）。
+  //   本函数只把时间相关的部分（滞回 + 去抖）算成布尔量，再调用它们。
   void SCANReplanFSM::updatePlannerStatus()
   {
     const rclcpp::Time now = node_->now();
@@ -1580,56 +1586,24 @@ namespace scan_planner
         status_heartbeat_hz_ > 1e-6 &&
         (now - status_last_pub_time_).seconds() >= 1.0 / status_heartbeat_hz_;
 
-    std::string state;
+    TaskStatusInput in;
+    in.fatal = status_fatal_;
+    in.externally_stopped = externally_stopped_;
+    in.has_task = status_have_goal_;
+    in.task_failed = status_task_failed_;
+    in.reached = status_is_stop_;
+    in.target_valid = status_target_valid_;
 
-    // ① 进程内终态：最高优先级，任何状态都可被它覆盖（含 stopped）
-    if (status_fatal_)
+    // 到达判定只在"正常执行"这一层才需要算（其它分支用不到，也不该动计时器）：
+    // 分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
+    //   - 进入候选：距目标(2D) < status_goal_tol_ 且 速度 < status_speed_tol_
+    //   - 候选期间：目标点锁存进 status_goal_snapshot_（end_pt_ 会随定位刷新而漂移，
+    //               锁存保证判定基准稳定），并用更宽的退出阈值判断是否掉出候选
+    //   - 连续保持 >= status_stop_debounce_ → goal_reached（只发一次）
+    const bool run_arrival_check = !in.fatal && !in.task_failed && !in.externally_stopped &&
+                                   in.has_task && !in.reached && in.target_valid;
+    if (run_arrival_check)
     {
-      state = "error";
-    }
-    // ② 外部暂停。但只在"有任务"时才算 stopped：
-    //    idle 时任务还没开始，pause 无从谈起，按规格维持 idle。
-    else if (externally_stopped_ && status_have_goal_)
-    {
-      state = status_name_paused_;
-    }
-    // ②' 无任务时的 pause：不改变状态（维持 idle，不因门控而变成 stopped）
-    else if (externally_stopped_)
-    {
-      state = "idle";
-    }
-    // ③ 任务失败（单发）。必须排在 idle 之前：abandonMission 已清 status_have_goal_，
-    //    否则这次失败会被报成 idle，上层看不到"这个任务失败了"。
-    //    abandonMission 通常在置位当拍就立即发布过一次；这里兜住"没走那条路"的情况
-    //    （理论上不会发生），发布后清零，下一拍回落 idle。
-    else if (status_task_failed_)
-    {
-      state = "failed";
-      status_task_failed_ = false;
-    }
-    // ④ 没有任务目标
-    else if (!status_have_goal_)
-    {
-      state = "idle";
-    }
-    // ⑤ 已到达、且 goal_reached 已发过一次 → 转为 idle，等待新目标
-    else if (status_is_stop_)
-    {
-      state = "idle";
-    }
-    // ⑥ 目标点还没换算到 world 系（mode3 刚收到新路径、参考 TF 尚未就绪）。
-    //    此时 end_pt_ 不可信，不能做到达判定，否则会拿陈旧/未初始化的目标误判"已到达"。
-    else if (!status_target_valid_)
-    {
-      state = "running";
-    }
-    else
-    {
-      // 到达判定：分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
-      //   - 进入候选：距目标(2D) < status_goal_tol_ 且 速度 < status_speed_tol_
-      //   - 候选期间：目标点锁存进 status_goal_snapshot_（end_pt_ 会随定位刷新而漂移，
-      //               锁存保证判定基准稳定），并用更宽的退出阈值判断是否掉出候选
-      //   - 连续保持 >= status_stop_debounce_ → goal_reached（只发一次）
       const double speed_now = odom_vel_.norm();
       const bool candidate_active = status_hold_since_.nanoseconds() != 0;
 
@@ -1640,16 +1614,10 @@ namespace scan_planner
         {
           // 掉出候选窗口（滞回）→ 计时清零，重新判断
           status_hold_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-          state = "running";
         }
         else if ((now - status_hold_since_).seconds() >= status_stop_debounce_)
         {
-          status_is_stop_ = true;
-          state = "goal_reached";
-        }
-        else
-        {
-          state = "running";
+          in.arrival_debounce_done = true;
         }
       }
       else
@@ -1675,48 +1643,47 @@ namespace scan_planner
           // 进入到达候选：锁存目标点 + 开始去抖计时
           status_hold_since_ = now;
           status_goal_snapshot_ = arrival_ref;
-          state = "running";
+        }
+        else if (arrived)
+        {
+          // 已到达（去抖中/仍在滑行）→ 不算问题
+          status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+          status_reason_ = ReplanFailure::NONE;
+          status_reasons_.clear();
+        }
+        else if (problem)
+        {
+          if (status_problem_since_.nanoseconds() == 0)
+            status_problem_since_ = now;
         }
         else
         {
-          state = "running";
-          if (!arrived)
-          {
-            if (problem)
-            {
-              if (status_problem_since_.nanoseconds() == 0)
-                status_problem_since_ = now;
-            }
-            else
-            {
-              status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-              status_reason_ = ReplanFailure::NONE;
-              status_reasons_.clear();
-            }
-          }
-          else
-          {
-            // 已到达（去抖中/仍在滑行）→ 不算问题
-            status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-            status_reason_ = ReplanFailure::NONE;
-            status_reasons_.clear();
-          }
+          status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+          status_reason_ = ReplanFailure::NONE;
+          status_reasons_.clear();
         }
       }
     }
 
-    // 状态切换 → 立即发布；同状态 → 1Hz 心跳（goal_reached / failed 都是单发，不心跳）
-    // 【V17】比较对象必须是"门控后的实际状态"，与 status_last_state_ 的存储口径一致，
+    const TaskState state = computeTaskState(in);
+    // stopped 的名字可由参数覆盖（下游要兼容旧的 "stopped" 时改参数即可）
+    const std::string name =
+        (state == TaskState::Stopped) ? status_name_paused_ : taskStateName(state);
+    // 比较对象必须是"门控后的实际状态"，与 status_last_state_ 的存储口径一致，
     //   否则 disabled/paused 期间每 10 ms 都会被判成一次切换并重发。
-    const std::string effective = gateStatusNameForStatus(state);
-    if (effective != status_last_state_)
-    {
-      publishPlannerStatus(state);
-    }
-    else if (effective != "goal_reached" && effective != "failed" && heartbeat_due)
-    {
-      publishPlannerStatus(state);
-    }
+    const std::string effective = gateStatusNameForStatus(name);
+
+    bool published = true;
+    if (statusNeedsPublish(effective, status_last_state_,
+                           taskStateIsSingleShot(state), heartbeat_due))
+      published = publishPlannerStatusSafe(name);
+
+    // 【单发语义】failed 只有确认发出去之后才消费标记：发不出去（堆紧张）就留给下一拍补发。
+    if (state == TaskState::Failed && published)
+      status_task_failed_ = false;
+    // goal_reached 是既成事实：必须置位，否则下一拍会重新进入到达判定并反复上报。
+    if (state == TaskState::GoalReached)
+      status_is_stop_ = true;
   }
 
   // 把 error 锁存施加到状态名上；未使能不再覆盖任务状态。
@@ -1753,15 +1720,39 @@ namespace scan_planner
     status_last_state_ = out;
   }
 
+  // 发布状态，但把内存分配失败挡在 FSM 之外。
+  //   进入 fatal 之后堆可能仍不可用（buildStatusJson 会拼接大量 std::string），
+  //   而本函数每拍都可能被调用；异常一旦打穿定时器回调，整个节点会退出，
+  //   与"fatal 后恒报 error、等人工重启"的语义不符。
+  //   返回 false 表示这一帧没发出去，调用方据此决定是否保留单发标记以便下一拍补发。
+  bool SCANReplanFSM::publishPlannerStatusSafe(const std::string &state)
+  {
+    try
+    {
+      publishPlannerStatus(state);
+      return true;
+    }
+    catch (const std::bad_alloc &)
+    {
+      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                            "[fsm] event=status_publish_failed rid=%llu state=%s reason=bad_alloc",
+                            static_cast<unsigned long long>(replan_rid_), state.c_str());
+      return false;
+    }
+  }
+
   // “如果没有门控，本该报什么状态”：只读、无副作用，供 JSON 的 inner 字段使用。
   //   门控（未使能/暂停）期间用于诊断"本来应该是什么状态"。
-  //   注意：这里只看稳定态，单发的 failed / goal_reached 不参与（它们不需要 inner）。
+  //   注意：这里只看稳定态，单发的 failed / goal_reached 不参与（它们不需要 inner）；
+  //   与 updatePlannerStatus 共用同一个纯函数，避免两套判定各自漂移。
   std::string SCANReplanFSM::statusInnerState() const
   {
-    if (status_fatal_)                            return "error";
-    if (!status_have_goal_)                       return "idle";
-    if (status_is_stop_)                          return "idle";
-    return "running";
+    TaskStatusInput in;
+    in.fatal = status_fatal_;
+    in.has_task = status_have_goal_;
+    in.reached = status_is_stop_;
+    in.target_valid = true;  // inner 不区分"目标尚未换算"，两种都报 running
+    return taskStateName(computeTaskState(in));
   }
 
   std::string SCANReplanFSM::buildStatusJson(const std::string &state)
