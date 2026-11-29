@@ -206,7 +206,8 @@
         <tr>
           <td><code>error</code></td>
           <td><b>FATAL</b>：<code>callEmergencyStop()</code> 连停车轨迹都分配失败（<code>bad_alloc</code>）→ <code>enterFatalError()</code></td>
-          <td><b>进程内终态</b>：不再自动清除，进入后 FSM / 碰撞检查 early-return</td>
+          <td><b>进程内终态</b>：不再自动清除，进入后 FSM / 碰撞检查 early-return，
+            且忽略 <code>/mission/control</code>（pause/resume 不再改状态）</td>
           <td><code>enterFatalError()</code></td>
         </tr>
         <tr>
@@ -237,8 +238,8 @@
         <tr>
           <td><code>goal_reached</code></td>
           <td><b>ARRIVE</b>：距任务目标 2D &lt; <code>status_goal_tol</code>(0.20m) 且速度 &lt; <code>status_speed_tol</code>(0.05)，持续 <code>status_stop_debounce</code>(1.0s)</td>
-          <td><b>单发一帧</b>：下一拍回落 <code>idle</code></td>
-          <td><code>updatePlannerStatus()</code> 到达判定</td>
+          <td><b>单发一帧</b>：同一拍主循环收口结束任务，下一拍回落 <code>idle</code></td>
+          <td><code>updatePlannerStatus()</code> 判定 + <code>execFSMCallback()</code> 收口</td>
         </tr>
       </tbody>
     </table>
@@ -265,10 +266,12 @@
 
         <tr><td><code>running</code></td><td><code>goal_reached</code></td>
           <td>到任务目标 2D &lt; 0.20m 且速度 &lt; 0.05，持续 1.0s（带 0.30m / 0.10 滞回 + 目标点快照）</td>
-          <td><b>单发一帧</b>；<code>status_is_stop_=true</code></td></tr>
+          <td><b>单发一帧</b>；<code>status_is_stop_=true</code>，<b>同一拍</b>内由
+            <code>execFSMCallback()</code> 统一收口 → <code>abandonMission("GOAL_REACHED")</code>
+            （不再要求 FSM 正处于 <code>EXEC_TRAJ</code>：到点时可能停在 GEN_NEW_TRAJ / REPLAN_TRAJ）</td></tr>
 
         <tr><td><code>goal_reached</code></td><td><code>idle</code></td>
-          <td>下一拍（<code>status_is_stop_</code> 命中分支 ⑤）</td>
+          <td>下一拍（收口后 <code>!status_have_goal_</code>，命中分支 ④）</td>
           <td>到达事件作废，等新目标</td></tr>
 
         <tr><td><code>running</code></td><td><code>stopped</code></td>
@@ -289,7 +292,8 @@
         <tr><td><code>running</code></td><td><code>failed</code></td>
           <td><b>EXHAUST</b>：三个放弃出口之一触发
             <ul style="margin-top:4px">
-              <li><code>CONSECUTIVE_FAIL_LIMIT</code>：连续失败 ≥ <code>max_consecutive_plan_fail</code>(30)，只认真实进展才清零</li>
+              <li><code>CONSECUTIVE_FAIL_LIMIT</code>：连续失败 ≥ <code>max_consecutive_plan_fail</code>(30)，只认真实进展才清零；
+                <b>该参数为 0 表示不限制</b>（此时不会因连续失败自动判 failed）</li>
               <li><code>STUCK_GIVEUP</code>：卡住 + 重试(<code>max_stuck_retry</code>)与后撤(<code>max_escape_total</code>)全用尽；
                 或 close_to_goal 等待超 <code>close_to_goal_wait_timeout</code>(默认 5s)</li>
               <li><code>EMERGENCY_EXIT</code>：急停后无法自动恢复（<code>need_hover_stop_</code> 且已停稳）</li>
@@ -393,7 +397,13 @@
   <div class="card">
     <h2>补充说明</h2>
     <ul class="note">
-      <li><b>只由事件迁移</b>：本状态机不做"持续 N 秒就判失败"这类时间推断。唯一的超时是 <code>close_to_goal</code> 等待超过 <code>fsm.close_to_goal_wait_timeout</code>（默认 5.0s；与执行上限 <code>fsm.finish_timeout_extra</code> 是两个参数）——它只用于打破 FSM 停摆，结果仍按 <code>STUCK_GIVEUP</code>（任务失败）上报，而不是假报到达。</li>
+      <li><b>到达收口唯一</b>：<code>goal_reached</code> 由主循环在所有门控之后统一消费并
+        <code>abandonMission("GOAL_REACHED")</code>；到达判定只有 <code>updatePlannerStatus()</code> 一处，
+        "结束任务"也只有这一条路径——不会出现"报了 <code>goal_reached</code> 但 FSM 还在重试、最后又报 <code>failed</code>"。</li>
+      <li><b>只由事件迁移</b>：本状态机不做"持续 N 秒就判失败"这类时间推断。唯一的超时是 <code>close_to_goal</code> 等待超过 <code>fsm.close_to_goal_wait_timeout</code>（默认 5.0s；与执行上限 <code>fsm.finish_timeout_extra</code> 是两个参数）——它只用于打破 FSM 停摆，结果仍按 <code>STUCK_GIVEUP</code>（任务失败）上报，而不是假报到达。
+        等待期间若掉出到达窗口（不在候选且距判定基准 &gt; <code>status_goal_tol_exit</code>），
+        会立即取消等待（<code>event=close_to_goal_wait_cancelled</code>）回到规划/重建，
+        不再空等 5s 后误判失败。</li>
       <li><b>单发语义</b>：<code>goal_reached</code> 与 <code>failed</code> 都只上报一帧，下一拍自动回落 <code>idle</code>。下游若只在"状态变化时"收消息，需要能处理这种瞬时值；<code>transient_local</code> 重连只会拿到最新的 <code>idle</code>。</li>
       <li><b>error 的边界</b>：唯一触发点是"连停车轨迹都分配失败"。这不是"某条轨迹算不出来"，而是堆已无最小可用块——继续规划 / 请求全局重规划只会再次 <code>bad_alloc</code>。因此进入后 FSM 与碰撞检查都停止，等待重启。</li>
       <li><b>error 无持久化</b>：<code>status_fatal_</code> 是普通成员变量，<code>init()</code> 里置 false；不存在"重启后还在 error"的情况，重启即 <code>idle</code>。</li>
