@@ -135,8 +135,12 @@ namespace scan_planner
     double stuck_window_{3.0};
     // 窗口内距离至少要比历史最小值再小这么多才算"有进展"(米)
     double stuck_progress_eps_{0.05};
-    // 绝对上限(秒)：t_cur > 轨迹时长 + 它 才强制收尾，只防死循环
+    // 绝对上限(秒)：执行一条轨迹的墙钟超过 "轨迹时长 + 它" 才强制收尾，只防死循环
     double finish_timeout_extra_{30.0};
+    // 等待到达判定（close_to_goal_waiting_）的超时(秒)：该分支每拍提前 return，
+    //   必须有兜底才不至于让 FSM 停摆。它只用于"打破停摆"，结果按 STUCK_GIVEUP 上报，
+    //   不是"到达"。独立成参数：与 finish_timeout_extra_ 的调参动机完全不同。
+    double close_to_goal_wait_timeout_{5.0};
     // 卡住后有限重试次数；重试期内不清目标
     int max_stuck_retry_{3};
     // 重试用尽后的脱困后撤距离 [m]
