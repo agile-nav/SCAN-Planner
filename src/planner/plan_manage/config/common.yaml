@@ -55,7 +55,7 @@ scan_planner_node:
     fsm.emergency_time: 1.0
     # 是否允许紧急停止后自动恢复（速度降到很低时重新尝试规划）
     fsm.fail_safe: true
-    # 连续规划失败超过这个次数，就强制进入紧急停止
+    # 连续规划失败超过这个次数，就强制进入紧急停止（必须 >=1；0 会被钳到 1）
     fsm.max_replan_fail_count: 20
     # /motion_enabled 的初始值：真机必须等遥控器 START(默认 false)；
     # 仿真没有遥控器，run.launch.py 的 auto_enable=true 会在仿真下把它置 true，否则不会动。
@@ -98,6 +98,10 @@ scan_planner_node:
     fsm.escape_duration: 3.0
     # 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     fsm.stop_traj_on_finish: true
+    # 急停最长持续时间(秒)：超过后按 EMERGENCY_EXIT 结束任务（<=0 关闭）。
+    #   用于兜住 fail_safe=false 的碰撞急停、TF 跳变后重规划失败且没有新路径的急停，
+    #   避免任务永远停在 running + problem=true。
+    fsm.emergency_stop_timeout: 30.0
     # ---- 异常终止后自动请求全局重规划 ----
     # 非正常结束任务（卡死放弃 / 连续失败 / 急停退出）时，向 /goal_3d 重发一次
     # 目标点，让全局规划器用其实时里程计作起点、重新规划一条到目标的路径。

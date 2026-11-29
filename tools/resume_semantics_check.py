@@ -47,6 +47,10 @@ class ResumeProbe(Node):
         path_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                               durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.path_pub = self.create_publisher(Path, "/global_path", path_qos)
+        # 记录暂停期间是否真的来了新路径：此时 resume 启动它是正确行为，
+        #   不能和"旧 last_global_path_ 被错误重放"混为一谈。
+        self.path_count = 0
+        self.create_subscription(Path, "/global_path", self._on_path, path_qos)
         self.goal_pub = self.create_publisher(PoseStamped, "/move_base_simple/goal", 1)
         self.ctrl_pub = self.create_publisher(String, "/mission/control", 10)
         self.tf_pub = TransformBroadcaster(self)
@@ -58,6 +62,9 @@ class ResumeProbe(Node):
         for topic in ("/quad_0/body_pose", "/body_pose"):
             self.create_subscription(Odometry, topic, self._on_odom, 10)
         self.create_timer(0.1, self._tick_tf)
+
+    def _on_path(self, _msg):
+        self.path_count += 1
 
     def _on_odom(self, msg):
         self._odom_xy = (msg.pose.pose.position.x, msg.pose.pose.position.y)
@@ -221,12 +228,20 @@ def case2_idle_pause_resume(probe):
         print("  SKIP: 当前仍有任务在跑，无法构造'无任务'前置")
         return True
     probe.records.clear()
+    paths_before = probe.path_count
     probe.control("pause")
     probe.pump(2.5)
     probe.control("resume")
     probe.pump(3.5)
-    ok = probe.seq()[-1:] == ["idle"] and probe.count("failed") == 0
-    print(f"  状态序列: {' -> '.join(probe.seq()) or '(空)'}")
+    if probe.path_count > paths_before:
+        print("  SKIP: 暂停期间收到新的 /global_path；resume 启动它属于正常新任务")
+        return True
+    seq = probe.seq()
+    # 不能只看最终状态：旧实现会在 resume 后短暂重放 last_global_path_，
+    #   序列变成 idle -> running -> goal_reached -> idle，最终仍是 idle。
+    ok = (seq[-1:] == ["idle"] and "running" not in seq and
+          "goal_reached" not in seq and probe.count("failed") == 0)
+    print(f"  状态序列: {' -> '.join(seq) or '(空)'}")
     print(f"  failed 次数: {probe.count('failed')}")
     return ok
 
