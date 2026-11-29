@@ -523,8 +523,16 @@ namespace scan_planner
     // 让规划总管生成一条“从当前位置到目标”的全局轨迹
     //   先把参考系变换设为单位阵：mode1/2 的轨迹本来就在 world 系，
     //   不能沿用上一次 mode3 遗留的 reference_to_world（会有双重变换）。
+    //
+    // 同时把 start_pt_/start_vel_/start_acc_ 对齐到当前实测状态：
+    //   adjustGlobalTargetIfOccupied() 触发目标降级时，tryDegradeTarget()
+    //   内部会用 start_pt_ 重建全局轨迹；如果不更新，它会从上一个任务的
+    //   起点（首次任务时甚至是 0,0,0）重建，而不是从机器人当前位置出发。
+    start_pt_ = odom_pos_;
+    start_vel_ = odom_vel_;
+    start_acc_.setZero();
     planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
-    success = planner_manager_->planGlobalTraj(odom_pos_, odom_vel_, Eigen::Vector3d::Zero(), end_pt_, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+    success = planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
 
     // 全局轨迹成功后再检查：目标点是否落在障碍里
     if (success)
