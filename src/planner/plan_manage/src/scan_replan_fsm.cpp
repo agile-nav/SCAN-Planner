@@ -4349,6 +4349,22 @@ namespace scan_planner
     return t;
   }
 
+  // 复位参考 TF 的停机/跳变状态（任务边界：pause、任务终结）。
+  //   否则 reference_tf_stop_ 一旦置位就再没机会清除（清它的地方只有
+  //   EMERGENCY_STOP 的 TF_RECOVERED 分支），resume 后 TF 再丢也不会急停；
+  //   reference_tf_missing_since_ 残留则会让下次缺失的 grace 被当成已用尽。
+  void SCANReplanFSM::resetReferenceTfStopState()
+  {
+    const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
+    reference_tf_stop_ = false;
+    reference_tf_jump_failed_ = false;
+    reference_jump_replan_ = false;
+    reference_tf_stop_since_ = zero;
+    reference_tf_missing_since_ = zero;
+    // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较。
+    have_last_reference_transform_ = false;
+  }
+
   // 查询“参考坐标系 → world 系”的变换（用当前执行中那条路径的坐标系）。
   bool SCANReplanFSM::lookupReferenceTransform(Eigen::Isometry3d &reference_to_world)
   {
