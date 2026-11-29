@@ -182,6 +182,11 @@ namespace scan_planner
     rclcpp::Time last_global_replan_time_{0, 0, RCL_ROS_TIME};
     // 收尾时是否发一条“停在原地”轨迹让控制器刹停（P1）
     bool stop_traj_on_finish_{true};
+    // 急停最长持续时间(秒)：超过后按 EMERGENCY_EXIT 结束任务（<=0 关闭）。
+    //   覆盖 fail_safe=false 的碰撞急停、以及 TF 跳变后重规划失败且没有新路径的急停，
+    //   避免任务永远停在 running + problem。
+    double emergency_stop_timeout_{30.0};
+    rclcpp::Time emergency_stop_since_{0, 0, RCL_ROS_TIME};
     // 到达且停稳持续多久才判为 goal_reached(秒)
     double status_stop_debounce_{1.0};
     // 心跳频率(Hz)：周期性重发当前状态；0 表示关闭
@@ -328,6 +333,12 @@ namespace scan_planner
     bool exec_no_progress_{false};
     // 上一次发布的状态（用于状态切换时立即上报）
     std::string status_last_state_;
+    // 当前状态从何时开始（用于 JSON 的 state_since_s；状态切换时更新）
+    rclcpp::Time status_state_since_{0, 0, RCL_ROS_TIME};
+    // 任务序号：每次 armPlannerStatus() 开启一个新任务时 +1，用于关联事件与轨迹。
+    uint64_t task_seq_{0};
+    // 单发事件序号：每成功发布一次 failed / goal_reached +1，订阅端可据此去重/对齐。
+    uint64_t event_seq_{0};
     // ---------- 可观测性：单发事件的粘性记录 ----------
     // failed / goal_reached 只发一帧（下拍回落 idle），晚订阅者或短暂断链会漏掉，
     //   transient_local 也只保留最新那一帧。这里累计次数与最近一次的原因/时刻，
@@ -361,7 +372,7 @@ namespace scan_planner
     rclcpp::Time close_to_goal_wait_since_{0, 0, RCL_ROS_TIME};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
-    std::string status_name_paused_{"paused"};
+    std::string status_name_paused_{"stopped"};
 
     // 最近的失败原因（供 error 的 reason 字段）
     ReplanFailure status_reason_{ReplanFailure::NONE};
@@ -478,6 +489,12 @@ namespace scan_planner
     //   三个目标入口在确认"这是新目标"后、且必须在
     //   adjustGlobalTargetIfOccupied 之前调用。
     void resetMissionGoalState();
+    // 清掉"到达候选"的计时与目标快照。目标失效、参考系跳变、任务边界时调用，
+    //   避免用旧快照在目标已经变化后又判一次 goal_reached。
+    void resetArrivalCandidate();
+    // 当前任务目标不再可信：置 target_valid=false 并清到达候选。
+    //   新目标/重建任务开始时先调用，只有真正换算成功后才重新置 true。
+    void invalidateTaskTarget();
     // 任务边界：清 pause/门控期间的待应用目标/路径与 world 快照
     void clearResumeLatch();
     // 任务边界：清任务级目标状态（截断/降级标记 + 可达点缓存）
@@ -543,8 +560,9 @@ namespace scan_planner
     std::string gateStatusName(const std::string &state) const;
     // status 话题专用门控：不再用 disabled 覆盖任务状态，仅保留 error 锁存
     std::string gateStatusNameForStatus(const std::string &state) const;
-    // 把状态拼成 JSON（state / msgs）
-    std::string buildStatusJson(const std::string &state);
+    // 把状态拼成 JSON（state / msgs / state_since / task_id / event_seq）
+    std::string buildStatusJson(const std::string &state, uint64_t event_seq,
+                                const rclcpp::Time &state_since);
     // 运行统计与诊断
     void recordReplanResult(bool ok, ReplanFailure reason, double ms);
     void updateHealthSummary();
