@@ -3138,6 +3138,42 @@ namespace scan_planner
     // updatePlannerStatus() 已先发布 goal_reached，这里再清目标转 idle。
     if (close_to_goal_waiting_ && exec_state_ != EMERGENCY_STOP)
     {
+      // 兜底计时必须有效：本分支的出口只有"到达"与"超时"两个，
+      //   since 为 0 会让超时永不成立（FSM 永久停摆）。这里顺手补一次。
+      if (close_to_goal_wait_since_.nanoseconds() == 0)
+        close_to_goal_wait_since_ = node_->now();
+
+      // 【掉出到达窗口就退出等待】等待期间机器人可能滑出滞回窗口
+      //   （status_goal_tol_exit_），或者先被急停打断过（本分支在急停期间整体跳过，
+      //   而 updatePlannerStatus 会把候选计时清零）。继续空等只能等到超时，
+      //   然后按 STUCK_GIVEUP 报 failed——但"回到规划/重建"才是正确动作。
+      //   判定基准与到达判定同口径：截断时用 truncated_reachable_pt_。
+      {
+        const Eigen::Vector3d arrival_ref =
+            (mission_goal_truncated_ && have_truncated_reachable_pt_) ? truncated_reachable_pt_
+                                                                     : mission_goal_pt_;
+        const double d_goal = (arrival_ref.head<2>() - odom_pos_.head<2>()).norm();
+        if (status_hold_since_.nanoseconds() == 0 && d_goal > status_goal_tol_exit_)
+        {
+          close_to_goal_waiting_ = false;
+          RCLCPP_INFO(node_->get_logger(),
+                      "[fsm] event=close_to_goal_wait_cancelled rid=%llu dist=%.2fm",
+                      static_cast<unsigned long long>(replan_rid_), d_goal);
+          if (have_target_)
+          {
+            // 还有全局轨迹：回去重新规划，别在这里空等
+            changeFSMExecState(GEN_NEW_TRAJ, "CLOSE_TO_GOAL_DRIFT");
+          }
+          else
+          {
+            // resume-as-arrival 场景（没有全局轨迹）：回到重建重试
+            resume_rebuild_pending_ = true;
+            setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+          }
+          return;
+        }
+      }
+
       // 【超时兜底】到达判定可能永远不成立（机器人被卡住/漂移/目标基准变化），
       //   而本分支会每拍提前 return，FSM 就此停摆且不触发任何看门狗。
       //   注意语义：超时说明"本任务没能真正到达"，不是"到达"——
