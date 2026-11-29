@@ -328,7 +328,6 @@ namespace scan_planner
     bool exec_no_progress_{false};
     // 上一次发布的状态（用于状态切换时立即上报）
     std::string status_last_state_;
-    // 本次 error 期间出现过的所有失败原因（去重、按首次出现顺序）
     // ---------- 可观测性：单发事件的粘性记录 ----------
     // failed / goal_reached 只发一帧（下拍回落 idle），晚订阅者或短暂断链会漏掉，
     //   transient_local 也只保留最新那一帧。这里累计次数与最近一次的原因/时刻，
@@ -338,6 +337,7 @@ namespace scan_planner
     std::string last_fail_reason_;
     rclcpp::Time last_fail_time_{0, 0, RCL_ROS_TIME};
     rclcpp::Time last_reached_time_{0, 0, RCL_ROS_TIME};
+    // 本次 error 期间出现过的所有失败原因（去重、按首次出现顺序）
     std::vector<ReplanFailure> status_reasons_;
     // 【进程内终态】状态不可信、必须重启节点才能恢复。
     //   只在"确定性证据"成立时置位：连最小分配（停车轨迹）都失败。
@@ -487,11 +487,11 @@ namespace scan_planner
     // 取“本次规划实际要用的”参考系变换：global_data_ 已是 world 系时返回单位阵。
     //   ok=false 表示参考 TF 不可用（仅 mode3 且非 world 快照时会失败）。
     Eigen::Isometry3d effectiveReferenceTransform(bool &ok);
-    // 监控参考 TF 的新鲜度与跳变；返回 true 表示当前应停止推进
     // 复位参考 TF 的停机/跳变状态（任务边界：pause、任务终结）。
     //   否则 reference_tf_stop_ 一旦置位就再也没有机会清除（清它的地方只有
     //   EMERGENCY_STOP 的 TF_RECOVERED 分支），resume 后 TF 再丢也不会急停。
     void resetReferenceTfStopState();
+    // 监控参考 TF 的新鲜度与跳变；返回 true 表示当前应停止推进
     bool monitorReferenceTransform();
     void finishProcess();
     // 发布机器人自身外形（前后两个圆柱），在 RViz 里看得到

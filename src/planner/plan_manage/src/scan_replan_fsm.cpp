@@ -1386,7 +1386,7 @@ namespace scan_planner
   // 外部使能回调：false → 冻结轨迹时钟、不规划、不发布；true → 恢复。
   //   解冻要区分两件事，顺序不能反：
   //     ① 冻结期间收到了新路径/新目标 → 那是**新任务**，必须优先应用。原来用
-  //        `!have_target_` 当代价：冻结时旧任务的 have_target_ 仍为 true，新目标
+  //        `!have_target_` 当判据：冻结时旧任务的 have_target_ 仍为 true，新目标
   //        会被静默丢掉（mode1 的 RViz 目标只发一次，丢了就再也不会来）；
   //     ② 什么都没收到 → 回到"继续旧任务"（轨迹时钟解冻即可，不需要重建）。
   void SCANReplanFSM::motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
