@@ -1345,7 +1345,14 @@ namespace scan_planner
 
     // 原有逻辑：底盘原地转向 / 外部未使能期间 → 冻结轨迹时钟
     if (go2_execution_frozen_ || !motion_enabled_)
+    {
       info->start_time_ += rclcpp::Duration::from_seconds(dt);
+      // 【同一把尺子】hard_cap 用的是"墙钟自提交以来的秒数"，冻结期间也不该计入：
+      //   否则原地转向 / 长时禁能累积够 duration + finish_timeout_extra_ 后，
+      //   一恢复就被判"执行超时"（一次无谓的 STUCK_RETRY，重试用满还会去后撤/放弃）。
+      if (traj_commit_wall_.nanoseconds() != 0)
+        traj_commit_wall_ += rclcpp::Duration::from_seconds(dt);
+    }
   }
 
   // 收到新目标时进入 running；若之前是 goal_reached，这里把它重置。
@@ -2195,6 +2202,9 @@ namespace scan_planner
     // 参考 TF 的停机/跳变状态属于"这一次执行"：暂停后轨迹已清，恢复会重建任务，
     //   必须一起复位（见 resetReferenceTfStopState，含参考系跳变检测的基准）。
     resetReferenceTfStopState();
+    // 轨迹墙钟锚点跟着轨迹一起作废：resume 会重新规划一条并重新打点，
+    //   留着旧锚点会让 hard_cap 把"暂停时长"算进执行时间。
+    traj_commit_wall_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
     // 暂停时若正处于"等到达判定"，恢复后该标志会残留并让主循环每拍提前 return。
