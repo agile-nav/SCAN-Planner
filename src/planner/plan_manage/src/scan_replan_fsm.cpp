@@ -880,10 +880,12 @@ namespace scan_planner
   void SCANReplanFSM::beginLogicalTask()
   {
     ++task_seq_;
-    // 新任务从平地假设开始；下一次 updateTerrainSpeedLimit() 会重新判定。
-    //   这里只复位调节器状态，不立刻改 current_speed_limit_（避免新目标第一拍
-    //   还没路径就先把速度抬回去，造成旧任务的楼梯限速被瞬时绕过）。
-    terrain_governor_.reset();
+    // 不在这里 reset 地形速度调节器：
+    //   reset 会把 applied_v_ 拉回 flat，下一拍第一次 update
+    //   又会直接跳到目标值，避过 slew；
+    //   实测出现过 1.20->0.70 的阶跃。
+    //   FLAT/STAIR 由 updateTerrainSpeedLimit() 按新路径重新判定，
+    //   applied_v_ 保留，通过 slew 平滑过渡。
   }
 
   // 清掉 pause/门控期间缓存的"待应用目标/路径"与 resume 用的 world 快照。
@@ -5025,13 +5027,16 @@ namespace scan_planner
       return global_frame_is_world_ ? p : reference_to_world * p;
     };
 
-    // 投影：找离机器人最近的全局轨迹时刻（0.05s 在 0.7m/s 下约 3.5cm）。
+    // 投影：找离机器人最近的全局轨迹时刻（0.05s 在 1.0m/s 下约 5cm）。
     constexpr double kProjectStep = 0.05;
     double t_proj = 0.0;
     double best_dist = std::numeric_limits<double>::max();
     for (double t = 0.0; t <= duration + 1e-6; t += kProjectStep)
     {
-      const double d = (positionAt(t).head<2>() - odom_pos_.head<2>()).squaredNorm();
+      // 用 3D 而不是 XY 投影：多层楼梯/重叠路径下，
+      // 只比 XY 会把当前点投到另一层的路径上，
+      // 导致前方坡度/检测错位。
+      const double d = (positionAt(t) - odom_pos_).squaredNorm();
       if (d < best_dist)
       {
         best_dist = d;

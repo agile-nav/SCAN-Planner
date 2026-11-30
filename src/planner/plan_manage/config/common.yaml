@@ -182,12 +182,12 @@ scan_planner_node:
     fsm.stair_enter_step: 0.15
     fsm.stair_exit_step: 0.05
     # 向前看多远（m）：要覆盖刹车距离，否则会冲上楼梯
-    fsm.stair_lookahead: 2.00
+    fsm.stair_lookahead: 2.50
     # 进入/退出楼梯的去抖时间（s）
-    fsm.stair_confirm_time: 0.30
-    fsm.stair_exit_time: 1.00
+    fsm.stair_confirm_time: 0.20
+    fsm.stair_exit_time: 1.50
     # 限速变化率（m/s²），避免阶跃
-    fsm.speed_limit_slew: 1.00
+    fsm.speed_limit_slew: 0.80
     # 地形检测周期（s）：10ms 主循环里按此节流
     fsm.terrain_check_period: 0.10
 
