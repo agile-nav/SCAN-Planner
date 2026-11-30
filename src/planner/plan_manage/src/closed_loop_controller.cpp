@@ -266,12 +266,13 @@ private:
   // 【核心】每 10ms 一次：算出并发布速度指令
   void cmdCallback()
   {
-    // 外部未使能（未按 START / 按了 B）→ 不下发 /cmd_vel，并让规划器冻结轨迹时钟
+    // 外部未使能（未按 START / 按了 B）→ 发停车指令并让规划器冻结轨迹时钟
     if (!motion_enabled_)
     {
       publishExecutionFrozen(true);
       last_update_time_ = now();
       stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+      publishStop();
       return;
     }
     // 还没轨迹、或还没里程计 → 什么都不做，只发一个“停”和“未冻结”
