@@ -161,17 +161,17 @@ TEST(TerrainSpeedGovernor, LongGapIsCappedByMaxSlewDt)
   cfg.speed_stair = 0.5;
   cfg.confirm_time = 0.0;
   cfg.slew = 0.8;
-  cfg.max_slew_dt = 0.2;
+  cfg.max_slew_dt = 0.1;
   TerrainSpeedGovernor governor;
   governor.configure(cfg);
 
   auto flat = governor.update(makePath(0.0), 0.0);
   EXPECT_NEAR(flat.v_max, 1.0, 1e-9);
 
-  // 规划阻塞 1.0s 后恢复：只按 0.2s 的 slew 计算，不能一次降到 0.5。
+  // 规划阻塞 1.0s 后恢复：只按 0.1s 的 slew 计算，不能一次降到 0.5。
   auto changing = governor.update(makePath(0.20), 1.0);
   EXPECT_TRUE(changing.stair);
-  EXPECT_NEAR(changing.v_max, 0.84, 1e-6);
+  EXPECT_NEAR(changing.v_max, 0.92, 1e-6);
 }
 
 TEST(TerrainSpeedGovernor, SlewLimitsSpeedChange)
