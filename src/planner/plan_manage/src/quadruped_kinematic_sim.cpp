@@ -23,6 +23,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/transform_broadcaster.h>
@@ -62,6 +63,13 @@ public:
     // 订阅控制器的速度指令
     cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "cmd_vel", 20, std::bind(&QuadrupedKinematicSim::cmdCallback, this, std::placeholders::_1));
+    // 地形限速：与控制器用同一个上限，避免“规划器降速、仿真底盘仍按旧上限”失真。
+    speed_limit_sub_ = create_subscription<std_msgs::msg::Float64>(
+        "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::Float64::SharedPtr msg) {
+          if (msg && std::isfinite(msg->data) && msg->data > 0.0)
+            runtime_max_vx_ = msg->data;
+        });
     // 记录“上次收到指令的时间”和“上次积分时间”
     last_cmd_time_ = now();
     last_sim_time_ = now();
@@ -88,10 +96,15 @@ private:
   // 回调：收到速度指令 → 裁剪到上限后存起来
   void cmdCallback(const geometry_msgs::msg::Twist::ConstSharedPtr msg)
   {
+    // 地形限速：与控制器一样按 vx 比例收窄 vy；max_vyaw 不缩放。
+    const double vx_limit =
+        runtime_max_vx_ > 0.0 ? std::min(max_vx_, runtime_max_vx_) : max_vx_;
+    const double vy_limit =
+        max_vx_ > 1e-6 ? max_vy_ * (vx_limit / max_vx_) : max_vy_;
     // 前进速度限幅
-    vx_cmd_ = std::clamp(msg->linear.x, -max_vx_, max_vx_);
+    vx_cmd_ = std::clamp(msg->linear.x, -vx_limit, vx_limit);
     // 横移速度限幅
-    vy_cmd_ = std::clamp(msg->linear.y, -max_vy_, max_vy_);
+    vy_cmd_ = std::clamp(msg->linear.y, -vy_limit, vy_limit);
     // 转向角速度限幅
     vyaw_cmd_ = std::clamp(msg->angular.z, -max_vyaw_, max_vyaw_);
     // 记下收到指令的时间（用于失联判断）
@@ -181,6 +194,9 @@ private:
   double vx_cmd_{0.0}, vy_cmd_{0.0}, vyaw_cmd_{0.0};
   double vx_world_{0.0}, vy_world_{0.0};
   double max_vx_{0.75}, max_vy_{0.35}, max_vyaw_{1.0}, cmd_timeout_{0.3};
+  // 地形限速（0 = 未收到，沿用配置上限）
+  double runtime_max_vx_{0.0};
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
   bool publish_tf_{false};
   std::string frame_id_, child_frame_id_;
   rclcpp::Time last_cmd_time_{0, 0, RCL_ROS_TIME};

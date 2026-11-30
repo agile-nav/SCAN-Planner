@@ -25,6 +25,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2/utils.hpp>
@@ -88,6 +89,14 @@ public:
         "motion_enabled", rclcpp::QoS(10),
         [this](const std_msgs::msg::Bool::SharedPtr msg) {
           motion_enabled_ = msg && msg->data;
+        });
+    // 地形限速：规划器按平地/楼梯切换后下发；这里只做最后一道限幅。
+    //   0 或非法值表示“没有收到限速”，继续用配置里的 max_vx/max_vy。
+    speed_limit_sub_ = create_subscription<std_msgs::msg::Float64>(
+        "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::Float64::SharedPtr msg) {
+          if (msg && std::isfinite(msg->data) && msg->data > 0.0)
+            runtime_speed_limit_ = msg->data;
         });
     // 任务控制：/mission/control（"pause" 停 / "resume" 继续）；命令类话题，不锁存
     mission_control_sub_ = create_subscription<std_msgs::msg::String>(
@@ -387,20 +396,28 @@ private:
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     // 位置误差 = 应该在的位置 - 实际位置
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
+
+    // 地形限速：楼梯上规划器会把 speed_limit 降下来，这里同步收窄
+    //   vx/vy 的上限；max_vyaw 不缩放（转向能力与线速度解耦）。
+    const double vx_limit =
+        runtime_speed_limit_ > 0.0 ? std::min(max_vx_, runtime_speed_limit_) : max_vx_;
+    const double vy_limit =
+        max_vx_ > 1e-6 ? max_vy_ * (vx_limit / max_vx_) : max_vy_;
+
     // 期望世界系速度 = 前馈速度 + 位置误差的比例修正
     const Eigen::Vector2d vel_world = clampNorm(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
         // 整体限速，避免修正量过大
-        std::max(max_vx_, max_vy_));
+        std::max(vx_limit, vy_limit));
     // 下面把世界系速度旋转到机器人自身坐标系（底盘指令用的是机体系）
     const double c = std::cos(odom_yaw_);
     const double s = std::sin(odom_yaw_);
     // 组装最终的速度指令
     geometry_msgs::msg::Twist command;
     // 机体系前进速度
-    command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -max_vx_, max_vx_);
+    command.linear.x = std::clamp(c * vel_world.x() + s * vel_world.y(), -vx_limit, vx_limit);
     // 机体系横移速度
-    command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -max_vy_, max_vy_);
+    command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -vy_limit, vy_limit);
     // 转向角速度
     command.angular.z = yaw_command;
     // 轨迹已走完，且已经很靠近终点
@@ -487,6 +504,9 @@ private:
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
+  // 地形限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。
+  double runtime_speed_limit_{0.0};
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
   double time_lead_{0.2};
   double traj_timeout_extra_{3.0};
   rclcpp::Time traj_recv_time_{0, 0, RCL_ROS_TIME};

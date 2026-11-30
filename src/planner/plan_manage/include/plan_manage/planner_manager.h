@@ -66,6 +66,16 @@ namespace scan_planner
     // 初始化：读参数、建地图、创建优化器。由状态机在程序启动时调用一次。
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
 
+    // 【地形速度】运行时速度/加速度限制。
+    //   base_max_* 是启动时从 YAML 读到的基准值（不会被覆盖）；
+    //   setRuntimeLimits() 只会把当前值往小调，绝不会超过基准值。
+    //   规划器内部所有 `pp_.max_vel_/max_acc_` 的使用会自动跟随当前值。
+    void setRuntimeLimits(double max_vel, double max_acc);
+    double baseMaxVel() const { return base_max_vel_; }
+    double baseMaxAcc() const { return base_max_acc_; }
+    double currentMaxVel() const { return pp_.max_vel_; }
+    double currentMaxAcc() const { return pp_.max_acc_; }
+
     // 【目标降级】目标不可达（被障碍占据 / 被围在气泡里）时，
     // 在以 goal 为中心、max_radius 为半径的水平范围内，由近到远找
     // "最近的、且从 start 用 A* 真正可达的自由点"。
@@ -106,6 +116,10 @@ namespace scan_planner
 
     // 连续失败了几次（用来做退避策略和随机重试）
     int continuous_failures_count_{0};
+
+    // 启动时读到的物理限制基准值；运行时的地形限速只在它下面做“往小调”。
+    double base_max_vel_{-1.0};
+    double base_max_acc_{-1.0};
 
     // 最近一次 reboundReplan 失败的原因（供状态话题使用）
     ReplanFailure last_failure_{ReplanFailure::NONE};

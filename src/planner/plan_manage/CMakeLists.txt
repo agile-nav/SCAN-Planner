@@ -127,6 +127,11 @@ if(BUILD_TESTING)
   target_include_directories(test_local_target_utils PRIVATE include)
   target_link_libraries(test_local_target_utils Eigen3::Eigen)
 
+  # 地形速度：路径坡度/台阶判定、滞回、slew
+  ament_add_gtest(test_terrain_speed_governor test/test_terrain_speed_governor.cpp)
+  target_include_directories(test_terrain_speed_governor PRIVATE include)
+  target_link_libraries(test_terrain_speed_governor Eigen3::Eigen)
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")
