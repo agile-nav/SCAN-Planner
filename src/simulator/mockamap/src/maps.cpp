@@ -13,6 +13,7 @@
 // ============================================================================
 #include "maps.hpp"
 #include "maze_utils.h"
+#include "map_generation_utils.h"
 
 #include <algorithm>
 #include <iostream>
@@ -189,8 +190,8 @@ Maps::perlin3D()
   PerlinNoise noise(info.seed);
 
   // 第一遍：把每个格子的噪声值收集到一个列表里
-  std::vector<double>* v = new std::vector<double>;
-  v->reserve(info.cloud->width);
+  std::vector<double> v;
+  v.reserve(info.cloud->width);
   for (int i = 0; i < info.sizeX; ++i)
   {
     for (int j = 0; j < info.sizeY; ++j)
@@ -207,15 +208,15 @@ Maps::perlin3D()
                                      dfv * j * complexity,
                                      dfv * k * complexity);
         }
-        v->push_back(tnoise);
+        v.push_back(tnoise);
       }
     }
   }
   // 把噪声值排序，按 fill 比例取一个分位数当“障碍阈值”
-  std::sort(v->begin(), v->end());
+  std::sort(v.begin(), v.end());
   // 阈值位置：只有噪声值超过它的格子才算障碍
-  int    tpos = info.cloud->width * (1 - fill);
-  double tmp  = v->at(tpos);
+  const int tpos = mocka::perlinThresholdIndex(info.cloud->width, fill);
+  const double tmp = v[tpos];
   RCLCPP_INFO(info.node->get_logger(), "threshold: %lf", tmp);
 
   // 第二遍：再算一次噪声，把超阈值的格子转成世界坐标存进点云

@@ -32,6 +32,8 @@ if(BUILD_TESTING)
   ament_add_gtest(test_maze_utils test/test_maze_utils.cpp)
   target_include_directories(test_maze_utils PRIVATE include)
   target_link_libraries(test_maze_utils Eigen3::Eigen)
+  ament_add_gtest(test_map_generation_utils test/test_map_generation_utils.cpp)
+  target_include_directories(test_map_generation_utils PRIVATE include)
 endif()
 
 install(TARGETS mockamap_node DESTINATION lib/${PROJECT_NAME})
