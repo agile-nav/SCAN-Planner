@@ -174,3 +174,41 @@ TEST(UniformBspline, LengthenTimeIsComposable)
 
   EXPECT_NEAR(spline.getTimeSum() / dur0, 1.3 * 1.5, 1e-9);
 }
+
+// 测试 7：节点向量损坏（空/长度不足）时不能先索引 u_(p_) 越界。
+TEST(UniformBspline, MalformedKnotsReturnZeroInsteadOfCrash)
+{
+  Eigen::MatrixXd points = Eigen::MatrixXd::Zero(3, 6);
+  scan_planner::UniformBspline spline(points, 3, 1.0);
+  spline.setKnot(Eigen::VectorXd());  // 空节点向量
+  const Eigen::VectorXd value = spline.evaluateDeBoorT(0.0);
+  ASSERT_EQ(value.size(), 3);
+  EXPECT_EQ(value.norm(), 0.0);
+  EXPECT_EQ(spline.getTimeSum(), -1.0);
+}
+
+// 测试 8：边界导数数量不是 4 时必须直接返回，不能继续按 4 个访问越界。
+TEST(UniformBspline, ParameterizeRejectsWrongDerivativeCount)
+{
+  std::vector<Eigen::Vector3d> points(4, Eigen::Vector3d::Zero());
+  std::vector<Eigen::Vector3d> derivatives(1, Eigen::Vector3d::Zero());
+  Eigen::MatrixXd ctrl;
+  scan_planner::UniformBspline::parameterizeToBspline(
+      0.1, points, derivatives, ctrl, rclcpp::get_logger("test_uniform_bspline"));
+  EXPECT_EQ(ctrl.size(), 0);
+}
+
+// 测试 9：控制器入口的节点向量校验必须拒绝长度错误/非单调/非有限值。
+TEST(UniformBspline, ValidatesIncomingKnotVector)
+{
+  const Eigen::VectorXd good = Eigen::VectorXd::LinSpaced(10, 0.0, 1.0);
+  EXPECT_TRUE(scan_planner::UniformBspline::isValidKnotVector(6, 3, good));
+  EXPECT_FALSE(scan_planner::UniformBspline::isValidKnotVector(6, 3,
+                                                               Eigen::VectorXd::Zero(9)));
+  Eigen::VectorXd decreasing = good;
+  decreasing(4) = -1.0;
+  EXPECT_FALSE(scan_planner::UniformBspline::isValidKnotVector(6, 3, decreasing));
+  Eigen::VectorXd nan = good;
+  nan(5) = std::nan("");
+  EXPECT_FALSE(scan_planner::UniformBspline::isValidKnotVector(6, 3, nan));
+}

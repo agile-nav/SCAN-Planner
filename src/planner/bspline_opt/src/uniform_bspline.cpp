@@ -66,7 +66,7 @@ namespace scan_planner
   bool UniformBspline::getTimeSpan(double &um, double &um_p)
   {
     // 参数异常（节点向量长度不够）→ 返回失败
-    if (p_ > u_.rows() || m_ - p_ > u_.rows())
+    if (p_ < 0 || m_ < p_ || p_ >= u_.rows() || m_ - p_ >= u_.rows())
       return false;
 
     // 曲线的有效时间范围是 [u_(p_), u_(m_-p_)]
@@ -85,18 +85,20 @@ namespace scan_planner
   {
 
     // 先把参数 u 夹进有效范围内
+    // 节点向量为空/长度不够（例如 malformed B-spline 消息）时不要先索引 u_(p_)。
+    //   返回同维零向量，调用方由状态机按无效轨迹处理，而不是越界崩溃。
+    if (p_ < 0 || u_.rows() == 0 || p_ >= u_.rows() || m_ - p_ >= u_.rows() ||
+        control_points_.cols() == 0)
+      return Eigen::VectorXd::Zero(std::max(0, static_cast<int>(control_points_.rows())));
+
     double ub = min(max(u_(p_), u), u_(m_ - p_));
 
     // determine which [ui,ui+1] lay in
     // 找出 u 落在哪个节点区间 [u_k, u_(k+1)]
     int k = p_;
-    while (true)
-    {
-      if (u_(k + 1) >= ub)
-        break;
+    const int max_k = m_ - p_;
+    while (k < max_k && u_(k + 1) < ub)
       ++k;
-    }
-
     /* deBoor's alg */
     // De Boor 递推的初始值：该区间附近的 p+1 个控制点
     vector<Eigen::VectorXd> d;
@@ -338,6 +340,7 @@ void UniformBspline::lengthenTime(const double &ratio)
       RCLCPP_ERROR(logger,
                      "[bspline] event=parameterize_failed reason=bad_derivatives count=%zu",
                      start_end_derivative.size());
+      return;
     }
 
     // K = 已知点的个数
