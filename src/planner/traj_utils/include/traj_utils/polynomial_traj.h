@@ -61,6 +61,10 @@ public:
   void addSegment(vector<double> cx, vector<double> cy, vector<double> cz, double t)
   {
     cxs.push_back(cx), cys.push_back(cy), czs.push_back(cz), times.push_back(t);
+    // addSegment 也要维护总时长：很多调用方（尤其测试/局部多项式）
+    //   不会显式再调 init()，只靠 getTimeSum/evaluate 的 time_sum 夹取。
+    time_sum += t;
+    num_seg = static_cast<int>(times.size());
   }
 
   // 初始化：统计总时长（必须在所有 addSegment 之后调用）
@@ -102,8 +106,14 @@ public:
   Eigen::Vector3d evaluate(double t)
   {
     /* detetrmine segment num */
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    if (t <= 0.0)
+      t = 0.0;
+    if (t >= time_sum)
+      t = time_sum;
     int idx = 0;
-    while (times[idx] + 1e-4 < t)
+    while (idx + 1 < static_cast<int>(times.size()) && times[idx] + 1e-4 < t)
     {
       t -= times[idx];
       ++idx;
@@ -127,8 +137,14 @@ public:
   Eigen::Vector3d evaluateVel(double t)
   {
     /* detetrmine segment num */
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    if (t <= 0.0)
+      t = 0.0;
+    if (t >= time_sum)
+      t = time_sum;
     int idx = 0;
-    while (times[idx] + 1e-4 < t)
+    while (idx + 1 < static_cast<int>(times.size()) && times[idx] + 1e-4 < t)
     {
       t -= times[idx];
       ++idx;
@@ -159,8 +175,14 @@ public:
   Eigen::Vector3d evaluateAcc(double t)
   {
     /* detetrmine segment num */
+    if (times.empty())
+      return Eigen::Vector3d::Zero();
+    if (t <= 0.0)
+      t = 0.0;
+    if (t >= time_sum)
+      t = time_sum;
     int idx = 0;
-    while (times[idx] + 1e-4 < t)
+    while (idx + 1 < static_cast<int>(times.size()) && times[idx] + 1e-4 < t)
     {
       t -= times[idx];
       ++idx;

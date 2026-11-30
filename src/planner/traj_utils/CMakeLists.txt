@@ -25,6 +25,14 @@ target_include_directories(traj_utils PUBLIC
 ament_target_dependencies(traj_utils bspline_opt rclcpp std_msgs visualization_msgs)
 target_link_libraries(traj_utils Eigen3::Eigen)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_polynomial_traj test/test_polynomial_traj.cpp)
+  if(TARGET test_polynomial_traj)
+    target_link_libraries(test_polynomial_traj traj_utils Eigen3::Eigen)
+  endif()
+endif()
+
 install(TARGETS traj_utils EXPORT export_traj_utils
   ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)

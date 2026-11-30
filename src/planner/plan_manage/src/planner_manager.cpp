@@ -321,6 +321,12 @@ namespace scan_planner
           Eigen::VectorXd t(2);
           t(0) = t(1) = time / 2;
           gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero(), t);
+        if (!(gl_traj.getTimeSum() > 1e-6))
+        {
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+          return false;
+        }
         }
 
         // 下面把多项式“离散”成一串点（点距要合适，不能太稀）
@@ -823,6 +829,12 @@ namespace scan_planner
 
     // 存入 global_data_，作为后续“取局部目标”依据的全局参考轨迹
     auto time_now = node_->now();
+    if (!(gl_traj.getTimeSum() > 1e-6))
+    {
+      RCLCPP_ERROR(node_->get_logger(), "[GlobalTraj] generated trajectory has non-positive duration");
+      return false;
+    }
+
     global_data_.setGlobalTraj(gl_traj, time_now);
 
     return true;
@@ -891,6 +903,12 @@ namespace scan_planner
       return false;
 
     auto time_now = node_->now();
+    if (!(gl_traj.getTimeSum() > 1e-6))
+    {
+      RCLCPP_ERROR(node_->get_logger(), "[GlobalTraj] generated trajectory has non-positive duration");
+      return false;
+    }
+
     global_data_.setGlobalTraj(gl_traj, time_now);
 
     return true;
