@@ -13,12 +13,21 @@
 //   多项式能精确满足起点/终点的位置、速度、加速度约束，而且求导很简单。
 // ============================================================================
 #include <iostream>
+#include <cmath>
 #include <traj_utils/polynomial_traj.h>
 
 PolynomialTraj PolynomialTraj::minSnapTraj(const Eigen::MatrixXd &Pos, const Eigen::Vector3d &start_vel,
                                            const Eigen::Vector3d &end_vel, const Eigen::Vector3d &start_acc,
                                            const Eigen::Vector3d &end_acc, const Eigen::VectorXd &Time)
 {
+  // 段数/维度/时长必须自洽：
+  //   · 单段（seg_num<2）会让后面 Ct(3, 2*seg+4) 列号越界；
+  //   · Pos 列数必须等于 seg_num+1；
+  //   · 任一段时长为 0 会让 6x6 块奇异，返回 NaN。
+  if (Time.size() < 2 || Pos.rows() != 3 ||
+      Pos.cols() != Time.size() + 1 ||
+      !Time.allFinite() || (Time.array() <= 1e-6).any())
+    return PolynomialTraj();
   // 段数 = 时间数组长度（每段是一条五次多项式）
   int seg_num = Time.size();
   // 结果矩阵：每段 6 个系数，三个轴（x/y/z）各占 6 列
@@ -237,6 +246,9 @@ PolynomialTraj PolynomialTraj::one_segment_traj_gen(const Eigen::Vector3d &start
                                                     const Eigen::Vector3d &end_pt, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
                                                     double t)
 {
+  // t<=0 会让 C 的第 4/5/6 行退化（t=0 与 t=T 行相同），解出 NaN。
+  if (!(t > 1e-6) || !std::isfinite(t))
+    return PolynomialTraj();
   // 单段五次多项式：6 个未知系数，对应 6 个边界条件
   Eigen::MatrixXd C = Eigen::MatrixXd::Zero(6, 6), Crow(1, 6);
   Eigen::VectorXd Bx(6), By(6), Bz(6);
