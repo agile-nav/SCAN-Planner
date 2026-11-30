@@ -451,6 +451,10 @@ namespace scan_planner
     have_resume_goal_ = true;
     pending_goal_ = true;
     resume_waypoints_.clear();  // 新目标是新任务：上一个任务的 world 路径快照作废
+    // 新目标不能继承上一个任务的“已降级/已截断”标记：
+    //   否则 resume 后 planGlobalFromWorldGoal() 会保留旧 mission_goal_pt_，
+    //   tryDegradeTarget() 又会复用旧的 truncated_reachable_pt_，新目标被旧落点覆盖。
+    resetMissionGoalState();
     RCLCPP_INFO(node_->get_logger(),
                 "%s: goal cached (%.2f,%.2f,%.2f), not planning",
                 why, goal_pt(0), goal_pt(1), goal_pt(2));
