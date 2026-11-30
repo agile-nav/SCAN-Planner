@@ -21,6 +21,7 @@
 
 #include <iostream>
 #include <cstdint>
+#include <cmath>
 #include <vector>
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Eigen>
@@ -76,6 +77,26 @@ struct GridNode
 	double gScore{inf}, fScore{inf};
 	GridNodePtr cameFrom{NULL};
 };
+
+// 惰性删除：堆里可能同时存在同一节点的旧条目（decrease-key 时重复入堆）。
+//   弹出时跳过“上一轮/已经 CLOSED”的条目，避免把旧路径当成当前最优节点。
+inline bool shouldSkipOpenSetEntry(const GridNode &node, int current_rounds)
+{
+	return node.rounds != current_rounds || node.state == GridNode::CLOSEDSET;
+}
+
+// 世界坐标 → 最近的整数格子偏移（相对搜索中心）。
+//   必须用 floor(x+0.5)，不能 static_cast<int>：后者对负数向零截断，
+//   会让负半轴的格子偏一格，与 Index2Coord 不再互逆。
+inline Eigen::Vector3i coordToNearestIndex(const Eigen::Vector3d &pt,
+                                           const Eigen::Vector3d &center,
+                                           double inv_step_size)
+{
+	return ((pt - center) * inv_step_size + Eigen::Vector3d(0.5, 0.5, 0.5))
+	    .array()
+	    .floor()
+	    .cast<int>();
+}
 
 // 优先队列的比较器：让 fScore 小的节点排在前面（先被取出、先被扩展）。
 class NodeComparator
@@ -180,7 +201,7 @@ inline Eigen::Vector3d AStar::Index2Coord(const Eigen::Vector3i &index) const
 
 inline bool AStar::Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const
 {
-	idx = ((pt - center_) * inv_step_size_ + Eigen::Vector3d(0.5, 0.5, 0.5)).cast<int>() + CENTER_IDX_;
+	idx = coordToNearestIndex(pt, center_, inv_step_size_) + CENTER_IDX_;
 
 	if (idx(0) < 0 || idx(0) >= POOL_SIZE_(0) || idx(1) < 0 || idx(1) >= POOL_SIZE_(1) || idx(2) < 0 || idx(2) >= POOL_SIZE_(2))
 	{
