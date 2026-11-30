@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <thread>
 #include <plan_manage/goal_degrade_utils.h>
+#include <plan_manage/trajectory_reuse_utils.h>
 
 namespace scan_planner
 {
@@ -363,7 +364,22 @@ namespace scan_planner
 
         double t;
         // 上一条轨迹已经执行了多少秒
-        double t_cur = (node_->now() - local_data_.start_time_).seconds();
+        // 上一条轨迹已经执行了多少秒。必须在使用前判断“是否还有剩余段”：
+        //   轨迹已经走完时 raw_t_cur >= duration，下面的采样循环一次都不会执行，
+        //   segment_point 为空，后续 segment_point[size-2] / do-while 会越界或死循环。
+        const double raw_t_cur = (node_->now() - local_data_.start_time_).seconds();
+        if (!scan_planner::canReusePreviousTrajectory(raw_t_cur, local_data_.duration_))
+        {
+          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                               "[rebo replan] event=previous_traj_exhausted t_cur=%.3f duration=%.3f; "
+                               "regenerate from polynomial rid=%llu",
+                               raw_t_cur, local_data_.duration_,
+                               static_cast<unsigned long long>(diag_rid_));
+          flag_force_polynomial = true;
+          flag_regenerate = true;
+          continue;
+        }
+        const double t_cur = std::clamp(raw_t_cur, 0.0, local_data_.duration_);
 
         // 把上一条轨迹“从当前位置往后”按弧长参数化（方便按固定间距重采样）
         vector<double> pseudo_arc_length;
@@ -438,6 +454,10 @@ namespace scan_planner
         double cps_dist = pp_.ctrl_pt_dist * 1.5; // cps_dist will be divided by 1.5 in the next
         size_t id = 0;
         // 重复采样，直到点数不少于 7 个
+        //   加硬上限：异常输入（空弧长表、cps_dist 下溢）下不能无限缩小间距，
+        //   否则会卡死 10ms 主循环。正常路径 5~8 次即可满足。
+        constexpr int kMaxResampleIterations = 20;
+        int resample_iterations = 0;
         do
         {
           // 每次把间距缩小一点，点会变多
@@ -461,7 +481,18 @@ namespace scan_planner
           }
           // 最后补上目标点本身
           point_set.push_back(local_target_pt);
-        } while (point_set.size() < 7); // If the start point is very close to end point, this will help
+          ++resample_iterations;
+        } while (point_set.size() < 7 && resample_iterations < kMaxResampleIterations);
+        if (point_set.size() < 7)
+        {
+          RCLCPP_ERROR(node_->get_logger(),
+                       "[rebo replan] event=resample_failed points=%zu iterations=%d rid=%llu",
+                       point_set.size(), resample_iterations,
+                       static_cast<unsigned long long>(diag_rid_));
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+          return false;
+        }
 
         // 边界导数：起点用当前轨迹的速度/加速度，终点速度用局部目标速度，加速度为 0
         start_end_derivatives.push_back(local_data_.velocity_traj_.evaluateDeBoorT(t_cur));
