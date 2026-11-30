@@ -487,6 +487,10 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         // 取出总代价估计最小的格子 —— 它最有希望通向终点
         current = openSet_.top();
         openSet_.pop();
+        // 惰性删除：decrease-key 会重复入堆；旧条目可能已经 CLOSED 或属于上一轮。
+        //   必须在终点判断之前跳过，否则一个陈旧的 endPtr 条目会被误判 SUCCESS。
+        if (shouldSkipOpenSetEntry(*current, rounds_))
+            continue;
 
         // if ( num_iter < 10000 )
         //     cout << "current=" << current->index.transpose() << endl;
@@ -633,6 +637,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                     neighborPtr->cameFrom = current;
                     neighborPtr->gScore = tentative_gScore;
                     neighborPtr->fScore = tentative_gScore + getHeu(neighborPtr, endPtr);
+                    openSet_.push(neighborPtr); // lazy decrease-key: duplicate entry
                 }
             }
         // 每扩展完一轮都检查一次是否超时

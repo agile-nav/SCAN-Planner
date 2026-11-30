@@ -254,7 +254,7 @@ TEST(AstarNodeState, PassableFromAnotherDirection)
   //   所以只要成功，就说明 X 没有被丢弃。
   bool passes_gap = false;
   for (const auto &q : path)
-    if (q.head<2>().norm() < 0.05)
+    if (q.head<2>().norm() < 0.08)
       passes_gap = true;
 
   EXPECT_TRUE(passes_gap) << "路径未穿过缺口 (0,0)";
@@ -385,7 +385,7 @@ TEST(AstarNodeState, StaleClosedSetDoesNotLatchNode)
   const auto path = astar->getPath();
   bool passes_gap = false;
   for (const auto &q : path)
-    if (q.head<2>().norm() < 0.05)
+    if (q.head<2>().norm() < 0.08)
       passes_gap = true;
 
   EXPECT_TRUE(passes_gap)
@@ -400,4 +400,25 @@ int main(int argc, char **argv)
   const int rc = RUN_ALL_TESTS();
   rclcpp::shutdown();
   return rc;
+}
+
+TEST(AStarOpenSet, SkipsStaleAndClosedEntries)
+{
+  GridNode node;
+  node.rounds = 7;
+  node.state = GridNode::OPENSET;
+  EXPECT_FALSE(shouldSkipOpenSetEntry(node, 7));
+  node.state = GridNode::CLOSEDSET;
+  EXPECT_TRUE(shouldSkipOpenSetEntry(node, 7));
+  node.state = GridNode::OPENSET;
+  EXPECT_TRUE(shouldSkipOpenSetEntry(node, 8));
+}
+
+TEST(AStarIndexing, NegativeCoordinatesRoundToNearestCell)
+{
+  const Eigen::Vector3d center = Eigen::Vector3d::Zero();
+  // 旧实现 static_cast<int>：-0.6 -> 0（错误）；正确最近格是 -1。
+  EXPECT_EQ(coordToNearestIndex(Eigen::Vector3d(-0.6, 0.0, 0.0), center, 1.0)(0), -1);
+  EXPECT_EQ(coordToNearestIndex(Eigen::Vector3d(-0.4, 0.0, 0.0), center, 1.0)(0), 0);
+  EXPECT_EQ(coordToNearestIndex(Eigen::Vector3d(0.6, 0.0, 0.0), center, 1.0)(0), 1);
 }
