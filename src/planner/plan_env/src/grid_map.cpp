@@ -14,6 +14,7 @@
 //   initMap → updateOccupancyCallback → raycastProcess → getInflateOccupancy(在 .h)
 // ============================================================================
 #include "plan_env/grid_map.h"
+#include "plan_env/depth_projection_utils.h"
 #include <cmath>
 #include <limits>
 #include <string>
@@ -86,6 +87,14 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.depth_filter_margin", mp_.depth_filter_margin_, -1);
   load_parameter(node_, "grid_map.k_depth_scaling_factor", mp_.k_depth_scaling_factor_, -1.0);
   load_parameter(node_, "grid_map.skip_pixel", mp_.skip_pixel_, -1);
+  // 0 会让下面的投影循环步长变成 0（死循环），也会让容量计算除零。
+  //   配置非法时退化为逐像素，至少保证状态机不会卡死。
+  if (mp_.skip_pixel_ < 1)
+  {
+    RCLCPP_WARN(logger_, "[GridMap] grid_map.skip_pixel=%d is invalid; clamped to 1",
+                mp_.skip_pixel_);
+    mp_.skip_pixel_ = 1;
+  }
 
   // 占据概率模型的五个参数，以及单条射线的最大长度
   load_parameter(node_, "grid_map.p_hit", mp_.p_hit_, -1.0);
@@ -200,7 +209,7 @@ void GridMap::initMap(rclcpp::Node *node)
   md_.raycast_num_ = 0;
 
   // 预分配“投影点”数组（按 640×480 深度图、隔 skip_pixel 取点来估算容量）
-  md_.proj_points_.resize(640 * 480 / mp_.skip_pixel_ / mp_.skip_pixel_);
+  md_.proj_points_.resize(scan_planner::depthProjectionCapacity(640, 480, mp_.skip_pixel_));
   md_.proj_points_cnt = 0;
 
   /* init callback */
@@ -645,6 +654,13 @@ void GridMap::projectDepthImage()
   // 传感器姿态的旋转矩阵（把相机系下的点转到世界系）
   Eigen::Matrix3d sensor_r = md_.ray_q_.toRotationMatrix();
 
+  // 按当前深度图尺寸预留容量：不能假设永远是 640x480。
+  //   848x480 / 1280x720 等分辨率下，固定 640x480 的数组会越界写。
+  const std::size_t projection_capacity =
+      scan_planner::depthProjectionCapacity(cols, rows, mp_.skip_pixel_);
+  if (md_.proj_points_.size() < projection_capacity)
+    md_.proj_points_.resize(projection_capacity);
+
   // cout << "rotate: " << md_.ray_q_.toRotationMatrix() << endl;
   // std::cout << "pos in proj: " << md_.ray_pos_ << std::endl;
 
@@ -677,20 +693,20 @@ void GridMap::projectDepthImage()
       // depth += rand_noise_(eng_);
       // if (depth > 0.01) depth += rand_noise2_(eng_);
 
-      // 深度为 0 → 这个方向没打到东西，按最大射程处理（用来清空该方向）
-      if (raw_depth == 0)
+      // 0/近距噪点 → unknown 忽略；真实超远回波 → 按最大射程空闲处理。
+      switch (scan_planner::classifyDepthPixel(raw_depth, depth,
+                                               mp_.depth_filter_mindist_,
+                                               mp_.depth_filter_maxdist_))
       {
-        depth = mp_.max_ray_length_ + 0.1;
-      }
-      // 太近（可能是噪点或自遮挡）→ 忽略这个像素
-      else if (depth < mp_.depth_filter_mindist_)
-      {
-        continue;
-      }
-      // 太远 → 同样按“该方向没有障碍”处理
-      else if (depth > mp_.depth_filter_maxdist_)
-      {
-        depth = mp_.max_ray_length_ + 0.1;
+        case scan_planner::DepthPixelAction::IgnoreUnknown:
+          // 0 = 无有效回波；近距噪点也忽略。绝不能按 free 清空整条射线，
+          //   否则深度相机零值像素会逐帧擦掉真实障碍。
+          continue;
+        case scan_planner::DepthPixelAction::FreeAtMaxRange:
+          depth = mp_.max_ray_length_ + 0.1;
+          break;
+        case scan_planner::DepthPixelAction::Measured:
+          break;
       }
 
       // project to world frame
@@ -709,7 +725,11 @@ void GridMap::projectDepthImage()
       // 【P11 自过滤】机器人自身周围球内的点不写入地图
       if (mp_.self_filter_radius_ > 0.0 && (pt_world - md_.ray_pos_).norm() < mp_.self_filter_radius_)
         continue;
-      md_.proj_points_[md_.proj_points_cnt++] = pt_world;
+      if (md_.proj_points_cnt >= static_cast<int>(md_.proj_points_.size()))
+        md_.proj_points_.push_back(pt_world);
+      else
+        md_.proj_points_[md_.proj_points_cnt] = pt_world;
+      ++md_.proj_points_cnt;
     }
   }
 }
@@ -1014,6 +1034,18 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &i
 
   /* get depth image */
   // 把 ROS 图像消息转成 OpenCV 图像
+  if (!img)
+    return;
+  // 后续按 16UC1 的裸指针读取；只接受 16UC1 / 32FC1。
+  //   其他编码（8UC1、32FC1 以外的浮点格式等）直接忽略，避免按 2 字节越界读。
+  if (img->encoding != sensor_msgs::image_encodings::TYPE_16UC1 &&
+      img->encoding != sensor_msgs::image_encodings::TYPE_32FC1)
+  {
+    RCLCPP_WARN_THROTTLE(logger_, *node_->get_clock(), 2000,
+                         "[GridMap] unsupported depth encoding '%s'; expected 16UC1/32FC1",
+                         img->encoding.c_str());
+    return;
+  }
   cv_bridge::CvImagePtr cv_ptr;
   cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
 

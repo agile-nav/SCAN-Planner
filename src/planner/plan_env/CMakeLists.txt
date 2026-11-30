@@ -45,6 +45,12 @@ ament_target_dependencies(plan_env
 )
 target_link_libraries(plan_env Eigen3::Eigen ${PCL_LIBRARIES} ${OpenCV_LIBS})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_depth_projection_utils test/test_depth_projection_utils.cpp)
+  target_include_directories(test_depth_projection_utils PRIVATE include)
+endif()
+
 install(TARGETS plan_env EXPORT export_plan_env
   ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)
