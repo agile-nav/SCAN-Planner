@@ -25,6 +25,11 @@ from launch_ros.actions import Node
 from robot_profile import as_bool as _as_bool, load_profile_file, profile_params as _profile_params
 
 
+def native_sim_time_supported(use_sim_time):
+    """Native 仿真没有 /clock 源；只接受 use_sim_time=false。"""
+    return not use_sim_time
+
+
 # 根据参数决定启动哪些仿真节点。
 def _setup(context):
     # 真机模式：不需要仿真环境，直接返回空列表，一个节点都不启动。
@@ -34,6 +39,14 @@ def _setup(context):
     use_pcd_map = _as_bool(LaunchConfiguration("use_pcd_map").perform(context))
     use_gpu = _as_bool(LaunchConfiguration("use_gpu").perform(context))
     use_sim_time = _as_bool(LaunchConfiguration("use_sim_time").perform(context))
+    # 原生仿真栈（mockamap + pcl_render_node + kinematic_sim）没有 /clock
+    #   发布者；use_sim_time=true 会让所有 now() 恒 0，轨迹/看门狗不推进。
+    #   需要仿真时钟请用 Gazebo/bridge 栈，而不是这个 native simulator。
+    if not native_sim_time_supported(use_sim_time):
+        raise RuntimeError(
+            "native simulator does not publish /clock; "
+            "use_sim_time:=true is only supported by the Gazebo/bridge stack"
+        )
     log_level = LaunchConfiguration("log_level").perform(context).strip().lower()
     if log_level not in ("debug", "info", "warn", "error", "fatal"):
         raise RuntimeError("log_level must be one of: debug, info, warn, error, fatal")
