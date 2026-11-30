@@ -168,13 +168,13 @@ scan_planner_node:
     # ==========================================================================
     fsm.terrain_speed_enable: true
     # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
-    fsm.speed_flat: 1.5
-    # 楼梯/台阶速度（m/s）；取原来平地的 0.7
-    fsm.speed_stair: 0.7
+    fsm.speed_flat: 1.0
+    # 楼梯/台阶速度（m/s）；平地 1.0 的一半
+    fsm.speed_stair: 0.5
     # 平地加速度（m/s²）；0 = 沿用 manager.max_acc
-    fsm.acc_flat: 2.0
+    fsm.acc_flat: 1.5
     # 楼梯加速度（m/s²）：比平地更保守，避免台阶上失稳
-    fsm.acc_stair: 1.2
+    fsm.acc_stair: 1.0
     # 进入/退出坡度阈值（|dz|/ds）
     fsm.stair_enter_slope: 0.10
     fsm.stair_exit_slope: 0.05
@@ -253,9 +253,9 @@ scan_planner_node:
     grid_map.show_occ_time: false
 
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
-    manager.max_vel: 1.5
+    manager.max_vel: 1.0
     # 物理限制：最大加速度(米/秒²)
-    manager.max_acc: 2.0
+    manager.max_acc: 1.5
     manager.max_jerk: 4.0
     # B 样条相邻控制点的间距(米)：越小轨迹越灵活，但计算量越大
     manager.control_points_distance: 0.2
@@ -278,8 +278,12 @@ scan_planner_node:
     optimization.lambda_fitness: 1.0
     # dist0：期望的安全距离(米)——离障碍至少留这么远才开始“不惩罚”
     optimization.dist0: 0.2
-    optimization.max_vel: 1.5
-    optimization.max_acc: 2.0
+    optimization.max_vel: 1.0
+    optimization.max_acc: 1.5
+    # 动态可行性闸门的加速度容差：名义 1.5 + 1.2 = 2.7 m/s²。
+    #   TF 跳变/重规划瞬间会有短时加速度尖峰，留一点余量避免误判失败；
+    #   控制器不直接使用该容差，轨迹仍由优化器按名义值约束。
+    optimization.acc_tolerance: 1.2
     # 时间重分配上限：超速/超加速度时最多把轨迹拉长多少倍；
     # 超过就判不可执行并重规划，避免“拉长后永远追不上”
     optimization.max_time_stretch: 2.0
@@ -315,9 +319,9 @@ closed_loop_controller:
     kp_pos: 0.8
     # 转向的比例增益：朝向误差 → 转向角速度。
     kp_yaw: 1.5
-    max_vx: 1.5
-    max_vy: 0.5
-    max_vyaw: 1.2
+    max_vx: 1.0
+    max_vy: 0.35
+    max_vyaw: 1.0
     # 距离终点小于这个值(米)且已走完轨迹，就发“停下”。
     finish_dist: 0.15
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
@@ -360,9 +364,9 @@ quadruped_kinematic_sim:
     init_y: 1.0
     init_z: 0.3
     init_yaw: 0.0
-    max_vx: 1.5
-    max_vy: 0.5
-    max_vyaw: 1.2
+    max_vx: 1.0
+    max_vy: 0.35
+    max_vyaw: 1.0
     # 超过这个时间(秒)没收到新速度指令，就把速度清零（失联停车）。
     cmd_timeout: 0.3
     sim_rate: 100.0
