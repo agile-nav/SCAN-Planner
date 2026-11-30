@@ -22,6 +22,7 @@
 
 import argparse
 import json
+import math
 import sys
 import time
 
@@ -116,15 +117,17 @@ class ResumeProbe(Node):
         g.pose.orientation.w = 1.0
         self.goal_pub.publish(g)
 
-    def send_path(self, frame_id, n=12, step=0.3):
+    def send_path(self, frame_id, n=12, step=0.3, origin=None):
+        """发一条沿 +x 的参考路径；origin 默认原点，传 base_xy() 可让路径从机器人前方开始。"""
         p = Path()
         p.header.frame_id = frame_id
         p.header.stamp = self.get_clock().now().to_msg()
+        ox, oy = origin if origin is not None else (0.0, 0.0)
         for i in range(n):
             ps = PoseStamped()
             ps.header = p.header
-            ps.pose.position.x = i * step
-            ps.pose.position.y = 0.0
+            ps.pose.position.x = ox + i * step
+            ps.pose.position.y = oy
             ps.pose.position.z = 0.5
             ps.pose.orientation.w = 1.0
             p.poses.append(ps)
@@ -260,7 +263,11 @@ def _start_broken_task(probe):
     back_to_idle(probe)
     probe.records.clear()
     probe.tf_frame = None  # 确保此刻 TF 确实不存在
-    probe.send_path(BAD_FRAME)
+    # 路径必须落在当前局部地图内：仿真初始位置不一定是 (0,0)，
+    #   固定 0..3.3 的路径会让 TF 恢复后 local target 直接落在图外，
+    #   即使 resume_rebuilt 成功也会 no_free_target。
+    origin = probe.base_xy()
+    probe.send_path(BAD_FRAME, origin=origin)
     wait_until(probe, lambda: probe.seq()[-1:] != ["idle"], 12.0, "任务离开 idle")
     probe.pump(2.0)
 
@@ -311,17 +318,25 @@ def case5_tf_recovery_self_heals(probe):
     _start_broken_task(probe)
     _pause_then_resume(probe)
     retry_ok = probe.seq()[-1:] == ["running"] and probe.count("failed") == 0
+    before = probe._odom_xy
     probe.tf_frame = BAD_FRAME   # 让 TF 出现，重建应成功
     probe.pump(12.0)
     seq = probe.seq()
+    after = probe._odom_xy
     # 自愈后继续跑，走到 goal_reached 再回落 idle 是正常收口，不是失败。
     #   只禁止 failed：自愈成功绝不等于任务失败。
     healed = bool(seq) and seq[-1] in ("running", "goal_reached", "idle")
-    ok = retry_ok and probe.count("failed") == 0 and healed
+    # 仅看状态不够：重建失败时 FSM 也会保持 running。
+    #   真正的自愈必须让机器人重新动起来；用里程计位移做行为断言，
+    #   能抓住“暂停时把 last_global_path_ 清了、TF 恢复也接不回来”的回归。
+    moved = False
+    if before is not None and after is not None:
+        moved = math.hypot(after[0] - before[0], after[1] - before[1]) > 0.05
+    ok = retry_ok and probe.count("failed") == 0 and healed and moved
     probe.tf_frame = None
     print(f"  状态序列: {' -> '.join(seq)}")
     print(f"  failed 次数: {probe.count('failed')}")
-    print("  请核对日志出现 event=resume_rebuilt")
+    print(f"  自愈位移: {'%.3f m' % math.hypot(after[0] - before[0], after[1] - before[1]) if before is not None and after is not None else 'unknown'}")
     return ok
 
 

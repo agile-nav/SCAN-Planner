@@ -2295,18 +2295,28 @@ namespace scan_planner
     //   没有任务目标时必须清掉旧锁存，否则 resume 会把上一个已完成的任务重新拉起来。
     // 只有"目标真的换算到 world 系"过才锁存：mission_goal_pt_ 在 TF 从未就绪时
     //   还是初值 (0,0,0)，锁存它会让 resume 把机器人往世界原点拉。
-    if (status_have_goal_ && status_target_valid_)
+    if (status_have_goal_)
     {
-      resume_goal_pt_ = (mission_goal_truncated_ && have_truncated_reachable_pt_)
-                            ? truncated_reachable_pt_
-                            : mission_goal_pt_;
-      // 只校验有限性：世界原点 (0,0,0) 是合法目标，不能拿坐标值当"有没有目标"的标志
-      have_resume_goal_ = resume_goal_pt_.allFinite();
+      if (status_target_valid_)
+      {
+        resume_goal_pt_ = (mission_goal_truncated_ && have_truncated_reachable_pt_)
+                              ? truncated_reachable_pt_
+                              : mission_goal_pt_;
+        // 只校验有限性：世界原点 (0,0,0) 是合法目标，不能拿坐标值当"有没有目标"的标志
+        have_resume_goal_ = resume_goal_pt_.allFinite();
+      }
+      // 任务存在但目标还没换算到 world（典型：mode3 的参考 TF 尚未就绪）：
+      //   last_global_path_ / resume_waypoints_ 是 resume 重建的唯一依据，必须保留。
+      //   这里不能走下面的“无任务清理”分支，否则 TF 恢复后也无法接回任务。
+      //   但旧的 resume_goal 锁存可能是上一个任务的，且当前也没有暂停期间的新目标
+      //   → 清掉它，避免 resume 把机器人拉回旧目标。
+      if (!pending_goal_)
+        have_resume_goal_ = false;
     }
-    else
+    else if (!pending_goal_)
     {
-      // 没有在跑的任务：pause 无从锁存，顺手清掉可能残留的旧锁存，
-      //   避免 resume 时用上一个任务的目标把机器人拉起来。
+      // 没有在跑的任务、也没有暂停期间缓存的新目标：pause 无从锁存，
+      //   顺手清掉可能残留的旧锁存，避免 resume 时用上一个任务的目标把机器人拉起来。
       have_resume_goal_ = false;
       resume_waypoints_.clear();
       // 同理，任务结束后的最后一条 /global_path 也不能留到 resume：
