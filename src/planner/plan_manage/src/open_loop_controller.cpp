@@ -91,6 +91,13 @@ private:
     Eigen::VectorXd knots(msg->knots.size());
     for (size_t i = 0; i < msg->knots.size(); ++i) knots(i) = msg->knots[i];
     // 构造 B 样条，再用真实节点覆盖
+    if (!UniformBspline::isValidKnotVector(msg->pos_pts.size(), msg->order, knots))
+    {
+      RCLCPP_WARN(get_logger(),
+                  "Ignoring B-spline with invalid knot vector (points=%zu order=%d knots=%zu)",
+                  msg->pos_pts.size(), msg->order, msg->knots.size());
+      return false;
+    }
     pos_traj = UniformBspline(pos_pts, msg->order, 0.1);
     pos_traj.setLogger(get_logger());
     pos_traj.setKnot(knots);
