@@ -51,6 +51,22 @@ TEST(ReferenceFrameUtils, ReprojectsPositionAndRotatesVelocityWithoutTranslation
   EXPECT_NEAR(robot_map.y(), 0.0, 1e-9);
 }
 
+// global_data_ 已是 world 快照时必须原样返回；只有 reference 系轨迹才乘变换。
+//   这是 mode3 目标降级后“二次变换”回归的纯函数守卫。
+TEST(ReferenceFrameUtils, AlreadyWorldPointIsNotTransformedTwice)
+{
+  const auto ref_to_world = scan_planner::referenceToWorld(transform(1.0, 2.0, 0.0));
+  const Eigen::Vector3d point(3.0, 4.0, 0.5);
+  const Eigen::Vector3d from_reference =
+      scan_planner::referencePointToWorld(ref_to_world, point, false);
+  const Eigen::Vector3d already_world =
+      scan_planner::referencePointToWorld(ref_to_world, point, true);
+
+  EXPECT_NEAR(from_reference.x(), 4.0, 1e-9);
+  EXPECT_NEAR(from_reference.y(), 6.0, 1e-9);
+  EXPECT_NEAR((already_world - point).norm(), 0.0, 1e-12);
+}
+
 // 跳变检测：阈值 0.2 米 / 5 度
 //   平移 0.19 米 → 不算跳变；0.21 米 → 算跳变；偏航 6 度 → 算跳变
 TEST(ReferenceFrameUtils, DetectsAccumulatedTfChanges)
