@@ -50,13 +50,15 @@ namespace scan_planner
 
     /* ---------- B 样条的基本参数 ---------- */
 // p=阶数(次数)，n+1=控制点个数，m = n+p+1（节点向量长度相关）
-    int p_, n_, m_;     // p degree, n+1 control points, m = n+p+1
+    int p_{-1}, n_{-1}, m_{-1};     // p degree, n+1 control points, m = n+p+1
+
     // p_: 阶数(次数)，本项目=3(三次); n_: 控制点个数-1; m_: 节点向量长度相关量
 // 节点向量（knots）：B 样条数学定义里的必需参数
     Eigen::VectorXd u_; // knots vector
     // u_: 节点向量，决定"每个控制点管曲线的哪一段"
 // 时间间隔 ts：相邻控制点在时间上相差多少秒
-    double interval_;   // knot span \delta t
+    double interval_{-1.0};   // knot span \delta t
+
     // interval_: 相邻控制点在时间上的间隔(秒)，也叫 knot span
 
     /* ---------- 内部工具与物理限制 ---------- */
@@ -88,6 +90,26 @@ namespace scan_planner
     /* ---------- 基本信息的读写 ---------- */
 
     // 直接用一批节点向量覆盖当前曲线的节点向量（控制器从消息重建曲线时用）
+    // 校验消息里的节点向量：控制点数/阶数/节点数必须满足 B 样条关系，
+    //   且节点单调、有限。控制器收到 malformed /ros 消息时先过这一关，
+    //   不能让 setKnot() 把任意长度数组塞进来。
+    static bool isValidKnotVector(std::size_t control_points, int order,
+                                  const Eigen::VectorXd &knots)
+    {
+      if (order <= 0 || control_points <= static_cast<std::size_t>(order))
+        return false;
+      if (knots.size() != static_cast<int>(control_points) + order + 1)
+        return false;
+      for (int i = 0; i < knots.size(); ++i)
+      {
+        if (!std::isfinite(knots(i)))
+          return false;
+        if (i > 0 && knots(i) < knots(i - 1))
+          return false;
+      }
+      return true;
+    }
+
     void setKnot(const Eigen::VectorXd &knot);
     // 取节点向量 / 取控制点 / 取时间间隔
     Eigen::VectorXd getKnot();
@@ -105,7 +127,13 @@ namespace scan_planner
     Eigen::VectorXd evaluateDeBoor(const double &u) const;                                               // use u \in [up, u_mp]
     // 【常用版】输入秒数 t∈[0, duration]，输出 t 时刻的位置。
     // 内部只是把 t 平移成节点参数 t+u_(p_) 再调 evaluateDeBoor，所以外部一律用这个。
-    inline Eigen::VectorXd evaluateDeBoorT(const double &t) const { return evaluateDeBoor(t + u_(p_)); } // use t \in [0, duration]
+inline Eigen::VectorXd evaluateDeBoorT(const double &t) const
+    {
+      // 节点向量损坏/默认构造时不能先 u_(p_) 再进 evaluateDeBoor（会先越界）。
+      if (p_ < 0 || u_.rows() == 0 || p_ >= u_.rows() || m_ - p_ >= u_.rows())
+        return Eigen::VectorXd::Zero(std::max(0, static_cast<int>(control_points_.rows())));
+      return evaluateDeBoor(t + u_(p_));
+    } // use t \in [0, duration]
 // 【求导】返回这条曲线的导数曲线。位置曲线求导→速度曲线，再求导→加速度曲线。
     // 实现：导数曲线的控制点 = 相邻控制点之差 × p / interval（见 .cpp）
     UniformBspline getDerivative();
