@@ -201,16 +201,25 @@ class TestDynamicReferenceTf(unittest.TestCase):
             pump(0.2, tf_y=0.0)
             before_jump = max(msg.traj_id for msg in received if not stationary(msg))
 
-            # 场景 4：参考系平移跳变 0.3 米 → 应触发新轨迹，且新轨迹跟随跳变后的路线
-            def jumped_and_following():
-                after = [m for m in received if m.traj_id > before_jump]
-                return any(not stationary(m) and m.pos_pts[-1].y < -0.1 for m in after)
+            # 场景 4：参考系平移跳变 0.3 米
+            #   新策略：先停车，等全局规划器发新路径；新路径到达且停稳后才恢复。
+            self.assertTrue(
+                pump_until(
+                    lambda: any(stationary(m) and m.traj_id > before_jump
+                                for m in received),
+                    4.0, tf_y=0.3),
+                "map -> world jump did not stop the robot")
+            after_stop = max(msg.traj_id for msg in received)
+
+            def following_after_new_path():
+                after = [m for m in received if m.traj_id > after_stop]
+                return any(not stationary(m) for m in after)
 
             self.assertTrue(
-                pump_until(jumped_and_following, 5.0, tf_y=0.3),
-                "map -> world jump did not trigger a trajectory following the shifted route")
-            after_jump = [msg for msg in received if msg.traj_id > before_jump]
-            self.assertTrue(after_jump, "map -> world jump did not trigger a new trajectory")
+                pump_until(following_after_new_path, 6.0, tf_y=0.3, send_path=True),
+                "new /global_path after TF jump did not resume local planning")
+            after_jump = [msg for msg in received if msg.traj_id > after_stop]
+            self.assertTrue(after_jump, "new path after TF jump did not trigger a trajectory")
 
             # 场景 5：运动中 TF 超时 → 先短暂保留，再停下；恢复后能继续
             before_timeout = max(msg.traj_id for msg in received)

@@ -1325,9 +1325,22 @@ namespace scan_planner
 
       if (reference_tf_jump_failed_)
       {
-        reference_tf_jump_failed_ = false;
-        reference_tf_stop_ = false;
-        changeFSMExecState(GEN_NEW_TRAJ, "NEW_PATH");
+        // 新路径到了：先只置“路径已就绪”，等机器人停稳后由
+        //   EMERGENCY_STOP 的 TF 分支恢复 GEN_NEW_TRAJ。
+        //   不能在还在滑行时直接切 GEN，否则又变成“边动边追新路径”。
+        tf_jump_path_ready_ = true;
+        RCLCPP_INFO(node_->get_logger(),
+                    "[fsm] event=tf_jump_new_path rid=%llu; waiting for robot to stop",
+                    static_cast<unsigned long long>(replan_rid_));
+        if (exec_state_ != EMERGENCY_STOP)
+        {
+          // 非急停状态下收到新路径（理论上不会由 TF 跳变进入）：
+          //   直接恢复，避免等待态泄漏。
+          reference_tf_jump_failed_ = false;
+          tf_jump_path_ready_ = false;
+          reference_tf_stop_ = false;
+          changeFSMExecState(GEN_NEW_TRAJ, "NEW_PATH");
+        }
       }
       /*** FSM ***/
       // 【V5】新路径同样能唤醒 EMERGENCY_STOP，但**排除 TF 停机的急停**：
@@ -3902,7 +3915,27 @@ namespace scan_planner
         const bool tf_stop_timeout =
             reference_tf_stop_since_.nanoseconds() != 0 &&
             (node_->now() - reference_tf_stop_since_).seconds() > reference_tf_grace_;
-        const bool stopped = odom_vel_.norm() < 0.1 || tf_stop_timeout;
+        const bool physically_stopped = odom_vel_.norm() < 0.1;
+        const bool stopped = physically_stopped || tf_stop_timeout;
+
+        // TF 跳变后的恢复路径：先停车，等新 /global_path 到达，再恢复规划。
+        //   这里必须等“物理停稳”，不能用 tf_stop_timeout 的宽松 stopped，
+        //   否则会变成“还在滑行就追新路径”。
+        if (tf_ok && reference_tf_jump_failed_ && tf_jump_path_ready_ && physically_stopped)
+        {
+          reference_tf_stop_ = false;
+          reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+          reference_tf_jump_failed_ = false;
+          tf_jump_path_ready_ = false;
+          reference_jump_replan_ = false;
+          have_new_target_ = true;
+          resetPlanRetry();
+          RCLCPP_INFO(node_->get_logger(),
+                      "[fsm] event=tf_jump_recovered rid=%llu; new path ready and robot stopped",
+                      static_cast<unsigned long long>(replan_rid_));
+          changeFSMExecState(GEN_NEW_TRAJ, "TF_JUMP_NEW_PATH");
+          break;
+        }
 
         if (tf_ok && !reference_tf_jump_failed_ && stopped)
         {
@@ -4862,6 +4895,7 @@ namespace scan_planner
     const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
     reference_tf_stop_ = false;
     reference_tf_jump_failed_ = false;
+    tf_jump_path_ready_ = false;
     reference_jump_replan_ = false;
     reference_tf_stop_since_ = zero;
     reference_tf_missing_since_ = zero;
@@ -4977,12 +5011,28 @@ namespace scan_planner
         referenceTransformJumped(last_reference_to_world_, current, odom_pos_,
                                  reference_tf_jump_translation_, reference_tf_jump_yaw_))
     {
-      // 参考系跳变：world 系路径快照已是旧基准，作废，等下次 pathCallback 重建
+      // 参考系跳变：旧轨迹/旧路径的预测状态都已失效。
+      //   不再用旧路径硬重规划（实测会连续 A* 失败→TF_JUMP_FAIL）；
+      //   先原地停车，再向全局规划器请求一条以当前位姿为起点的新 /global_path。
       resume_waypoints_.clear();
       // 到达候选锁存的是跳变前的目标，必须一起作废
       resetArrivalCandidate();
-      reference_jump_replan_ = true;
-      changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
+      reference_jump_replan_ = false;
+      reference_tf_jump_failed_ = true;
+      tf_jump_path_ready_ = false;
+      reference_tf_stop_ = true;
+      if (reference_tf_stop_since_.nanoseconds() == 0)
+        reference_tf_stop_since_ = node_->now();
+      setStatusReason(ReplanFailure::EMERGENCY_TF_JUMP_FAIL);
+      callEmergencyStop(odom_pos_);
+      flag_escape_emergency_ = false;
+      resetPlanRetry();
+      changeFSMExecState(EMERGENCY_STOP, "TF_JUMP_WAIT_PATH");
+      // 请求全局规划器从当前位姿重发路径；等待期间绝不再跑旧路径的 A*。
+      const bool requested = requestGlobalReplan("TF_JUMP_WAIT_PATH");
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=tf_jump_wait_path requested=%d; stopped and waiting for new /global_path",
+                  static_cast<int>(requested));
     }
     return true;
   }
