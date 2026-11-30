@@ -109,6 +109,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_replan_retry test/test_replan_retry.cpp)
   target_include_directories(test_replan_retry PRIVATE include)
 
+  # 轨迹复用闸门：轨迹走完后 Case B 不能再采样（空段/死循环回归）
+  ament_add_gtest(test_trajectory_reuse test/test_trajectory_reuse.cpp)
+  target_include_directories(test_trajectory_reuse PRIVATE include)
+
   # 任务状态话题的判定纯函数：优先级顺序、单发语义、pause/idle 互斥
   ament_add_gtest(test_task_status test/test_task_status.cpp)
   target_include_directories(test_task_status PRIVATE include)
