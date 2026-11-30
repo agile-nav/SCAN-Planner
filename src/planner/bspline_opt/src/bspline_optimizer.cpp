@@ -233,6 +233,14 @@ namespace scan_planner
       cps_.resize(init_points.cols());
       cps_.points = init_points;
     }
+    // 每次 init/重新生成碰撞段时清空旧推出方向，避免 base_point/direction
+    //   跨多次 restart 无限累积，旧障碍法线持续参与 calcDistanceCost。
+    for (int j = 0; j < cps_.size; ++j)
+    {
+      cps_.flag_temp[j] = false;
+      cps_.base_point[j].clear();
+      cps_.direction[j].clear();
+    }
 
     /*** Segment the initial trajectory according to obstacles ***/
     // 判断“碰撞状态是否稳定”的连续次数阈值
@@ -471,11 +479,14 @@ namespace scan_planner
 
       // step 2
       int got_intersection_id = -1;
+      int got_this = -1;
       // step2：逐个控制点求它与 A* 路径的交点
       for (int j = segment_ids[i].first + 1; j < segment_ids[i].second; ++j)
       {
+        got_this = -1;
         // 控制点处的切线方向（用来判断交点在哪一侧）
-        Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)), intersection_point;
+        Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)),
+            intersection_point = Eigen::Vector3d::Zero();
         // 从 A* 路径的中点开始，向两侧搜索
         int Astar_id = a_star_paths[i].size() / 2, last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
         // 用“投影值”的符号变化来判断是否跨过交点
@@ -513,13 +524,13 @@ namespace scan_planner
 
             //cout << "i=" << i << " j=" << j << " Astar_id=" << Astar_id << " last_Astar_id=" << last_Astar_id << " intersection_point = " << intersection_point.transpose() << endl;
 
-            got_intersection_id = j;
+            got_this = j;
             break;
           }
         }
 
         // 找到交点后：从控制点朝交点方向走，一直找到障碍表面
-        if (got_intersection_id >= 0)
+        if (got_this >= 0)
         {
           cps_.flag_temp[j] = true;
           // 控制点到交点的距离
@@ -550,6 +561,9 @@ namespace scan_planner
           }
         }
       }
+
+        if (got_this >= 0)
+          got_intersection_id = got_this;
 
       /* Corner case: the segment length is too short. Here the control points may outside the A* path, leading to opposite gradient direction. So I have to take special care of it */
       // 特例：碰撞段只跨 1 个控制点（此时交点可能算错，方向会反，需要特殊处理）
@@ -607,7 +621,8 @@ namespace scan_planner
       {
         // 向后传播
         for (int j = got_intersection_id + 1; j <= final_segment_ids[i].second; ++j)
-          if (!cps_.flag_temp[j])
+          if (!cps_.flag_temp[j] &&
+              !cps_.base_point[j - 1].empty() && !cps_.direction[j - 1].empty())
           {
             cps_.base_point[j].push_back(cps_.base_point[j - 1].back());
             cps_.direction[j].push_back(cps_.direction[j - 1].back());
@@ -615,7 +630,8 @@ namespace scan_planner
 
         // 向前传播
         for (int j = got_intersection_id - 1; j >= final_segment_ids[i].first; --j)
-          if (!cps_.flag_temp[j])
+          if (!cps_.flag_temp[j] &&
+              !cps_.base_point[j + 1].empty() && !cps_.direction[j + 1].empty())
           {
             cps_.base_point[j].push_back(cps_.base_point[j + 1].back());
             cps_.direction[j].push_back(cps_.direction[j + 1].back());
@@ -1055,6 +1071,14 @@ namespace scan_planner
 
     // 只检查到倒数第 order_ 个控制点
     int end_idx = cps_.size - order_;
+    // 每次重新检测碰撞前清空旧方向：本函数会重新计算全部碰撞段，
+    //   不清空会让同一控制点的 base/direction 逐轮累积，有效避障权重被放大。
+    for (int j = 0; j < cps_.size; ++j)
+    {
+      cps_.flag_temp[j] = false;
+      cps_.base_point[j].clear();
+      cps_.direction[j].clear();
+    }
 
     /*** Check and segment the initial trajectory according to obstacles ***/
     // in_id / out_id：本次碰撞段的起点与终点下标
