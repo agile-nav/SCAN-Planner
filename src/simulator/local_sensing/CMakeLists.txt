@@ -72,6 +72,8 @@ if(BUILD_TESTING)
     include ${PCL_INCLUDE_DIRS} ${EIGEN3_INCLUDE_DIR})
   target_link_libraries(test_pointcloud_transform
     Eigen3::Eigen ${PCL_LIBRARIES})
+  ament_add_gtest(test_point_index_utils test/test_point_index_utils.cpp)
+  target_include_directories(test_point_index_utils PRIVATE include)
 endif()
 
 ament_package()
