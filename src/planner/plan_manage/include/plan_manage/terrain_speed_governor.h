@@ -63,6 +63,10 @@ struct TerrainSpeedConfig
 
   // 限速变化率（m/s^2）；<=0 表示不限制
   double slew{0.50};
+  // 单次 update 最多按多少秒的 dt 计算 slew。
+  //   规划/优化偶尔会阻塞 0.5~1.2s；若直接用真实 dt，恢复后的第一拍
+  //   会一次降/升 0.4~0.8 m/s，看起来像阶跃。默认 0.2s 封顶。
+  double max_slew_dt{0.20};
 
   // 计算 max_step 时允许的最大水平间距（米）。
   // 太大时会把“长距离爬升”误当成单步高差；0.30m 约等于一个踏面宽度。
@@ -190,6 +194,8 @@ public:
 
     const double dt =
         (last_update_ >= 0.0 && now_sec > last_update_) ? (now_sec - last_update_) : 0.0;
+    // 用实际 dt 但封顶：长时间阻塞后不要一次性把限速拉到底。
+    const double slew_dt = std::min(dt, std::max(0.0, cfg_.max_slew_dt));
     last_update_ = now_sec;
 
     if (feature.valid)
@@ -241,9 +247,9 @@ public:
     }
     else
     {
-      if (cfg_.slew > 0.0 && dt > 0.0)
+      if (cfg_.slew > 0.0 && slew_dt > 0.0)
       {
-        const double max_delta = cfg_.slew * dt;
+        const double max_delta = cfg_.slew * slew_dt;
         applied_v_ += std::clamp(target_v - applied_v_, -max_delta, max_delta);
         // 加速度不做 slew：它只在重规划时生效，不直接下发。
         applied_a_ = target_a;

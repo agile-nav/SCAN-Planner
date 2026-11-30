@@ -54,6 +54,7 @@ TerrainSpeedConfig makeConfig()
   cfg.exit_time = 1.00;
   cfg.slew = 100.0;  // 测试默认让它立即生效；单独的 slew 用例会覆盖
   cfg.step_ds_max = 0.30;
+  cfg.max_slew_dt = 10.0;  // 单测里允许用大 dt 验证 slew 本身
   return cfg;
 }
 }  // namespace
@@ -151,6 +152,26 @@ TEST(TerrainSpeedGovernor, FlatDoesNotImmediatelyExitStair)
   EXPECT_FALSE(flat.stair);
   EXPECT_NEAR(flat.v_max, 0.70, 1e-9);
   EXPECT_STREQ(flat.source, "flat_path");
+}
+
+TEST(TerrainSpeedGovernor, LongGapIsCappedByMaxSlewDt)
+{
+  auto cfg = makeConfig();
+  cfg.speed_flat = 1.0;
+  cfg.speed_stair = 0.5;
+  cfg.confirm_time = 0.0;
+  cfg.slew = 0.8;
+  cfg.max_slew_dt = 0.2;
+  TerrainSpeedGovernor governor;
+  governor.configure(cfg);
+
+  auto flat = governor.update(makePath(0.0), 0.0);
+  EXPECT_NEAR(flat.v_max, 1.0, 1e-9);
+
+  // 规划阻塞 1.0s 后恢复：只按 0.2s 的 slew 计算，不能一次降到 0.5。
+  auto changing = governor.update(makePath(0.20), 1.0);
+  EXPECT_TRUE(changing.stair);
+  EXPECT_NEAR(changing.v_max, 0.84, 1e-6);
 }
 
 TEST(TerrainSpeedGovernor, SlewLimitsSpeedChange)
