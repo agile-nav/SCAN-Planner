@@ -17,6 +17,7 @@
 //   main → rcvGlobalPointCloudCallBack（准备地图）→ renderSensedPoints（核心）
 // ============================================================================
 #include <nav_msgs/msg/odometry.hpp>
+#include "point_index_utils.h"
 #include <nav_msgs/msg/path.hpp>
 #include <cstdint>
 #include <pcl/filters/voxel_grid.h>
@@ -1734,29 +1735,35 @@ shared(culling_kdindex,                                                         
         // check if it is dyn points
         PointType pt;
         // 判断这个点是地图点、动态物体点、还是其它无人机的点
-        if (likely(point_index < origin_mapptcount))
+        const auto point_source = scan_planner::classifyPointIndex(
+            point_index, origin_mapptcount, static_cast<int>(dynobj_points.size()), drone_num);
+        if (point_source == scan_planner::PointIndexSource::Map)
         {
           pt = cloud_all_map.points[point_index];
         }
+        else if (point_source == scan_planner::PointIndexSource::OtherUav)
+        {
+          // 友机点的编码是 origin + 100000 + drone_id*uav_points_num + k；
+          //   必须先于动态物体分支判断，否则 dynamic.enable=1 时会把 ~10 万
+          //   的友机下标拿去索引 dynobj_points，直接越界读。
+          point_temp_index = point_index - origin_mapptcount - 100000;
+          droneid_temp = point_temp_index / uav_points_num;
+          if (droneid_temp < 0 ||
+              droneid_temp >= static_cast<int>(otheruav_points_inrender.size()))
+            continue;
+          const int local_index = point_temp_index - droneid_temp * uav_points_num;
+          if (local_index < 0 ||
+              local_index >= static_cast<int>(otheruav_points_inrender[droneid_temp].size()))
+            continue;
+          pt = otheruav_points_inrender[droneid_temp][local_index];
+        }
+        else if (point_source == scan_planner::PointIndexSource::Dynamic)
+        {
+          pt = dynobj_points[point_index - origin_mapptcount];
+        }
         else
         {
-          if (dynobj_enable == 1)
-          {
-            pt = dynobj_points[point_index - origin_mapptcount];
-          }
-          else if (drone_num > 1)
-          {
-            point_temp_index = point_index - origin_mapptcount - 100000;
-            droneid_temp = (point_temp_index / (uav_points_num));
-
-            if ((point_temp_index - droneid_temp * uav_points_num) > (otheruav_points_inrender[droneid_temp].size() - 1))
-              continue;
-            pt = otheruav_points_inrender[droneid_temp][point_temp_index - droneid_temp * uav_points_num];
-          }
-          else
-          {
-            continue;
-          }
+          continue;
         }
 
         Eigen::Vector3d pt3;
