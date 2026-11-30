@@ -74,6 +74,8 @@ struct PathTerrainFeature
   bool valid{false};
   double median_slope{0.0};
   double p90_slope{0.0};
+  // 窗口内最陡的一段。短楼梯/短坡会被 p90 稀释，max_slope 用来提前发现。
+  double max_slope{0.0};
   double max_step{0.0};
   bool stair_enter_like{false};
   bool stair_exit_like{false};
@@ -135,12 +137,18 @@ inline PathTerrainFeature analyzePathTerrain(const std::vector<Eigen::Vector3d> 
   feature.sample_count = slopes.size();
   feature.median_slope = terrainPercentile(slopes, 0.50);
   feature.p90_slope = terrainPercentile(slopes, 0.90);
+  feature.max_slope = *std::max_element(slopes.begin(), slopes.end());
 
+  // 进入条件：p90 看“整段是否坡道”，max_slope 看“窗口内是否有短陡段”，
+  //   max_step 看“是否有台阶”。三者任一成立都进入，避免短楼梯被 p90 稀释。
   feature.stair_enter_like =
       feature.p90_slope >= cfg.stair_enter_slope ||
+      feature.max_slope >= 2.0 * cfg.stair_enter_slope ||
       feature.max_step >= cfg.stair_enter_step;
+  // 退出条件必须三者同时满足，避免短陡段/台阶还在窗口里就提前恢复。
   feature.stair_exit_like =
       feature.p90_slope <= cfg.stair_exit_slope &&
+      feature.max_slope <= cfg.stair_exit_slope &&
       feature.max_step <= cfg.stair_exit_step;
   return feature;
 }

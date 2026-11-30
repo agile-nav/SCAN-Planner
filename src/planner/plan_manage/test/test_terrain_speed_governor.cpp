@@ -87,6 +87,22 @@ TEST(TerrainPathAnalysis, DownRampIsAlsoStairLike)
   EXPECT_NEAR(feature.p90_slope, 0.20, 1e-6);
 }
 
+TEST(TerrainPathAnalysis, ShortSteepSegmentIsNotDilutedByP90)
+{
+  // 长平地中只有最后一小段陡坡：p90 可能被稀释，但 max_slope 必须能抓到。
+  std::vector<Eigen::Vector3d> points;
+  for (int i = 0; i <= 40; ++i)
+  {
+    const double x = 0.05 * i;
+    const double z = (x >= 1.8) ? (x - 1.8) * 0.40 : 0.0;
+    points.emplace_back(x, 0.0, z);
+  }
+  const auto feature = analyzePathTerrain(points, makeConfig());
+  EXPECT_TRUE(feature.valid);
+  EXPECT_TRUE(feature.stair_enter_like);
+  EXPECT_GT(feature.max_slope, 0.20);
+}
+
 TEST(TerrainPathAnalysis, SingleStepIsStairLike)
 {
   const auto cfg = makeConfig();
