@@ -21,6 +21,7 @@
 //   其余大量 OpenGL 初始化/调试函数可以略过。
 // ============================================================================
 #include <pcl/point_cloud.h>
+#include "pattern_utils.h"
 #include <pcl/point_types.h>
 #include <pcl/common/transforms.h>
 #include <pcl/io/pcd_io.h>
@@ -648,12 +649,12 @@ void opengl_pointcloud_render::render_pointcloud(pcl::PointCloud<PointType>::Ptr
                     y = 0;
                 }
 
-            pattern_matrix(x,y) = 2;//real pattern
-            pattern_matrix(x,y+linestep) = 2;
-            pattern_matrix(x,y+2*linestep) = 2;
-            pattern_matrix(x,y+3*linestep) = 2;
-            pattern_matrix(x,y-linestep) = 2;
-            pattern_matrix(x,y-2*linestep) = 2;
+            scan_planner::setPatternPoint(pattern_matrix, x, y);
+            scan_planner::setPatternPoint(pattern_matrix, x, y + linestep);
+            scan_planner::setPatternPoint(pattern_matrix, x, y + 2 * linestep);
+            scan_planner::setPatternPoint(pattern_matrix, x, y + 3 * linestep);
+            scan_planner::setPatternPoint(pattern_matrix, x, y - linestep);
+            scan_planner::setPatternPoint(pattern_matrix, x, y - 2 * linestep);
             }
         }else if(use_os128_pattern == 1)
         {
@@ -2007,7 +2008,7 @@ void opengl_pointcloud_render::init_pointcloud_data()
     Eigen::Matrix<float, 3, 1>  eigen_pt;
     Eigen::Matrix<float, 3, 1 >  rgb_pt;
     g_eigen_pt_vec.resize( cloud_color_mesh.size()*2);
-    g_eigen_rgb_vec.reserve( cloud_color_mesh.size() );
+    g_eigen_rgb_vec.resize( cloud_color_mesh.size() );
     // points_index_infov.resize(cloud_color_mesh.size());
     for ( int i = 0; i < cloud_color_mesh.size(); i++ )
     {
@@ -2467,6 +2468,7 @@ int opengl_pointcloud_render::count_fov_point_num(pcl::PointCloud< PointType > c
         auto dur = t2 - t1;
         duration<double> second(dur);
         std::cout << "One search in kdtree cost " << second.count() << " seconds\n";
+    return search_num > 0 ? 1 : 0;
 }
 
 // 用高斯滤波做面插值（当 use_gaussian_filter 打开时使用）
