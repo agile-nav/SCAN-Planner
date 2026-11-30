@@ -186,6 +186,38 @@ namespace scan_planner
         reference_tf_jump_translation_ <= 0.0 || reference_tf_jump_yaw_ <= 0.0)
       throw std::runtime_error("reference TF limits must be positive");
 
+    // ---------- 地形速度（平地/楼梯两档） ----------
+    // 沿全局轨迹前方采样，超过坡度/高差阈值就降到 stair 速度。
+    // 具体算法与参数含义见 docs/地形自适应速度方案.md。
+    terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", true);
+    terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
+    terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
+    terrain_acc_flat_ = load_parameter<double>(node_, "fsm.acc_flat", 0.0);
+    terrain_acc_stair_ = load_parameter<double>(node_, "fsm.acc_stair", 0.60);
+    terrain_stair_enter_slope_ = load_parameter<double>(node_, "fsm.stair_enter_slope", 0.10);
+    terrain_stair_exit_slope_ = load_parameter<double>(node_, "fsm.stair_exit_slope", 0.05);
+    terrain_stair_enter_step_ = load_parameter<double>(node_, "fsm.stair_enter_step", 0.10);
+    terrain_stair_exit_step_ = load_parameter<double>(node_, "fsm.stair_exit_step", 0.05);
+    terrain_stair_lookahead_ = load_parameter<double>(node_, "fsm.stair_lookahead", 1.5);
+    terrain_stair_confirm_time_ = load_parameter<double>(node_, "fsm.stair_confirm_time", 0.30);
+    terrain_stair_exit_time_ = load_parameter<double>(node_, "fsm.stair_exit_time", 1.00);
+    terrain_speed_slew_ = load_parameter<double>(node_, "fsm.speed_limit_slew", 0.50);
+    terrain_check_period_ = load_parameter<double>(node_, "fsm.terrain_check_period", 0.10);
+    if (!std::isfinite(terrain_speed_stair_) || terrain_speed_stair_ <= 0.0)
+      throw std::runtime_error("fsm.speed_stair must be a positive finite number (m/s)");
+    if (!std::isfinite(terrain_acc_stair_) || terrain_acc_stair_ <= 0.0)
+      throw std::runtime_error("fsm.acc_stair must be a positive finite number (m/s^2)");
+    if (!std::isfinite(terrain_stair_lookahead_) || terrain_stair_lookahead_ <= 0.0)
+      throw std::runtime_error("fsm.stair_lookahead must be a positive finite number (m)");
+    if (!std::isfinite(terrain_check_period_) || terrain_check_period_ <= 0.0)
+      throw std::runtime_error("fsm.terrain_check_period must be a positive finite number (s)");
+    terrain_stair_enter_slope_ = std::max(0.0, terrain_stair_enter_slope_);
+    terrain_stair_exit_slope_ = std::max(0.0, terrain_stair_exit_slope_);
+    terrain_stair_enter_step_ = std::max(0.0, terrain_stair_enter_step_);
+    terrain_stair_exit_step_ = std::max(0.0, terrain_stair_exit_step_);
+    terrain_stair_confirm_time_ = std::max(0.0, terrain_stair_confirm_time_);
+    terrain_stair_exit_time_ = std::max(0.0, terrain_stair_exit_time_);
+
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
     status_goal_tol_ = load_parameter<double>(node_, "fsm.status_goal_tol", 0.20);
     status_goal_tol_exit_ = load_parameter<double>(node_, "fsm.status_goal_tol_exit", 0.30);
@@ -279,6 +311,51 @@ namespace scan_planner
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
 
+    // 地形速度调节器：speed_flat/acc_flat 允许配 0，表示沿用机型档案里的基准值。
+    {
+      TerrainSpeedConfig cfg;
+      cfg.enable = terrain_speed_enable_;
+      cfg.speed_flat = terrain_speed_flat_ > 0.0 ? terrain_speed_flat_
+                                                 : planner_manager_->baseMaxVel();
+      cfg.speed_stair = terrain_speed_stair_;
+      cfg.acc_flat = terrain_acc_flat_ > 0.0 ? terrain_acc_flat_
+                                             : planner_manager_->baseMaxAcc();
+      cfg.acc_stair = terrain_acc_stair_;
+      // 基准值是上限：配置写大了也不能让调节器把规划器放大到超过机型限制。
+      cfg.speed_flat = std::min(cfg.speed_flat, planner_manager_->baseMaxVel());
+      cfg.acc_flat = std::min(cfg.acc_flat, planner_manager_->baseMaxAcc());
+      cfg.stair_enter_slope = terrain_stair_enter_slope_;
+      cfg.stair_exit_slope = terrain_stair_exit_slope_;
+      cfg.stair_enter_step = terrain_stair_enter_step_;
+      cfg.stair_exit_step = terrain_stair_exit_step_;
+      cfg.confirm_time = terrain_stair_confirm_time_;
+      cfg.exit_time = terrain_stair_exit_time_;
+      cfg.slew = terrain_speed_slew_;
+      if (cfg.speed_stair > cfg.speed_flat)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[terrain] fsm.speed_stair=%.2f > flat=%.2f; clamping stair speed",
+                    cfg.speed_stair, cfg.speed_flat);
+        cfg.speed_stair = cfg.speed_flat;
+      }
+      if (cfg.acc_stair > cfg.acc_flat)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[terrain] fsm.acc_stair=%.2f > flat=%.2f; clamping stair acc",
+                    cfg.acc_stair, cfg.acc_flat);
+        cfg.acc_stair = cfg.acc_flat;
+      }
+      terrain_governor_.configure(cfg);
+      current_speed_limit_ = planner_manager_->currentMaxVel();
+      current_acc_limit_ = planner_manager_->currentMaxAcc();
+      RCLCPP_INFO(node_->get_logger(),
+                  "[terrain] enable=%d flat=%.2fm/s stair=%.2fm/s "
+                  "acc_flat=%.2f acc_stair=%.2f enter_slope=%.3f lookahead=%.2fm",
+                  static_cast<int>(terrain_speed_enable_), cfg.speed_flat, cfg.speed_stair,
+                  cfg.acc_flat, cfg.acc_stair, cfg.stair_enter_slope,
+                  terrain_stair_lookahead_);
+    }
+
     /* callback */
     // ---------- 第5步：创建两个定时器 ----------
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
@@ -316,6 +393,9 @@ namespace scan_planner
     local_path_pub_ = node_->create_publisher<nav_msgs::msg::Path>("local_path", 10);
     // 发布规划出的轨迹（控制器订阅它来跟踪）
     data_disp_pub_ = node_->create_publisher<scan_planner_msgs::msg::DataDisp>("planning/data_display", 100);
+    // 地形限速：控制器/运动学仿真订阅；transient_local 让晚启动的节点也能拿到最新值。
+    speed_limit_pub_ = node_->create_publisher<std_msgs::msg::Float64>(
+        "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local());
     // 发布调试数据（给 RViz 显示）
     self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
         // 发布机器人外形（前后两个圆柱的 Marker）
@@ -343,6 +423,9 @@ namespace scan_planner
     start_wall_time_ = node_->now();
     last_health_log_time_ = start_wall_time_;
     last_diag_pub_time_ = start_wall_time_;
+    // 先把当前（基准）限速发一次，控制器/仿真不必等第一次地形检测。
+    last_speed_limit_pub_ = start_wall_time_;
+    publishSpeedLimit();
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -797,6 +880,10 @@ namespace scan_planner
   void SCANReplanFSM::beginLogicalTask()
   {
     ++task_seq_;
+    // 新任务从平地假设开始；下一次 updateTerrainSpeedLimit() 会重新判定。
+    //   这里只复位调节器状态，不立刻改 current_speed_limit_（避免新目标第一拍
+    //   还没路径就先把速度抬回去，造成旧任务的楼梯限速被瞬时绕过）。
+    terrain_governor_.reset();
   }
 
   // 清掉 pause/门控期间缓存的"待应用目标/路径"与 resume 用的 world 快照。
@@ -3246,6 +3333,10 @@ namespace scan_planner
       return;
     }
 
+    // 地形限速：按固定周期看一眼前方参考路径，决定平地/楼梯速度。
+    //   放在门控与到达收口之后：暂停/未使能/已到达时不做无意义的限速变化。
+    updateTerrainSpeedLimit();
+
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
     //   按重试退避（planAttemptAllowed）反复重建，成功即接回任务。
     //   这样 failed 的判定点在"任务进行中"，而不是 resume 那一瞬间；
@@ -4892,6 +4983,202 @@ namespace scan_planner
       changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
     }
     return true;
+  }
+
+  // ==========================================================================
+  // 地形速度（平地/楼梯两档）
+  //
+  // 数据来源：全局参考轨迹（已经过参考系变换的 world 系采样）。
+  // 判定依据：机器人前方 terrain_stair_lookahead_ 米内的 |dz|/ds 与相邻高差。
+  // 输出：current_speed_limit_ / current_acc_limit_，同时下发给
+  //   · SCANPlannerManager（内部同步 BsplineOptimizer）；
+  //   · planning/speed_limit（控制器、运动学仿真）。
+  //
+  // 注意：这不是“台阶语义识别”，只是坡度/高差触发；后续的局部高度图
+  //   （docs/地形自适应速度方案.md 的 S2）可以在此基础上替换/补充 evidence。
+  // ==========================================================================
+  bool SCANReplanFSM::buildTerrainPathSamples(std::vector<Eigen::Vector3d> &points)
+  {
+    points.clear();
+    if (!planner_manager_ || !have_target_ || !hasUsableGlobalTraj())
+      return false;
+
+    auto &global = planner_manager_->global_data_;
+    const double duration = global.global_duration_;
+    if (!(duration > 1e-3))
+      return false;
+
+    // mode3 的全局轨迹在参考系下；每 0.1s 查一次 TF（monitorReferenceTransform
+    // 本身每 tick 也会查，额外这一次频率很低）。不能只依赖“第一次规划成功”
+    // 留下的缓存：规划失败时也需要继续按前方坡度限速。
+    Eigen::Isometry3d reference_to_world = Eigen::Isometry3d::Identity();
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !global_frame_is_world_)
+    {
+      bool ok = false;
+      reference_to_world = effectiveReferenceTransform(ok);
+      if (!ok)
+        return false;
+    }
+
+    auto positionAt = [&](double t) -> Eigen::Vector3d {
+      const Eigen::Vector3d p = global.global_traj_.evaluate(t);
+      return global_frame_is_world_ ? p : reference_to_world * p;
+    };
+
+    // 投影：找离机器人最近的全局轨迹时刻（0.05s 在 0.7m/s 下约 3.5cm）。
+    constexpr double kProjectStep = 0.05;
+    double t_proj = 0.0;
+    double best_dist = std::numeric_limits<double>::max();
+    for (double t = 0.0; t <= duration + 1e-6; t += kProjectStep)
+    {
+      const double d = (positionAt(t).head<2>() - odom_pos_.head<2>()).squaredNorm();
+      if (d < best_dist)
+      {
+        best_dist = d;
+        t_proj = t;
+      }
+    }
+
+    // 从投影点沿全局轨迹向前采样，按水平弧长累计到 lookahead。
+    constexpr double kSampleStep = 0.05;
+    const double lookahead = std::max(0.2, terrain_stair_lookahead_);
+    Eigen::Vector3d prev = positionAt(t_proj);
+    points.push_back(prev);
+    double traveled = 0.0;
+    for (double t = t_proj + kSampleStep; t <= duration + 1e-6; t += kSampleStep)
+    {
+      const Eigen::Vector3d p = positionAt(t);
+      traveled += (p - prev).head<2>().norm();
+      points.push_back(p);
+      prev = p;
+      if (traveled >= lookahead)
+        break;
+    }
+    return points.size() >= 2;
+  }
+
+  void SCANReplanFSM::publishSpeedLimit()
+  {
+    if (!speed_limit_pub_)
+      return;
+    std_msgs::msg::Float64 msg;
+    msg.data = current_speed_limit_ > 0.0 ? current_speed_limit_ : 0.0;
+    speed_limit_pub_->publish(msg);
+    last_speed_limit_pub_ = node_->now();
+  }
+
+  void SCANReplanFSM::applySpeedLimit(double v_max, double a_max, const char *source)
+  {
+    if (!planner_manager_)
+      return;
+    const double base_v = planner_manager_->baseMaxVel();
+    const double base_a = planner_manager_->baseMaxAcc();
+    if (!(base_v > 0.0) || !(base_a > 0.0))
+      return;
+
+    // 限速不能超过基准值；也不能是 0（会让 ts = ctrl_pt_dist / max_vel 变成 inf）。
+    constexpr double kMinLimit = 0.05;
+    const double v = std::clamp(v_max, kMinLimit, base_v);
+    const double a = std::clamp(a_max, kMinLimit, base_a);
+    const double old_v = current_speed_limit_ > 0.0 ? current_speed_limit_ : base_v;
+    const double old_a = current_acc_limit_ > 0.0 ? current_acc_limit_ : base_a;
+
+    if (std::fabs(v - old_v) < 1e-3 && std::fabs(a - old_a) < 1e-3)
+    {
+      last_speed_limit_stair_ = terrain_governor_.stair();
+      return;
+    }
+
+    planner_manager_->setRuntimeLimits(v, a);
+    current_speed_limit_ = v;
+    current_acc_limit_ = a;
+    publishSpeedLimit();
+
+    RCLCPP_INFO(node_->get_logger(),
+                "[terrain] event=speed_limit old=%.2f new=%.2f acc=%.2f source=%s",
+                old_v, v, a, source ? source : "unknown");
+
+    // 执行中何时重规划：
+    //   · 平地↔楼梯状态切换：必须立刻重规划一次（提前减速/恢复）；
+    //   · 同一状态内 slew 逐步降速：用节流，避免每 0.1s 都重规划。
+    //     slew=0.5 时每次只降 0.05，5cm 阈值会导致 10Hz 重规划风暴。
+    const bool stair_now = terrain_governor_.stair();
+    const bool state_changed = stair_now != last_speed_limit_stair_;
+    const auto now = node_->now();
+    const bool replan_interval_ok =
+        last_speed_replan_time_.nanoseconds() == 0 ||
+        (now - last_speed_replan_time_).seconds() >= 0.60;
+    if (exec_state_ == EXEC_TRAJ &&
+        (state_changed || (std::fabs(v - old_v) > 0.10 && replan_interval_ok)))
+    {
+      last_speed_replan_time_ = now;
+      changeFSMExecState(REPLAN_TRAJ, "TERRAIN_SPEED");
+    }
+    last_speed_limit_stair_ = stair_now;
+  }
+
+  void SCANReplanFSM::resetTerrainSpeedLimit()
+  {
+    terrain_governor_.reset();
+    last_speed_limit_stair_ = false;
+    if (!planner_manager_)
+      return;
+    const double base_v = planner_manager_->baseMaxVel();
+    const double base_a = planner_manager_->baseMaxAcc();
+    if (!(base_v > 0.0) || !(base_a > 0.0))
+      return;
+
+    if (current_speed_limit_ < 0.0 ||
+        std::fabs(current_speed_limit_ - base_v) >= 1e-3 ||
+        std::fabs(current_acc_limit_ - base_a) >= 1e-3)
+    {
+      planner_manager_->setRuntimeLimits(base_v, base_a);
+      current_speed_limit_ = base_v;
+      current_acc_limit_ = base_a;
+      publishSpeedLimit();
+      RCLCPP_INFO(node_->get_logger(),
+                  "[terrain] event=speed_limit_reset v=%.2f acc=%.2f",
+                  base_v, base_a);
+    }
+  }
+
+  void SCANReplanFSM::updateTerrainSpeedLimit()
+  {
+    if (!terrain_speed_enable_)
+    {
+      resetTerrainSpeedLimit();
+      return;
+    }
+
+    const auto now = node_->now();
+    // 节流：10ms 主循环里不需要每拍都重新投影整条全局轨迹。
+    if (last_terrain_check_.nanoseconds() != 0 &&
+        (now - last_terrain_check_).seconds() < terrain_check_period_)
+    {
+      // 1Hz 心跳重发限速，保证晚启动/重连的控制器也能拿到。
+      if (last_speed_limit_pub_.nanoseconds() != 0 &&
+          (now - last_speed_limit_pub_).seconds() >= 1.0)
+        publishSpeedLimit();
+      return;
+    }
+    last_terrain_check_ = now;
+
+    if (!have_target_ || !hasUsableGlobalTraj())
+    {
+      resetTerrainSpeedLimit();
+      return;
+    }
+
+    std::vector<Eigen::Vector3d> points;
+    if (!buildTerrainPathSamples(points))
+      return;  // 没有可用参考系/路径：保持当前限速，等下一轮
+
+    const SpeedLimit limit = terrain_governor_.update(points, now.seconds());
+    applySpeedLimit(limit.v_max, limit.a_max, limit.source);
+
+    if (last_speed_limit_pub_.nanoseconds() == 0 ||
+        (now - last_speed_limit_pub_).seconds() >= 1.0)
+      publishSpeedLimit();
   }
 
   // 取“局部目标点”：沿全局轨迹往前走大约 planning_horizon_ 米，

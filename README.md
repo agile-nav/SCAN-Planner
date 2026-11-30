@@ -162,6 +162,12 @@ ros2 topic echo /local_planner/diagnostics
 规划器、控制器和仿真器的**通用参数**集中在：
 - `src/planner/plan_manage/config/common.yaml`（按节点分节，所有机型共用）
 
+**平地/楼梯双速度**：`fsm.terrain_speed_enable` 打开后，规划器沿全局参考路径
+前方 `fsm.stair_lookahead` 米采样，按坡度/相邻高差在 `fsm.speed_flat` 和
+`fsm.speed_stair` 之间切换；限速同时写入规划器、优化器、控制器和运动学仿真，
+并通过 `planning/speed_limit`（`std_msgs/Float64`）发布。参数与判定细节见
+[`docs/地形自适应速度方案.md`](docs/地形自适应速度方案.md)。
+
 ### 机型档案（多机器人切换）
 
 与具体机器人 / 场地相关的内容**不写进通用默认**，而是放在机型档案里：`src/planner/plan_manage/config/robots/<机型>.yaml`。
@@ -271,7 +277,7 @@ scan_planner_node:
     fsm.waypoints: [0.0, 0.0, 0.3, 5.0, 1.0, 0.3]
 ```
 
-自定义消息类型为 `scan_planner_msgs/msg/Bspline` 和 `scan_planner_msgs/msg/DataDisp`。规划器相关话题均为相对话题，支持重映射，核心输出话题包括 `planning/bspline`、`planning/data_display`、`planning/go2_execution_frozen` 和 `local_path`。`navi_mode:=3` 的输入话题为 `initial_path`，`run.launch.py` 默认把它重映射为 `/global_path`。
+自定义消息类型为 `scan_planner_msgs/msg/Bspline` 和 `scan_planner_msgs/msg/DataDisp`。规划器相关话题均为相对话题，支持重映射，核心输出话题包括 `planning/bspline`、`planning/data_display`、`planning/go2_execution_frozen`、`planning/speed_limit` 和 `local_path`。`navi_mode:=3` 的输入话题为 `initial_path`，`run.launch.py` 默认把它重映射为 `/global_path`。
 
 `navi_mode:=3` 额外的参考坐标系与安全阈值参数：
 

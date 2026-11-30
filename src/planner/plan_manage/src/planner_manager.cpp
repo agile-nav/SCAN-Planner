@@ -131,6 +131,10 @@ namespace scan_planner
     if (!std::isfinite(pp_.acc_tolerance_) || pp_.acc_tolerance_ < 0.0)
       throw std::runtime_error("optimization.acc_tolerance must be a non-negative finite number (m/s^2)");
 
+    // 记录基准物理限制：地形限速只允许在基准值之下调整。
+    base_max_vel_ = pp_.max_vel_;
+    base_max_acc_ = pp_.max_acc_;
+
     // 轨迹编号从 0 开始
     local_data_.traj_id_ = 0;
     // 创建栅格地图对象；initMap 里会读参数、订阅传感器话题、建定时器
@@ -168,6 +172,25 @@ namespace scan_planner
 
     // 保存可视化对象（在 RViz 里画轨迹、目标点）
     visualization_ = vis;
+  }
+
+  // 运行时速度/加速度限制：地形速度调节器在检测到楼梯时调用。
+  //   · 只在基准值之下调整，绝不放大；
+  //   · 同时同步给 B 样条优化器，避免"规划器降速、优化器仍按高速惩罚"的不一致；
+  //   · 规划器内部所有 pp_.max_vel_/max_acc_ 的使用会自动跟随。
+  void SCANPlannerManager::setRuntimeLimits(double max_vel, double max_acc)
+  {
+    if (!std::isfinite(max_vel) || !std::isfinite(max_acc) || base_max_vel_ <= 0.0 ||
+        base_max_acc_ <= 0.0)
+      return;
+
+    // 不低于一个很小的正数：0 会让 ts = ctrl_pt_dist / max_vel 变成 inf。
+    constexpr double kMinLimit = 0.05;
+    pp_.max_vel_ = std::clamp(max_vel, kMinLimit, base_max_vel_);
+    pp_.max_acc_ = std::clamp(max_acc, kMinLimit, base_max_acc_);
+
+    if (bspline_optimizer_rebound_)
+      bspline_optimizer_rebound_->setRuntimeLimits(pp_.max_vel_, pp_.max_acc_);
   }
 
   // !SECTION
@@ -212,9 +235,24 @@ namespace scan_planner
     if (t_target <= t_start + ts)
       return false;
 
+    // 按空间等距重采样：不能按时间步长 ts 采样。
+    //   地形限速会把 ts 变大；若再用 ts 采样全局轨迹，
+    //   控制点会被拉得很稀，再拟出高速轨迹。
+    const double spatial_step = std::max(0.05, pp_.ctrl_pt_dist);
     points.push_back(start);
-    for (double gt = t_start + ts; gt < t_target; gt += ts)
-      points.push_back(to_world(global_data_.global_traj_.evaluate(gt)));
+    double accumulated = 0.0;
+    Eigen::Vector3d prev_pt = start;
+    for (double gt = t_start + project_step; gt < t_target; gt += project_step)
+    {
+      const Eigen::Vector3d cur_pt = to_world(global_data_.global_traj_.evaluate(gt));
+      accumulated += (cur_pt - prev_pt).head<2>().norm();
+      prev_pt = cur_pt;
+      if (accumulated >= spatial_step)
+      {
+        points.push_back(cur_pt);
+        accumulated = 0.0;
+      }
+    }
     points.push_back(to_world(global_data_.global_traj_.evaluate(t_target)));
     return points.size() >= 7;
   }
@@ -805,11 +843,14 @@ namespace scan_planner
       pos.col(i) = inter_points[i];
 
     // 估算每一段需要多少时间：距离 ÷ 最大速度
+    // 全局轨迹只是几何参考，用基准速度估时间；
+    // 局部规划的地形限速不应把全局轨迹拉慢。
+    const double nominal_vel = base_max_vel_ > 0.0 ? base_max_vel_ : pp_.max_vel_;
     Eigen::Vector3d zero(0, 0, 0);
     Eigen::VectorXd time(pt_num - 1);
     for (int i = 0; i < pt_num - 1; ++i)
     {
-      time(i) = (pos.col(i + 1) - pos.col(i)).norm() / (pp_.max_vel_);
+      time(i) = (pos.col(i + 1) - pos.col(i)).norm() / nominal_vel;
     }
 
     // 首尾两段再多给一倍时间，让起步和刹车更平缓
@@ -884,11 +925,14 @@ namespace scan_planner
     for (int i = 0; i < pt_num; ++i)
       pos.col(i) = inter_points[i];
 
+    // 全局轨迹只是几何参考，用基准速度估时间；
+    // 局部规划的地形限速不应把全局轨迹拉慢。
+    const double nominal_vel = base_max_vel_ > 0.0 ? base_max_vel_ : pp_.max_vel_;
     Eigen::Vector3d zero(0, 0, 0);
     Eigen::VectorXd time(pt_num - 1);
     for (int i = 0; i < pt_num - 1; ++i)
     {
-      time(i) = (pos.col(i + 1) - pos.col(i)).norm() / (pp_.max_vel_);
+      time(i) = (pos.col(i + 1) - pos.col(i)).norm() / nominal_vel;
     }
 
     time(0) *= 2.0;

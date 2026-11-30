@@ -42,6 +42,9 @@ namespace scan_planner
     dist0_ = get_double("optimization.dist0", -1.0);
     max_vel_ = get_double("optimization.max_vel", -1.0);
     max_acc_ = get_double("optimization.max_acc", -1.0);
+    // 记录基准值：地形速度调节器只允许在它之下做运行时调整。
+    base_max_vel_ = max_vel_;
+    base_max_acc_ = max_acc_;
     // B 样条阶数（默认 3）
     if (!node->has_parameter("optimization.order")) node->declare_parameter<int>("optimization.order", 3);
     order_ = static_cast<int>(node->get_parameter("optimization.order").as_int());
@@ -49,6 +52,18 @@ namespace scan_planner
     if (!node->has_parameter("optimization.rebound_fallback_enable"))
       node->declare_parameter<bool>("optimization.rebound_fallback_enable", true);
     rebound_fallback_enable_ = node->get_parameter("optimization.rebound_fallback_enable").as_bool();
+  }
+
+// 运行时速度/加速度限制：由地形速度调节器通过 SCANPlannerManager 注入。
+//   只允许在启动基准值之下调整；优化器的可行性代价会立刻使用新值。
+  void BsplineOptimizer::setRuntimeLimits(double max_vel, double max_acc)
+  {
+    if (!std::isfinite(max_vel) || !std::isfinite(max_acc) ||
+        base_max_vel_ <= 0.0 || base_max_acc_ <= 0.0)
+      return;
+    constexpr double kMinLimit = 0.05;
+    max_vel_ = std::clamp(max_vel, kMinLimit, base_max_vel_);
+    max_acc_ = std::clamp(max_acc, kMinLimit, base_max_acc_);
   }
 
 // 注入地图，供避障查询使用。

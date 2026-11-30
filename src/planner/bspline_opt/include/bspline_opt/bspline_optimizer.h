@@ -102,6 +102,13 @@ namespace scan_planner
 
     Eigen::MatrixXd getControlPoints();
 
+    // 【地形速度】运行时速度/加速度限制：只允许在启动基准值之下调整。
+    //   与 SCANPlannerManager::setRuntimeLimits() 配套调用，保证
+    //   “规划器降速”和“优化器按低速惩罚”始终一致。
+    void setRuntimeLimits(double max_vel, double max_acc);
+    double baseMaxVel() const { return base_max_vel_; }
+    double baseMaxAcc() const { return base_max_acc_; }
+
 // A* 寻路器（由外部注入）。优化器用它来算避障的“顶开方向”。
     AStar::Ptr a_star_;
 // 参考点：细化阶段用来把轨迹“拉回”到原轨迹附近（由外部填好）。
@@ -159,6 +166,9 @@ namespace scan_planner
 // 期望的安全距离：离障碍小于它就会被惩罚，以及速度/加速度上限。
     double dist0_;             // safe distance
     double max_vel_, max_acc_; // dynamic limits
+    // 启动时读到的基准值；运行时地形限速只在它下面调，不放大。
+    double base_max_vel_{-1.0};
+    double base_max_acc_{-1.0};
 
     int variable_num_;              // optimization variables
     int iter_num_;                  // iteration of the solver

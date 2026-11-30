@@ -160,6 +160,37 @@ scan_planner_node:
     # 判定"参考系跳变"的偏航阈值(度)
     fsm.reference_tf_jump_yaw_deg: 5.0
 
+    # ==========================================================================
+    # 地形速度（平地/楼梯两档）
+    #   沿全局参考轨迹前方 stair_lookahead 米采样，算 |dz|/ds 与相邻高差；
+    #   超过进入阈值并持续 confirm_time 后切到楼梯速度，低于退出阈值并持续
+    #   exit_time 后回平地速度。设计说明见 docs/地形自适应速度方案.md。
+    # ==========================================================================
+    fsm.terrain_speed_enable: true
+    # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
+    fsm.speed_flat: 1.5
+    # 楼梯/台阶速度（m/s）；取原来平地的 0.7
+    fsm.speed_stair: 0.7
+    # 平地加速度（m/s²）；0 = 沿用 manager.max_acc
+    fsm.acc_flat: 2.0
+    # 楼梯加速度（m/s²）：比平地更保守，避免台阶上失稳
+    fsm.acc_stair: 1.2
+    # 进入/退出坡度阈值（|dz|/ds）
+    fsm.stair_enter_slope: 0.10
+    fsm.stair_exit_slope: 0.05
+    # 进入/退出相邻高差阈值（m），只统计水平距离 <= 0.30m 的点对
+    fsm.stair_enter_step: 0.15
+    fsm.stair_exit_step: 0.05
+    # 向前看多远（m）：要覆盖刹车距离，否则会冲上楼梯
+    fsm.stair_lookahead: 2.00
+    # 进入/退出楼梯的去抖时间（s）
+    fsm.stair_confirm_time: 0.30
+    fsm.stair_exit_time: 1.00
+    # 限速变化率（m/s²），避免阶跃
+    fsm.speed_limit_slew: 1.00
+    # 地形检测周期（s）：10ms 主循环里按此节流
+    fsm.terrain_check_period: 0.10
+
     # 地图分辨率(米/格)：越小越精细，但越占内存、越慢。0.05 = 每格 5 厘米
     grid_map.resolution: 0.05
     # 局部地图的尺寸(米)：10 x 10 x 5 的一个“滑动盒子”，会跟着机器人一起移动
@@ -222,9 +253,9 @@ scan_planner_node:
     grid_map.show_occ_time: false
 
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
-    manager.max_vel: 0.75
+    manager.max_vel: 1.5
     # 物理限制：最大加速度(米/秒²)
-    manager.max_acc: 1.5
+    manager.max_acc: 2.0
     manager.max_jerk: 4.0
     # B 样条相邻控制点的间距(米)：越小轨迹越灵活，但计算量越大
     manager.control_points_distance: 0.2
@@ -247,8 +278,8 @@ scan_planner_node:
     optimization.lambda_fitness: 1.0
     # dist0：期望的安全距离(米)——离障碍至少留这么远才开始“不惩罚”
     optimization.dist0: 0.2
-    optimization.max_vel: 0.75
-    optimization.max_acc: 1.5
+    optimization.max_vel: 1.5
+    optimization.max_acc: 2.0
     # 时间重分配上限：超速/超加速度时最多把轨迹拉长多少倍；
     # 超过就判不可执行并重规划，避免“拉长后永远追不上”
     optimization.max_time_stretch: 2.0
@@ -284,9 +315,9 @@ closed_loop_controller:
     kp_pos: 0.8
     # 转向的比例增益：朝向误差 → 转向角速度。
     kp_yaw: 1.5
-    max_vx: 0.75
-    max_vy: 0.35
-    max_vyaw: 1.0
+    max_vx: 1.5
+    max_vy: 0.5
+    max_vyaw: 1.2
     # 距离终点小于这个值(米)且已走完轨迹，就发“停下”。
     finish_dist: 0.15
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
@@ -329,9 +360,9 @@ quadruped_kinematic_sim:
     init_y: 1.0
     init_z: 0.3
     init_yaw: 0.0
-    max_vx: 0.75
-    max_vy: 0.35
-    max_vyaw: 1.0
+    max_vx: 1.5
+    max_vy: 0.5
+    max_vyaw: 1.2
     # 超过这个时间(秒)没收到新速度指令，就把速度清零（失联停车）。
     cmd_timeout: 0.3
     sim_rate: 100.0
@@ -349,7 +380,7 @@ quadruped_gait_publisher:
     # 步频(每秒迈几步)
     gait_frequency: 2.2
     min_walk_speed: 0.05
-    max_walk_speed: 1.0
+    max_walk_speed: 1.5
     # true = 不管速度多慢都一直小跑；false = 停下来时保持站立
     always_trot: false
     hip_swing: 0.08
