@@ -1,4 +1,5 @@
 #include "FOV_Checker.h"
+#include <algorithm>
 
 FOV_Checker::FOV_Checker(){
     // fp = fopen("/home/ecstasy/catkin_ws/fov_data.csv","w");
@@ -47,6 +48,7 @@ void round_v3d(Eigen::Vector3d &vec, int decimal){
 void FOV_Checker::check_fov(Eigen::Vector3d cur_pose, Eigen::Vector3d axis, double theta, double depth, vector<BoxPointType> &boxes){
     round_v3d(cur_pose,4);
     round_v3d(axis,3);
+    if (axis.norm() < 1e-9) return;
     axis = axis/axis.norm();
     // fp = fopen("/home/ecstasy/catkin_ws/fov_data.csv","a");
     // fprintf(fp,"%f,%f,%f,%f,%f,%f,%0.4f,%0.1f,",cur_pose(0),cur_pose(1),cur_pose(2),axis(0),axis(1),axis(2),theta,depth);
@@ -476,7 +478,7 @@ bool FOV_Checker::check_point(Eigen::Vector3d cur_pose, Eigen::Vector3d axis, do
         return s;
     }
     //printf("acos: %0.4f\n",acos(proj_len/vec.norm()));
-    if (fabs(vec.norm()) <= 1e-4 || acos(proj_len/vec.norm()) <= theta + 0.0175)
+    if (fabs(vec.norm()) <= 1e-4 || acos(std::clamp(proj_len / vec.norm(), -1.0, 1.0)) <= theta + 0.0175)
         s = true;
     else
         s = false;

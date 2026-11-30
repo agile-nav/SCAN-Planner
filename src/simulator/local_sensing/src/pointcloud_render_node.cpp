@@ -18,6 +18,8 @@
 // ============================================================================
 #include <nav_msgs/msg/odometry.hpp>
 #include "point_index_utils.h"
+#include "pattern_utils.h"
+#include "fov_utils.h"
 #include <nav_msgs/msg/path.hpp>
 #include <cstdint>
 #include <pcl/filters/voxel_grid.h>
@@ -1318,12 +1320,12 @@ void renderSensedPoints()
         y = 0;
       }
 
-      pattern_matrix(x, y) = 2; // real pattern
-      pattern_matrix(x, y + linestep) = 2;
-      pattern_matrix(x, y + 2 * linestep) = 2;
-      pattern_matrix(x, y + 3 * linestep) = 2;
-      pattern_matrix(x, y - linestep) = 2;
-      pattern_matrix(x, y - 2 * linestep) = 2;
+      scan_planner::setPatternPoint(pattern_matrix, x, y);
+      scan_planner::setPatternPoint(pattern_matrix, x, y + linestep);
+      scan_planner::setPatternPoint(pattern_matrix, x, y + 2 * linestep);
+      scan_planner::setPatternPoint(pattern_matrix, x, y + 3 * linestep);
+      scan_planner::setPatternPoint(pattern_matrix, x, y - linestep);
+      scan_planner::setPatternPoint(pattern_matrix, x, y - 2 * linestep);
     }
   }
 
@@ -2006,7 +2008,8 @@ shared(use_avia_pattern, use_vlp32_pattern, use_minicf_pattern, is_360lidar,    
           }
           else
           {
-            if (acos(dir.dot(rotmyaw) / (dir.norm() * rotmyaw.norm()) > M_PI * (vertical_fov / 2.0) / 180.0))
+            if (!scan_planner::withinVerticalFov(dir, rotmyaw,
+                                                        M_PI * vertical_fov / 360.0))
             {
               continue;
             }
@@ -2047,7 +2050,8 @@ shared(use_avia_pattern, use_vlp32_pattern, use_minicf_pattern, is_360lidar,    
           }
           else
           {
-            if (acos(dir.dot(rotmyaw) / (dir.norm() * rotmyaw.norm()) > M_PI * (vertical_fov / 2.0) / 180.0))
+            if (!scan_planner::withinVerticalFov(dir, rotmyaw,
+                                                        M_PI * vertical_fov / 360.0))
             {
               continue;
             }
@@ -2087,7 +2091,8 @@ shared(use_avia_pattern, use_vlp32_pattern, use_minicf_pattern, is_360lidar,    
           }
           else
           {
-            if (acos(dir.dot(rotmyaw) / (dir.norm() * rotmyaw.norm()) > M_PI * (vertical_fov / 2.0) / 180.0))
+            if (!scan_planner::withinVerticalFov(dir, rotmyaw,
+                                                        M_PI * vertical_fov / 360.0))
             {
               continue;
             }
