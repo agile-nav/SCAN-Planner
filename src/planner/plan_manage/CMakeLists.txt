@@ -147,6 +147,11 @@ if(BUILD_TESTING)
     test/test_fsm_config.py
     PYTHON_EXECUTABLE /usr/bin/python3
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
+  ament_add_pytest_test(
+    test_launch_config
+    test/test_launch_config.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "${_pytest_disable_plugin_autoload}")
 
   # 启动测试：把发布器 / 规划器真正起起来，验证动态 TF / 急停超时下的行为
