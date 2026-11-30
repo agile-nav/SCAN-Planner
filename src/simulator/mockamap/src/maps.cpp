@@ -12,6 +12,7 @@
 //   每种算法最后都调用 pcl2ros()，把点云转成 ROS 消息交给节点发布。
 // ============================================================================
 #include "maps.hpp"
+#include "maze_utils.h"
 
 #include <algorithm>
 #include <iostream>
@@ -727,7 +728,8 @@ Maps::maze2D()
   switch (type)
   {
     case 1:
-      recursiveDivision(0, maze.cols() - 1, 0, maze.rows() - 1, maze);
+      const auto bounds = mocka::mazeBounds(maze);
+      recursiveDivision(0, bounds.max_row, 0, bounds.max_col, maze);
       break;
   }
 

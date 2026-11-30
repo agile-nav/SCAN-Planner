@@ -27,6 +27,13 @@ ament_target_dependencies(mockamap_node
   geometry_msgs nav_msgs pcl_conversions rclcpp sensor_msgs visualization_msgs)
 target_link_libraries(mockamap_node Eigen3::Eigen ${PCL_LIBRARIES})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_maze_utils test/test_maze_utils.cpp)
+  target_include_directories(test_maze_utils PRIVATE include)
+  target_link_libraries(test_maze_utils Eigen3::Eigen)
+endif()
+
 install(TARGETS mockamap_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 ament_package()
