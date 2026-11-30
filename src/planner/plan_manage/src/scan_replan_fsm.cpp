@@ -969,6 +969,12 @@ namespace scan_planner
       rollback_goal_state();
       return false;
     }
+    // 这次重建用的是 world 系的 start_pt_/end_pt_，global_data_ 现在是 world 轨迹。
+    //   必须同步口径，否则 mode3 下 getLocalTarget() 会再乘一次 reference_to_world，
+    //   局部目标被二次变换到错误位置。
+    global_frame_is_world_ = true;
+    reference_end_pt_ = end_pt_;
+    planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
     // 判定基准变了，已进入的"到达候选"要重新计
     resetArrivalCandidate();
     // 降级成功是"已修复"的事件，不是待处理故障：
@@ -4913,7 +4919,10 @@ namespace scan_planner
         end_pt_ = reference_to_world * reference_end_pt_;
     }
     auto toWorld = [&](const Eigen::Vector3d &reference_point) {
-      return reference_to_world * reference_point;
+      // global_frame_is_world_ 为 true 时 global_data_ 已经是 world 快照
+      //   （目标降级后重建），不能再乘一次 reference_to_world。
+      return scan_planner::referencePointToWorld(
+          reference_to_world, reference_point, global_frame_is_world_);
     };
     planner_manager_->setReferenceTransform(reference_to_world);
     const double max_vel = planner_manager_->pp_.max_vel_;

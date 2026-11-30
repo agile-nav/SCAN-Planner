@@ -58,6 +58,16 @@ inline bool referenceTransformJumped(const Eigen::Isometry3d &previous,
   return translation > max_translation || yaw > max_yaw;
 }
 
+// 把一个“参考系下的点”换到 world 系；already_world=true 时原样返回。
+//   mode3 的 global_data_ 有时是参考系轨迹、有时是 world 快照（例如降级后重建），
+//   调用方必须显式说明当前口径，避免对已经是 world 的点再乘一次 reference_to_world。
+inline Eigen::Vector3d referencePointToWorld(const Eigen::Isometry3d &reference_to_world,
+                                             const Eigen::Vector3d &point,
+                                             bool already_world)
+{
+  return already_world ? point : reference_to_world * point;
+}
+
 // 判断一个变换的“年龄”（秒）是否还可接受。
 // 允许 -0.05 秒的小负值：不同节点时钟会有微小差异，未来的时间戳不算异常。
 inline bool referenceTransformFresh(double age_seconds, double max_age_seconds)
