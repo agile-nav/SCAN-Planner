@@ -82,7 +82,7 @@
 
   <div class="card">
     <h2>状态转移图</h2>
-    <svg viewBox="0 0 1280 1030" role="img" aria-label="局部规划器任务状态转移图">
+    <svg viewBox="0 0 1280 1060" role="img" aria-label="局部规划器任务状态转移图">
       <defs>
         <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
           <path d="M0,0 L10,5 L0,10 z" fill="#9db0cf"></path>
@@ -97,82 +97,101 @@
       <text x="640" y="38" text-anchor="middle" font-size="15" font-weight="700" fill="#cfe0ff">发布话题：/local_planner/status 　·　类型：std_msgs/String（内容为 JSON）　·　QoS：reliable + transient_local</text>
       <text x="640" y="60" text-anchor="middle" font-size="12.5" fill="#8fa3c4">state ∈ idle / running / goal_reached / stopped / failed / error　·　只由事件迁移，无时间窗推断</text>
 
-      <!-- ===== 转移箭头 ===== -->
-      <!-- idle -> running （收到目标） -->
-      <path class="edge" marker-end="url(#arw)" d="M300,200 Q410,300 548,420"></path>
-      <text class="lbl" x="428" y="296" text-anchor="middle" transform="rotate(41 428 296)">收到目标 (G)</text>
+      <!-- ============================================================
+           布局：三列 × 三行，全部走正交通道（只允许横/竖线段）。
+             row A = y 150..236   row B = y 440..526   row C = y 760..846
+             col 1 = x 110..310   col 2 = x 540..740   col 3 = x 970..1170
+           通道：列间 x=430 / x=470 / x=860；行间 y=113 / y=350 / y=700 / y=930
+                左侧 x=60；连线只起止于框边，不穿框内。
+           ============================================================ -->
 
-      <!-- running -> goal_reached （到达判定成立） -->
-      <path class="edge" marker-end="url(#arw)" d="M732,412 Q880,306 1002,196"></path>
-      <text class="lbl" x="862" y="290" text-anchor="middle" transform="rotate(-39 862 290)">ARRIVE（三条判定）</text>
+      <!-- ============================================================
+           四个"任务生命周期"状态（idle / running / goal_reached / stopped）
+           之间用**直接指向**的直箭头；起止点都裁剪到框边界，不进入框内。
+           框范围：idle(110,150,310,236) goal(970,150,1170,236)
+                   running(540,440,740,526) stopped(110,760,310,846)
+           PAUSE 与 RESUME 是同一对框的双向边，用"上/下两条平行斜线"分开，
+           互不交叉（RESUME 始终在 PAUSE 上方）。
+           ============================================================ -->
 
-      <!-- goal_reached -> idle （单发回落） -->
-      <path class="edge" marker-end="url(#arw)" d="M972,152 L320,152"></path>
-      <text class="lbl" x="646" y="137" text-anchor="middle">goal_reached 只发一帧 → idle（下一拍）</text>
+      <!-- idle -> running （收到目标 G）：框中心连线，两端裁剪到框边 -->
+      <path class="edge" marker-end="url(#arw)" d="M273.8,236 L576.2,440"></path>
+      <text class="lbl" x="404" y="300" text-anchor="middle">收到目标 G</text>
 
-      <!-- running -> stopped （pause）：从 running 底部偏左出发，向左下弯 -->
-      <path class="edge" marker-end="url(#arw)" d="M560,500 Q430,590 306,704"></path>
-      <text class="lbl" x="398" y="580" text-anchor="middle" transform="rotate(42 398 580)">PAUSE</text>
+      <!-- running -> goal_reached （ARRIVE 到达判定成立） -->
+      <path class="edge" marker-end="url(#arw)" d="M703.8,440 L1006.2,236"></path>
+      <text class="lbl" x="866" y="300" text-anchor="middle">ARRIVE（到达判定）</text>
 
-      <!-- stopped -> running （resume）：无条件迁移。重建成功直接跑；重建不出参考轨迹也先回
-           running，在 running 里带退避重试重建（独立预算），用尽才判 failed -->
-      <path class="edge" marker-end="url(#arw)" d="M312,752 Q470,730 636,506"></path>
-      <text class="lbl" x="452" y="717" text-anchor="middle" transform="rotate(-11 452 717)">RESUME</text>
+      <!-- goal_reached -> idle （单发回落）：水平直连，两端正好贴两框边缘 -->
+      <path class="edge" marker-end="url(#arw)" d="M970,193 L310,193"></path>
+      <text class="lbl" x="640" y="132" text-anchor="middle">goal_reached 只发一帧 → idle（下一拍）</text>
 
-      <!-- running -> failed （EXHAUST 单发）：竖直向下 -->
-      <path class="edge" marker-end="url(#arw)" d="M676,496 L676,726"></path>
-      <text class="lbl" x="690" y="616" text-anchor="start">EXHAUST（单发）</text>
+      <!-- running -> stopped （PAUSE）：与 RESUME 各偏 16px 分居中心连线两侧，
+           互不重合；两端都精确落在框边（running 底边 y=526 / stopped 顶边 y=760），
+           且都与 EXHAUST 竖线 x=640 不相交 -->
+      <path class="edge" marker-end="url(#arw)" d="M555.4,526 L241,760"></path>
+      <text class="lbl" x="363" y="666" text-anchor="end">PAUSE</text>
 
-      <!-- failed -> idle （单发回落）：走画布最底部通道，再沿 x=246 上行 -->
-      <path class="edge" marker-end="url(#arw)" d="M700,822 L700,932 L246,932 L246,206"></path>
-      <text class="lbl" x="520" y="950" text-anchor="middle">failed 只发一帧 → idle（下一拍）</text>
+      <!-- stopped -> running （RESUME，无条件迁移；重建失败也在 running 内带退避重试）：上斜线 -->
+      <path class="edge" marker-end="url(#arw)" d="M294.6,760 L609,526"></path>
+      <text class="lbl" x="442" y="666" text-anchor="start">RESUME</text>
 
-      <!-- 任意 -> error （FATAL）：从画布右侧向 error 汇聚，避免暗示某个具体源状态 -->
+      <!-- running -> failed （EXHAUST 单发）：正下方竖直 -->
+      <path class="edge" marker-end="url(#arw)" d="M640,526 L640,760"></path>
+      <text class="lbl" x="652" y="650" text-anchor="start">EXHAUST（单发）</text>
+
+      <!-- failed -> idle （单发回落）：下行到 y=930，沿左侧通道 x=60 上行，再右转进 idle 左侧
+           走最外圈是为了完全不穿越 stopped / failed 框 -->
+      <path class="edge" marker-end="url(#arw)" d="M640,846 L640,930 L60,930 L60,193 L110,193"></path>
+      <text class="lbl" x="352" y="918" text-anchor="middle">failed 只发一帧 → idle（下一拍）</text>
+
+      <!-- 任意状态 -> error （FATAL）：用独立的虚线标签汇入，不暗示任何具体源状态 -->
+      <rect x="970" y="896" width="200" height="46" rx="12" fill="#1a0e14" stroke="#6b2230" stroke-dasharray="6 4"></rect>
+      <text x="1070" y="918" text-anchor="middle" font-size="13" font-weight="700" fill="#f9a8a8">FATAL · 任意状态</text>
+      <text x="1070" y="934" text-anchor="middle" font-size="11" fill="#c98b8b">bad_alloc（停车轨迹都分配失败）</text>
       <path class="edge" marker-end="url(#arwR)" stroke="#f87171" stroke-dasharray="7 5"
-            d="M1216,430 Q1206,620 1096,742"></path>
-      <text class="lbl" x="1212" y="360" text-anchor="middle" fill="#f9a8a8">FATAL</text>
-      <text class="lbl" x="1212" y="379" text-anchor="middle" fill="#f9a8a8" font-size="11.5">任意状态</text>
+            d="M1070,896 L1070,846"></path>
 
       <!-- ===== 节点 ===== -->
       <g class="node">
-        <rect x="110" y="110" width="200" height="86" rx="16" fill="var(--idle)" stroke="#93a3bb"></rect>
-        <text class="nm" x="210" y="148">idle</text>
-        <text class="fr" x="210" y="172">无任务：无目标 / 已到达</text>
+        <rect x="110" y="150" width="200" height="86" rx="16" fill="var(--idle)" stroke="#93a3bb"></rect>
+        <text class="nm" x="210" y="188">idle</text>
+        <text class="fr" x="210" y="212">无任务：无目标 / 已到达</text>
       </g>
 
       <g class="node">
-        <rect x="970" y="110" width="200" height="86" rx="16" fill="var(--goal)" stroke="#60a5fa"></rect>
-        <text class="nm" x="1070" y="148">goal_reached</text>
-        <text class="fr" x="1070" y="172">到达 · 单发一帧</text>
+        <rect x="970" y="150" width="200" height="86" rx="16" fill="var(--goal)" stroke="#60a5fa"></rect>
+        <text class="nm" x="1070" y="188">goal_reached</text>
+        <text class="fr" x="1070" y="212">到达 · 单发一帧</text>
       </g>
 
       <g class="node">
-        <rect x="540" y="410" width="200" height="86" rx="16" fill="var(--running)" stroke="#4ade80" stroke-width="2.2"></rect>
-        <text class="nm" x="640" y="448">running</text>
-        <text class="fr" x="640" y="472">有目标 · 未到达 · 未失败</text>
+        <rect x="540" y="440" width="200" height="86" rx="16" fill="var(--running)" stroke="#4ade80" stroke-width="2.2"></rect>
+        <text class="nm" x="640" y="478">running</text>
+        <text class="fr" x="640" y="502">有目标 · 未到达 · 未失败</text>
       </g>
 
       <g class="node">
-        <rect x="110" y="712" width="200" height="86" rx="16" fill="var(--stopped)" stroke="#fbbf24"></rect>
-        <text class="nm" x="210" y="750">stopped</text>
-        <text class="fr" x="210" y="774">外部 pause · 挂起任务</text>
+        <rect x="110" y="760" width="200" height="86" rx="16" fill="var(--stopped)" stroke="#fbbf24"></rect>
+        <text class="nm" x="210" y="798">stopped</text>
+        <text class="fr" x="210" y="822">外部 pause · 挂起任务</text>
       </g>
 
       <g class="node">
-        <rect x="540" y="726" width="200" height="86" rx="16" fill="var(--failed)" stroke="#a78bfa"></rect>
-        <text class="nm" x="640" y="764">failed</text>
-        <text class="fr" x="640" y="788">任务终结且未成功 · 单发一帧</text>
+        <rect x="540" y="760" width="200" height="86" rx="16" fill="var(--failed)" stroke="#a78bfa"></rect>
+        <text class="nm" x="640" y="798">failed</text>
+        <text class="fr" x="640" y="822">任务终结且未成功 · 单发一帧</text>
       </g>
 
       <g class="node">
-        <rect x="970" y="726" width="200" height="86" rx="16" fill="var(--error)" stroke="#f87171"></rect>
-        <text class="nm" x="1070" y="764">error</text>
-        <text class="fr" x="1070" y="788">进程内终态 · 只能重启</text>
+        <rect x="970" y="760" width="200" height="86" rx="16" fill="var(--error)" stroke="#f87171"></rect>
+        <text class="nm" x="1070" y="798">error</text>
+        <text class="fr" x="1070" y="822">进程内终态 · 只能重启</text>
       </g>
 
       <!-- ===== 底部规则 ===== -->
-      <rect x="286" y="972" width="708" height="46" rx="23" fill="#1a0e14" stroke="#6b2230"></rect>
-      <text x="640" y="1001" text-anchor="middle" font-size="13.5" font-weight="700" fill="#f9a8a8">
+      <rect x="286" y="990" width="708" height="46" rx="23" fill="#1a0e14" stroke="#6b2230"></rect>
+      <text x="640" y="1019" text-anchor="middle" font-size="13.5" font-weight="700" fill="#f9a8a8">
         error 是进程内终态：进入后 FSM 与碰撞检查均停止，只有重启节点才清除（重启后内存重建 → idle）
       </text>
     </svg>
