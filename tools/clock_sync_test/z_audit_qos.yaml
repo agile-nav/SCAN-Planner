@@ -1,0 +1,156 @@
+# ============================================================================
+# z_audit_qos.yaml —— z 轴链路审计专用 rosbag QoS 覆盖
+#
+# 录制时使用：
+#   ros2 bag record -o <bag> --qos-profile-overrides-path z_audit_qos.yaml ...
+#
+# 关键点：
+#   - /global_path、status、self_inflation 等是 transient_local，必须显式声明，
+#     否则订阅开始后才收到，启动时那条路径会丢；
+#   - odom、loc、地图点云是 best_effort，默认 reliable 会收不到；
+#   - 每个话题都要写全 history/depth。
+# ============================================================================
+
+/tf:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 100
+
+/tf_static:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/lio/robo/odom:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/lio/imu/odom:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/loc/robo/odom:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/loc/imu/odom:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/loc/status:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 10
+
+/loc/odom_raw:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/loc/odom_smooth:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 50
+
+/global_path:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/local_path:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 1
+
+/planning/bspline:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 10
+
+/local_planner/status:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/local_planner/diagnostics:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/global_planner/status:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/global_planner/raw_map:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/mission/status:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 1
+
+/goal_3d:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 10
+
+/cmd_vel:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 10
+
+/motion_enabled:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 1
+
+/self_inflation:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
+
+/body_pose_visual:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 10
+
+/grid_map/occupancy:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 5
+
+/grid_map/occupancy_inflate:
+  reliability: best_effort
+  durability: volatile
+  history: keep_last
+  depth: 5
