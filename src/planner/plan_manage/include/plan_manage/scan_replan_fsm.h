@@ -124,7 +124,7 @@ namespace scan_planner
     double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
 
     // ---------- 地形速度（平地/楼梯两档） ----------
-    // 设计见 docs/地形自适应速度方案.md：
+    // 算法与参数依据见 plan_manage/terrain_speed_governor.h：
     //   沿全局参考路径的前方 lookahead 米采样，算坡度/最大高差；
     //   超过阈值并持续 confirm_time 后进入 STAIR，低于退出阈值并持续 exit_time 后回 FLAT。
     bool terrain_speed_enable_{true};

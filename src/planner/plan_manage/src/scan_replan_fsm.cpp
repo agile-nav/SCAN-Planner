@@ -188,7 +188,7 @@ namespace scan_planner
 
     // ---------- 地形速度（平地/楼梯两档） ----------
     // 沿全局轨迹前方采样，超过坡度/高差阈值就降到 stair 速度。
-    // 具体算法与参数含义见 docs/地形自适应速度方案.md。
+    // 具体算法与参数含义见 plan_manage/terrain_speed_governor.h。
     terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", true);
     terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
     terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
@@ -5052,7 +5052,8 @@ namespace scan_planner
   //   · planning/speed_limit（控制器、运动学仿真）。
   //
   // 注意：这不是“台阶语义识别”，只是坡度/高差触发；后续的局部高度图
-  //   （docs/地形自适应速度方案.md 的 S2）可以在此基础上替换/补充 evidence。
+  //   （见 terrain_speed_governor.h 顶部"它不做什么"里提到的后续 TerrainAnalyzer）
+  //   可以在此基础上替换/补充 evidence。
   // ==========================================================================
   bool SCANReplanFSM::buildTerrainPathSamples(std::vector<Eigen::Vector3d> &points)
   {
