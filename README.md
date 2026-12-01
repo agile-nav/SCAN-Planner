@@ -144,7 +144,7 @@ colcon test-result --verbose
 cd sim-worktree
 colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-ros2 launch scan_planner run.launch.py is_real_world:=false navi_mode:=3 ...
+ros2 launch scan_planner run_sim.launch.py navi_mode:=3 ...
 ```
 
 `sim` 分支保留完整的 `src/simulator`、机型描述、`robot_view`、`map.pcd` 与仿真自检工具。
