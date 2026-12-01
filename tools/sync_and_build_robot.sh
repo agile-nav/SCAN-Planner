@@ -4,7 +4,14 @@
 #
 # 在真机上执行：
 #   1. 同步 ~/agile_nav_ws/src/SCAN-Planner 到 origin/deploy 最新提交
-#   2. 编译 ~/agile_nav_ws 下的 scan_planner
+#   2. 编译 ~/agile_nav_ws 下的 scan_planner 及其依赖（--packages-up-to）
+#
+# 注意：必须用 --packages-up-to 而不是 --packages-select。
+#   只编 scan_planner 会拿"旧的 libplan_env.a"去链接"用新头文件"编出的目标文件；
+#   一旦 plan_env 的类布局变了（例如把 cv::Mat 换成 std::vector），
+#   链接出的二进制就 ODR/ABI 不一致，启动后 free(): invalid pointer 直接崩。
+#   实测：2026-12-01 用 --packages-select 部署 f5a9d16 后，
+#   scan_planner_node 在 [map] event=init 之后立刻 abort。
 #
 # 只做 git fast-forward + colcon build，不启动/重启导航，不发任何控制指令。
 #
@@ -90,7 +97,7 @@ echo "       origin/$BRANCH: $LATEST"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 将执行: git merge --ff-only origin/$BRANCH"
-  echo "[dry-run] 将执行: colcon build --symlink-install --packages-select $PKG"
+  echo "[dry-run] 将执行: colcon build --symlink-install --packages-up-to $PKG"
   exit 0
 fi
 
@@ -110,7 +117,7 @@ set -u
 cd "$WS"
 colcon build \
   --symlink-install \
-  --packages-select "$PKG" \
+  --packages-up-to "$PKG" \
   --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 BIN="$WS/install/$PKG/lib/$PKG/${PKG}_node"
