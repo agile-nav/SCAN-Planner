@@ -364,6 +364,10 @@ namespace scan_planner
     safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                              // 50ms 定时器 → 碰撞安全检查 checkCollisionCallback
                                              std::bind(&SCANReplanFSM::checkCollisionCallback, this));
+    // 启动自检：确认冻结信号的发布端（控制器）接上了（见 checkExecutionFrozenLink）
+    startup_link_timer_ = node_->create_wall_timer(
+        std::chrono::seconds(5),
+        std::bind(&SCANReplanFSM::checkExecutionFrozenLink, this));
     // ---------- 第6步：订阅话题 ----------
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         // 订阅里程计：机器人真实位置/速度/姿态
@@ -1455,6 +1459,35 @@ namespace scan_planner
   {
     // 记录底盘是否“冻结”（正在原地转向）
     execution_frozen_ = msg->data;
+  }
+
+  // 启动自检：冻结信号的发布者数量。
+  //   规划器是订阅端，控制器是唯一发布端。若控制器跑的是旧版本（发布旧话题名）
+  //   或压根没起，这里会一直是 0 —— 两端都不会报错，行为却退化成"原地转向时
+  //   轨迹时钟照走"。每 5 s 查一次，连续 3 次为 0 才告警，避免启动时序误报。
+  void SCANReplanFSM::checkExecutionFrozenLink()
+  {
+    const size_t publishers =
+        execution_frozen_sub_ ? execution_frozen_sub_->get_publisher_count() : 0;
+    ++link_check_attempts_;
+    if (publishers > 0)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=%zu",
+                  publishers);
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+      return;
+    }
+    if (link_check_attempts_ >= 3)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=0 "
+                  "action=warn hint=\"controller not running, or planner/controller build "
+                  "mismatch (both nodes must come from the same build)\"");
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+    }
   }
 
   // 处理上面的“冻结”信号：

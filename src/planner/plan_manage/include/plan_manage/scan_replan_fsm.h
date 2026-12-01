@@ -461,6 +461,9 @@ namespace scan_planner
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
     // 两个定时器：exec_timer_ 每 10ms 驱动状态机；safety_timer_ 每 50ms 查碰撞
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_, self_inflation_timer_;
+    // 启动自检：确认冻结信号（/planning/execution_frozen）有发布端
+    rclcpp::TimerBase::SharedPtr startup_link_timer_;
+    int link_check_attempts_{0};
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
@@ -658,6 +661,8 @@ namespace scan_planner
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
     void executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    // 启动自检：冻结信号（/planning/execution_frozen）的发布者数量
+    void checkExecutionFrozenLink();
 
     bool checkCollision();
 
