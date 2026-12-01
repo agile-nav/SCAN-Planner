@@ -140,8 +140,8 @@ colcon test-result --verbose
 仿真代码不在此分支。需要时：
 
 ```bash
-# sim 分支已检出到独立 worktree（默认 sim-worktree/）
-cd sim-worktree
+# sim 分支已检出到独立 worktree
+cd ../SCAN-Planner-sim
 colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ros2 launch scan_planner run_sim.launch.py navi_mode:=3 ...
