@@ -37,7 +37,9 @@ struct PathProjection
   double min_dist{std::numeric_limits<double>::infinity()};
 };
 
-// 沿全局路径找到离起点最近的采样时刻，避免轨迹回绕时取错段。
+// 沿全局路径找到离起点最近的水平采样时刻，避免轨迹回绕时取错段。
+//   只比较 xy：全局路径的 z 带有地形/机体高度 offset，若把 z 计入距离，
+//   起点 z 稍有偏差就会把投影拉到另一段路径。z 的楼层消歧另行处理。
 inline PathProjection projectOntoPath(const PositionFn &path, double duration,
                                       double t_step, const Eigen::Vector3d &start)
 {
@@ -46,7 +48,7 @@ inline PathProjection projectOntoPath(const PositionFn &path, double duration,
     return result;
   for (double t = 0.0; t < duration; t += t_step)
   {
-    const double dist = (path(t) - start).norm();
+    const double dist = (path(t).head<2>() - start.head<2>()).norm();
     if (dist < result.min_dist)
     {
       result.min_dist = dist;
