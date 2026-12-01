@@ -12,8 +12,10 @@
 #   3. 各日志级别的数量统计，便于观察 WARN/ERROR 是否失衡。
 #
 # 说明：
-#   - 第三方目录（local_sensing/include/opengl_sim.hpp、FOV_Checker、ikd-Tree 等）
-#     单独统计，不算严格模式违规；
+#   - 本分支已无仿真第三方目录（local_sensing / FOV_Checker / ikd-Tree 随
+#     仿真栈移除，见 2ab44e9）；树内唯一"原样 vendored"的代码是
+#     bspline_opt/include/bspline_opt/lbfgs.hpp（Okazaki 的 L-BFGS），
+#     它单独统计，不算严格模式违规；
 #   - 只做文本级扫描，不替代编译器和运行时验证。
 # ============================================================================
 import argparse
@@ -25,12 +27,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FIRST_PARTY_DIRS = [
     os.path.join(ROOT, "src", "planner"),
 ]
+# 本分支没有仿真第三方目录；只登记仍然原样 vendored 的代码。
+#   新增 vendored 文件时在这里登记，否则它里面的裸输出会被判成"第一方违规"。
 THIRD_PARTY_MARKERS = (
-    os.sep + "third_party" + os.sep,
-    os.sep + "ikd-Tree" + os.sep,
-    os.sep + "FOV_Checker" + os.sep,
-    os.sep + "shader_m.h",
-    os.sep + "opengl_sim.hpp",
+    os.sep + "lbfgs.hpp",  # L-BFGS（Okazaki），原样引入
 )
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp")
 

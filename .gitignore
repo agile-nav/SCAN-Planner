@@ -38,15 +38,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# ---- 本地拷贝的旧版图形库依赖（ROS 2 版本改用系统安装的 GLFW/GLEW/OpenGL/GLM） ----
-# Locally copied legacy dependencies. The ROS 2 build uses system GLFW, GLEW,
-# OpenGL and GLM packages instead; see README.md for installation commands.
-/src/simulator/local_sensing/third_party/
-/src/simulator/local_sensing/include/GL/
-/src/simulator/local_sensing/include/glad/
-/src/simulator/local_sensing/include/glad.c
-/src/simulator/local_sensing/include/glm/
-
 # ---- 编译产物（目标文件、静态库、动态库） ----
 # Native build artifacts
 *.o

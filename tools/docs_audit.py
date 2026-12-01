@@ -8,7 +8,8 @@
 #   3. 文档表格里不应出现“精确行数”（极易过期）；
 #   4. 关键文档是否仍覆盖日志工具 / 真机录制 / CI；
 #   5. 依赖声明是否与各包 package.xml 一致（见 DEPENDENCY_CLAIMS）；
-#   6. 源码/配置注释里引用的 docs/... 是否真实存在（见 audit_source_doc_references）。
+#   6. 源码/配置注释里引用的 docs/... 是否真实存在（见 audit_source_doc_references）；
+#   7. .gitignore 里以 /src/ 开头的规则是否指向仍然存在的路径（见 audit_gitignore_src_rules）。
 #
 # 用法：python3 tools/docs_audit.py
 # ============================================================================
@@ -240,6 +241,35 @@ def audit_source_doc_references():
     return errors
 
 
+# ---------------------------------------------------------------------------
+# .gitignore 里以 /src/ 开头的规则必须指向仍然存在的路径
+#
+#   背景：仿真栈移除（2ab44e9）后，.gitignore 仍留着 5 条
+#   /src/simulator/local_sensing/... 规则，读者会以为仓库里还有仿真代码。
+#   这类"分支切分残留"不会导致构建失败，但会持续误导，所以纳入审计。
+# ---------------------------------------------------------------------------
+def audit_gitignore_src_rules():
+    """检查 .gitignore 中 /src/ 开头的规则是否还有对应路径。
+
+    只检查不含通配符的规则（含 * ? [ 的无法静态判定，跳过）。
+    """
+    errors = []
+    path = os.path.join(ROOT, ".gitignore")
+    if not os.path.isfile(path):
+        return errors
+    with open(path, "r", encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, 1):
+            rule = line.strip()
+            if not rule.startswith("/src/"):
+                continue
+            if any(ch in rule for ch in "*?["):
+                continue
+            target = os.path.join(ROOT, rule.lstrip("/"))
+            if not os.path.exists(target):
+                errors.append(f".gitignore:{line_no}: 规则指向不存在的路径: {rule}")
+    return errors
+
+
 def main():
     errors = []
     errors += audit_banned_text()
@@ -248,6 +278,7 @@ def main():
     errors += audit_required_mentions()
     errors += audit_dependency_claims()
     errors += audit_source_doc_references()
+    errors += audit_gitignore_src_rules()
     if errors:
         print("文档审计失败：")
         for error in errors:
