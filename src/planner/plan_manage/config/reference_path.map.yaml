@@ -2,7 +2,7 @@
 # 文件：config/reference_path.map.yaml —— 自带参考路径发布器的示例航点
 #
 # 【怎么用】
-#   ros2 launch scan_planner run.launch.py is_real_world:=false navi_mode:=3 \
+#   ros2 launch scan_planner run.launch.py navi_mode:=3 \
 #     reference_path_file:=<本文件路径>
 #   发布器会先把这条路径发到 initial_path 话题，规划器收到后按它规划全局轨迹。
 #

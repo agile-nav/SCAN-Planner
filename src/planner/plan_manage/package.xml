@@ -41,28 +41,10 @@
   <depend>traj_utils</depend>
   <depend>visualization_msgs</depend>
 
-  <exec_depend>a2_description</exec_depend>
-  <exec_depend>go2_description</exec_depend>
-  <exec_depend>go2w_description</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <!-- 下面这一组都是仿真/显示相关的包，只有在仿真模式运行才需要 -->
-  <exec_depend>local_sensing_node</exec_depend>
-  <exec_depend>map_generator</exec_depend>
-  <exec_depend>mockamap</exec_depend>
-  <exec_depend>odom_visualization</exec_depend>
-  <exec_depend>robot_state_publisher</exec_depend>
+  <!-- RViz 仍用于真机观测（地图/轨迹/状态），模型与仿真资产已移除 -->
   <exec_depend>rviz2</exec_depend>
-  <exec_depend>joint_state_publisher_gui</exec_depend>
-  <exec_depend>xacro</exec_depend>
-  <!-- robot_gazebo.launch.py / 独立 Gazebo 诊断 -->
-  <exec_depend>ros_gz_sim</exec_depend>
-  <exec_depend>ros_gz_bridge</exec_depend>
-  <exec_depend>ros_gz_interfaces</exec_depend>
-  <exec_depend>controller_manager</exec_depend>
-  <exec_depend>joint_state_broadcaster</exec_depend>
-  <exec_depend>joint_trajectory_controller</exec_depend>
-  <exec_depend>gz_ros2_control</exec_depend>
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>launch_testing_ament_cmake</test_depend>

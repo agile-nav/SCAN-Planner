@@ -24,7 +24,6 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FIRST_PARTY_DIRS = [
     os.path.join(ROOT, "src", "planner"),
-    os.path.join(ROOT, "src", "simulator"),
 ]
 THIRD_PARTY_MARKERS = (
     os.sep + "third_party" + os.sep,

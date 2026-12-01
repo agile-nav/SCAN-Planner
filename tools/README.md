@@ -1,5 +1,7 @@
 # Tools
 
+本目录只保留真机运行/诊断/复盘相关工具。仿真自检工具（`sim_check`、`scenarios`、`ci_sim_check`）已迁移到 `sim` 分支。
+
 ## 日志查询与审计
 
 ```bash
@@ -8,7 +10,6 @@ python3 tools/log_query.py summary run.log
 python3 tools/log_query.py rid 42 run.log
 python3 tools/log_query.py last-failure run.log
 python3 tools/log_query.py export run.log --out run.jsonl
-python3 tools/log_audit.py --strict
 ```
 
 `log_query.py` 支持 `summary/rid/last-failure/errors/slow/timeline/export`；
@@ -29,8 +30,7 @@ tools/record_raw_bag.sh --no-grid-map
 tools/record_raw_bag.sh --list
 ```
 
-脚本会自动生成带 best_effort/transient_local 的 QoS 覆盖，录完打印
-`ros2 bag info`。停止用 Ctrl-C。
+脚本会自动生成带 best_effort/transient_local 的 QoS 覆盖，录完打印 `ros2 bag info`。停止用 Ctrl-C。
 
 ## 真机录制与离线回放
 
@@ -41,11 +41,26 @@ bash tools/clock_sync_test/record_run.sh A_normal --duration 120
 # 手动重新分析；省略 run_dir 时使用 ~/clock_sync_runs/current
 python3 tools/clock_sync_test/analyze_run.py
 
-# 离线回放楼梯/窄通道几何到 RViz（不传日志则用最新 scan_planner 日志）
+# 离线回放楼梯/窄通道几何到 RViz
 python3 tools/view_stair_log.py
 ```
 
 详细说明见 [clock_sync_test/README.md](clock_sync_test/README.md)。
+
+## 运行时诊断
+
+```bash
+# 任务状态机迁移（reach / pause_resume / failed）
+./tools/run_mission_status_check.sh --check reach
+
+# 参考 TF 新鲜度与断流统计（对齐 fsm.reference_tf_max_age=0.3s）
+./tools/run_tf_age_probe.sh 30
+```
+
+- `mission_status_check.py`：验证 `/local_planner/status` 的 idle→running→goal_reached→idle、pause/resume、failed 单发语义。
+- `clock_sync_test/tf_age_probe.py`：统计 `map→world` TF 的 age 分位、接收 gap。
+- `resume_semantics_check.py`：5 个 resume 语义用例（含 TF 缺失/恢复/预算用尽）。
+- `ros_env.sh` + `run_*.sh`：自动 source ROS 与工作空间，无需手动 source。
 
 ## 场景 → 推荐工具
 
@@ -55,6 +70,8 @@ python3 tools/view_stair_log.py
 | 某个 `rid` 的完整链路 | `log_query.py rid <rid>` |
 | 失败原因分布/规划耗时 | `log_query.py summary` / `slow` |
 | 真机时钟/控制/卡住复盘 | `record_run.sh` → `analyze_run.py` |
+| 任务状态机是否正确 | `mission_status_check.py` |
+| 参考 TF 是否过旧/断流 | `run_tf_age_probe.sh` |
 | 楼梯/窄通道碰撞复盘 | `view_stair_log.py` |
 | 现场实时健康 | `/local_planner/diagnostics` + `event=health` |
 
@@ -66,164 +83,27 @@ python3 tools/view_stair_log.py
 
 ## keypoint_recorder
 
-Build and source the workspace, then run:
-
 ```bash
 ros2 run scan_planner keypoint_recorder.py --odom /LIO/odom_vehicle --output keypoints.yaml
 ```
 
-The generated file is a ROS 2 parameter file containing the flat
-`fsm.waypoints: [x0, y0, z0, ...]` array. Pass it to `run.launch.py` with
-`keypoints_file:=/absolute/path/to/keypoints.yaml` when `navi_mode:=2`.
-
-## sim_check.sh —— 三机型主仿真闭环自检
-
-逐个机型拉起 `run.launch.py is_real_world:=false navi_mode:=3 robot:=<机型>`，
-再用 `sim_check_probe.py` 做闭环检查。
-
-```bash
-# 三个机型 + empty_3m（默认）
-./tools/sim_check.sh
-
-# 只跑一个（兼容旧用法）
-./tools/sim_check.sh go2w
-
-# 10 m 直线空地图（验证 horizon / 长距离局部目标）
-./tools/sim_check.sh --scenario straight_10m
-
-# 指定场景和机型
-./tools/sim_check.sh --scenario straight_10m a2
-./tools/sim_check.sh --scenario straight_10m --robot go2w
-
-# GPU 渲染后端（需先用 -DUSE_GPU=ON 构建）
-USE_GPU=true ./tools/sim_check.sh
-```
-
-场景文件在 `tools/scenarios/<scenario>.yaml`，由 `tools/scenario_env.py` 转成
-shell 参数。当前场景：
-
-- `empty_3m`：3 m 平地短路 + 空地图，快速烟测。
-- `straight_10m`：10 m 直线 + 空地图，抓 horizon/地图不匹配和长距离退化。
-- `corridor_obstacle`：10 m 直线 + 固定 PCD 横墙，验证绕障；断言与障碍物的
-  最小间隙 ≥ `min_clearance`，不允许“直接穿墙也算到达”。
-- `narrow_passage`：固定横墙留 0.8 m 窄缝，验证 footprint/膨胀层贴边通过。
-- `turning`：L 形路径 + 固定内墙，强制转弯；断言累计路径转向角 ≥ `min_yaw_change`。
-- `multi_obstacle`：三个交错固定障碍，验证多次绕行/重规划。
-
-场景 YAML 可配置：`path_file / navi_mode / obstacle_number / use_pcd_map /
-pcd_map_file / timeout / min_move / goal_x / goal_y / goal_tol / goal_settle /
-obstacle_bbox / obstacle_bboxes / min_clearance / min_yaw_change / map_size_*`。
-
-- `obstacle_bboxes` 是包围盒列表，用于多障碍/窄通道；
-- `min_yaw_change` 是累计路径转向角阈值（直线≈0，L 形≈π/2）。
-
-到点后会再观察 `goal_settle` 秒（默认 1 s），避免“刚冲过阈值就退出”。
-有 `obstacle_bbox` 时，实际间隙阈值取
-`max(min_clearance, 机型圆柱半径 + 0.05 m)`，不会让比机器人半径还小的间隙通过。
-
-检查项：
-
-1. `/robot_description` 的 `<robot name>` 与机型一致；
-   A2/Go2 为 12 个腿关节，Go2-W 为 12 腿 + 4 轮（共 16）。
-2. TF `world -> base` 存在。
-3. 规划器收到 `/planning/bspline`、状态进入 `running`、机器人产生实际位移；
-   场景给了 `goal_x/goal_y` 时，还要求最终到终点距离 <= `goal_tol`；
-   场景给了 `obstacle_bbox(es)` 时，还要求轨迹与障碍物的最小间隙 >= `min_clearance`；
-   场景给了 `min_yaw_change` 时，还要求累计路径转向角达标。
-4. `/joint_states` 的腿/轮关节数量符合机型。
-5. `/self_inflation` 前后双圆柱的半径/偏移/高度与机型档案一致。
-
-日志：`log/sim_check/<scenario>_<机型>.log`。
-
-注意：
-
-- 运行时需要 `mockamap`、`local_sensing_node`、`pcl_render_node`
-  （GPU 模式还需 `opengl_render_node` 和可用的 GL 3.3 上下文）。
-- 脚本会 source 本工作区 `install/setup.bash`；如果依赖包在别的
-  workspace，也会尝试 `$HOME/nav_ws/install/setup.bash`。
-- `empty_3m` 是快速烟测；`straight_10m`/`corridor_obstacle`/
-  `narrow_passage`/`turning`/`multi_obstacle` 覆盖长距离、绕障、窄通道和转弯。
-- 所有场景仍是**运动学仿真**：不验证轮地接触、打滑、腿支撑等动力学行为。
+生成的文件是 ROS 2 参数文件，包含扁平的 `fsm.waypoints: [x0, y0, z0, ...]` 数组。`navi_mode:=2` 时通过 `run.launch.py keypoints_file:=...` 传入。
 
 ## astar_bench —— A* 行为基准（不是测试）
-
-在真实障碍地图上反复调用 `AstarSearch`，统计 `expanded` 分布与失败率，
-用于**改动前后对比**。它不做任何断言，也不参与 `colcon test`。
 
 ```bash
 # 默认：corridor_obstacle 地图，沿参考路径分段搜索 20 次
 tools/astar_bench/astar_bench.sh
 
-# 横穿带缺口的墙（A* 必须真正扩展大量节点）
+# 横穿带缺口的墙
 tools/astar_bench/astar_bench.sh tools/scenarios/corridor_obstacle.pcd crossing 40
 
 # 换地图
 tools/astar_bench/astar_bench.sh tools/scenarios/narrow_passage.pcd road 20
 ```
 
-首次运行会独立 cmake 构建到 `build/astar_bench/`（不占用 colcon 的包名额、
-也不计入测试数量）。输出末尾给出 `expanded` 的 n/中位/均值/p90/最大。
-
-**为什么不做断言**：`expanded` 随地图、起终点和堆的弹出顺序浮动，
-写死阈值会导致偶发失败，最后被人注释掉。需要守护时人工比对数字。
-
-参考值（corridor_obstacle.pcd, crossing, n=40）：中位 100、p90 297、最大 362。
-
-## 通用模型 / Gazebo launch
-
-这两个入口在 `scan_planner` 包里（不在 `tools/`），但常和自检一起用：
-
-```bash
-# 只看模型：A2 / Go2 / Go2-W 通用，Go2-W 会显示 16 个关节
-ros2 launch scan_planner robot_view.launch.py robot:=a2
-ros2 launch scan_planner robot_view.launch.py robot:=go2w
-
-# 独立 Gazebo 物理仿真：按机型档案的 gazebo: 段启用
-ros2 launch scan_planner robot_gazebo.launch.py robot:=go2
-```
-
-支持情况：
-
-| 入口 | A2 | Go2 | Go2-W |
-|---|---|---|---|
-| `robot_view.launch.py` | ✅ | ✅ | ✅（16 关节） |
-| `robot_gazebo.launch.py` | ❌ 按设计不做 | ✅ | ❌ 按设计不做 |
-
-`robot_gazebo` 对没有 `gazebo:` 段的机型会明确报错，不会静默启动空场景。
-Gazebo 资产路径由机型档案提供：
-
-```yaml
-gazebo:
-  world: worlds/empty.sdf
-  bridge_config: config/bridge.yaml
-  controllers: [joint_state_broadcaster, joint_trajectory_controller]
-  spawn_name: go2
-  xacro_args: ["use_gazebo:=true"]
-```
-
-## 可选 CTest
-
-`sim_check` 默认不挂进 `colcon test`，避免拖慢日常测试。需要时可以显式开启：
-
-```bash
-colcon build --symlink-install --cmake-args -DENABLE_SIM_TESTS=ON
-colcon test --ctest-args -L sim
-```
+`tools/scenarios/*.pcd` 仍保留（只保留 PCD 地图数据，场景 YAML 已删除）。输出末尾给出 `expanded` 的 n/中位/均值/p90/最大，不做断言。
 
 ## CI
 
-`.github/workflows/ci.yml` **只在手动触发时运行**，不会因 push/PR 自动启动。
-它做三件事：
-
-1. `rosdep install` + `colcon build`；
-2. `colcon test`；
-3. `tools/ci_sim_check.sh` 跑 `empty_3m` 烟测。
-
-手动触发（Actions → CI → Run workflow）还会跑完整回归：
-
-```bash
-./tools/ci_sim_check.sh --full
-```
-
-完整回归包括 `straight_10m / corridor_obstacle / narrow_passage / turning /
-multi_obstacle`。仿真日志会作为 CI artifact 上传到 `log/sim_check/*.log`。
+`.github/workflows/ci.yml` 只在手动触发时运行：`docs_audit → log_audit --strict → rosdep → colcon build → colcon test → selftest_tools`。

@@ -1,25 +1,14 @@
 # ============================================================================
-# 文件：launch/robot_profile.py —— 各 launch 共用的机型档案工具
+# 文件：launch/robot_profile.py —— 真机 launch 共用的机型档案工具
 #
-# 目的：run / robot_view / robot_gazebo 不再各自维护一份“读档案、拼
-# robot_description、取节点参数”的逻辑。
+# 目的：run.launch.py 不再自己维护“读档案、取节点参数”的逻辑。
+# 机型模型/xacro 相关函数已随仿真栈迁移到 sim 分支。
 # ============================================================================
-"""Shared helpers for loading robot profiles and building model commands."""
+"""Shared helpers for loading robot profiles."""
 
 import os
 
 import yaml
-
-from ament_index_python.packages import get_package_share_directory
-
-
-FALLBACK_ROBOT_META = {
-    "name": "go2",
-    "description_package": "go2_description",
-    "model_file": "xacro/robot.xacro",
-    "model_args": ["use_gazebo:=false"],
-    "root_link": "base",
-}
 
 
 def as_bool(value):
@@ -54,18 +43,3 @@ def load_profile_file(path):
 
 def profile_params(profile, node_name):
     return dict(profile.get(node_name, {}).get("ros__parameters", {}) or {})
-
-
-def description_path(meta, relative):
-    package = meta["description_package"]
-    return os.path.join(get_package_share_directory(package),
-                        *str(relative).split("/"))
-
-
-def robot_description_command(robot_meta, extra_args=None):
-    """Build the xacro command for a model entry (pure URDF also works)."""
-    meta = robot_meta or FALLBACK_ROBOT_META
-    model = description_path(meta, meta["model_file"])
-    args = list(meta.get("model_args", [])) if extra_args is None else list(extra_args)
-    extra = " ".join(str(arg) for arg in args)
-    return "xacro " + model + (" " + extra if extra else "")
