@@ -3,8 +3,9 @@
   文件：plan_env/package.xml
 
   这个包叫 plan_env，负责“局部栅格地图 + 射线投射”。
-  依赖偏“图像/点云处理”：PCL 相关、cv_bridge、message_filters（用于把
-  深度图和传感器位姿按时间对齐）、tf2、以及各种 ROS 消息类型。
+  点云（sensor_msgs/PointCloud2）与深度图（sensor_msgs/Image）都在包内
+  直接解析，因此不需要 PCL / OpenCV / cv_bridge；唯一的外部图像相关依赖是
+  message_filters（把深度图与传感器位姿按时间戳对齐）。
 ============================================================================ -->
 <package format="3">
   <name>plan_env</name>
@@ -13,15 +14,11 @@
   <maintainer email="iszhouxin@zju.edu.cn">SCAN-Planner maintainers</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <depend>cv_bridge</depend>
   <depend>eigen</depend>
   <depend>geometry_msgs</depend>
-  <depend>libopencv-dev</depend>
-  <depend>libpcl-all-dev</depend>
   <!-- message_filters：把“深度图”和“传感器位姿”两路消息按时间戳配对 -->
   <depend>message_filters</depend>
   <depend>nav_msgs</depend>
-  <depend>pcl_conversions</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2</depend>

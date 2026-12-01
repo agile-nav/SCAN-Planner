@@ -30,8 +30,8 @@
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <algorithm>
-#include <cv_bridge/cv_bridge.h>
 #include <cmath>
+#include <cstdint>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
 #include <random>
@@ -40,15 +40,12 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rmw/qos_profiles.h>
 #include <tuple>
+#include <vector>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <visualization_msgs/msg/marker.hpp>
-
-#include <pcl/point_cloud.h>
-#include <pcl/point_types.h>
-#include <pcl_conversions/pcl_conversions.h>
 
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -207,8 +204,12 @@ struct MappingData {
   // depth image data
   /* ---------- 深度图数据（depth 模式） ---------- */
 
-  // 当前缓存的深度图；image_cnt_ 是收到的帧计数
-  cv::Mat depth_image_;
+  // 当前缓存的深度图：已解码成 16UC1 原始单位、按行紧凑排列（cols*rows）。
+  //   用裸缓冲替代 cv::Mat：解码在 decodeDepthImage() 里做，不依赖 OpenCV。
+  //   depth_cols_/depth_rows_ 是解码后的图像尺寸；image_cnt_ 是收到的帧计数。
+  std::vector<uint16_t> depth_buffer_;
+  int depth_cols_{0};
+  int depth_rows_{0};
   int image_cnt_;
   // flags of map state
   /* ---------- 地图状态标志 ---------- */
@@ -324,6 +325,11 @@ public:
 // ---------- 生命周期 ----------
 // 初始化：读所有参数、分配缓冲区、订阅话题、创建定时器和发布器。
   void initMap(rclcpp::Node* node);
+
+  // 把一组世界系点以 xyz（float32）点云发出去。
+  //   替代原 PCL 的 pcl::toROSMsg 用法：那个依赖只承担序列化，不参与算法。
+  void publishPointCloud(const vector<Eigen::Vector3d> &points,
+                         const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pub);
 
   // 把占据格 / 膨胀格导出成点云发给 RViz（都在 visCallback 里定时调用）
   void publishMap();

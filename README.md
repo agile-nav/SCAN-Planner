@@ -27,7 +27,9 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ```
 
-本分支不再需要 PCL / OpenCV / OpenGL / GLFW / GLEW / Gazebo 依赖。
+本分支不依赖 PCL / OpenCV / OpenGL / GLFW / GLEW / Gazebo：
+点云（`sensor_msgs/PointCloud2`）与深度图（`sensor_msgs/Image`）由 `plan_env` 直接解析，
+深度图与位姿的时间对齐只用 ROS 2 自带的 `message_filters`。
 
 ## 真机启动
 
