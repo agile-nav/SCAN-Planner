@@ -85,7 +85,7 @@ namespace scan_planner
     // 是否已从首帧里程计记录下目标高度
     rviz_height_ready_ = false;
     // 底盘是否正在原地转向（会暂停轨迹时钟）
-    go2_execution_frozen_ = false;
+    execution_frozen_ = false;
     // 自动恢复开关 / 是否需要悬停停下 / 是否正在从急停恢复
     flag_escape_emergency_ = true;
     need_hover_stop_ = false;
@@ -370,9 +370,9 @@ namespace scan_planner
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&SCANReplanFSM::odometryCallback, this, std::placeholders::_1));
     // 订阅“底盘是否冻结”：原地转向时让规划器暂停轨迹时钟
-    go2_execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
-        "planning/go2_execution_frozen", 10,
-        std::bind(&SCANReplanFSM::go2ExecutionFrozenCallback, this, std::placeholders::_1));
+    execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "planning/execution_frozen", 10,
+        std::bind(&SCANReplanFSM::executionFrozenCallback, this, std::placeholders::_1));
     // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续）；命令类话题，不锁存
     // 外部使能：/motion_enabled（遥控器 START/B）；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     //   注意：VOLATILE ⇒ 节点重启后拿不到“上一次的锁存值”，必须等发布端再次发 true。
@@ -1451,10 +1451,10 @@ namespace scan_planner
   }
 
   // 回调：底盘告诉规划器“我正在原地转向，先别推进轨迹”（消息是 true/false）。
-  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
+  void SCANReplanFSM::executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
   {
     // 记录底盘是否“冻结”（正在原地转向）
-    go2_execution_frozen_ = msg->data;
+    execution_frozen_ = msg->data;
   }
 
   // 处理上面的“冻结”信号：
@@ -1536,7 +1536,7 @@ namespace scan_planner
     }
 
     // 原有逻辑：底盘原地转向 / 外部未使能期间 → 冻结轨迹时钟
-    if (go2_execution_frozen_ || !motion_enabled_)
+    if (execution_frozen_ || !motion_enabled_)
     {
       info->start_time_ += rclcpp::Duration::from_seconds(dt);
       // 【同一把尺子】hard_cap 用的是"墙钟自提交以来的秒数"，冻结期间也不该计入：
@@ -1773,7 +1773,7 @@ namespace scan_planner
 
     exec_no_progress_ = (now - exec_progress_time_).seconds() >= stuck_window_ &&
                         odom_vel_.norm() < status_speed_tol_ &&
-                        !go2_execution_frozen_;
+                        !execution_frozen_;
   }
 
   // 沿实际走过路径回退 distance 米，返回该点（保证是机器人真实走过的位置）

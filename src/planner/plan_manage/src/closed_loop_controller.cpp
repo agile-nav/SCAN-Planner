@@ -10,7 +10,7 @@
 //   订阅 planning/bspline  —— 规划器给的轨迹
 //   订阅 body_pose         —— 我现在真实的位置（用于纠偏）
 //   发布 cmd_vel           —— 速度指令（前进/横移/转向）
-//   发布 planning/go2_execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
+//   发布 planning/execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
 // ============================================================================
 #include <algorithm>
 #include <limits>
@@ -83,7 +83,7 @@ public:
     // 发布速度指令给底盘
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     // 发布“冻结”信号：告诉规划器先别推进轨迹
-    execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
+    execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/execution_frozen", 10);
     // 外部使能：/motion_enabled；false 时不下发 /cmd_vel；默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     motion_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
         "motion_enabled", rclcpp::QoS(10),
@@ -381,7 +381,7 @@ private:
     // 【V4】冻结信号的最终状态必须由"本拍的最后结论"决定：
     //   原来在这里无条件 publishExecutionFrozen(false)，而下面的卡住分支又发 true，
     //   两者以 ~100 Hz 交替，导致 FSM 的轨迹时钟被"半冻结"、
-    //   exec_no_progress_（要求 !go2_execution_frozen_）时真时假。
+    //   exec_no_progress_（要求 !execution_frozen_）时真时假。
     freeze_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     freeze_released_ = false;
     bool frozen_this_cycle = false;
@@ -435,7 +435,7 @@ private:
     // ---- 卡住检测：指令想动但实测几乎不动，持续超过 stuck_time → 判卡住 ----
     //   处理：刹停 + 发 freeze=true，让规划器把轨迹时钟一并暂停；不再满速顶
     //   【V4】这一分支同样要有超时释放：否则一旦判卡住就永远冻结，
-    //     而 FSM 的无进展看门狗要求 !go2_execution_frozen_，会一起失效。
+    //     而 FSM 的无进展看门狗要求 !execution_frozen_，会一起失效。
     const bool intend_move = std::abs(command.linear.x) > stuck_cmd_eps_ ||
                              std::abs(command.linear.y) > stuck_cmd_eps_;
     const bool moving = odom_speed_ > stuck_speed_eps_;
