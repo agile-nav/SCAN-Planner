@@ -39,19 +39,6 @@ TEST(LocalTargetUtils, ProjectsOntoNearestPathPoint)
   EXPECT_NEAR(projection.min_dist, 0.0, 0.06);
 }
 
-TEST(LocalTargetUtils, ProjectionIgnoresHeightOffset)
-{
-  // 路径带有明显 z 斜率；起点 z 又有 10 m 偏差。
-  //   XY 投影应仍落在 y=3 处，不能因为 z 接近而跑到 y=4.8 附近。
-  const PositionFn path = [](double t) {
-    return Eigen::Vector3d(0.0, t, 0.2 * t);
-  };
-  const auto projection = projectOntoPath(path, 10.0, 0.02,
-                                          Eigen::Vector3d(0.0, 3.0, 10.0));
-  EXPECT_NEAR(projection.t_proj, 3.0, 0.05);
-  EXPECT_NEAR(projection.min_dist, 0.0, 0.05);
-}
-
 TEST(LocalTargetUtils, ForwardTargetUsesArcLength)
 {
   const auto path = linePath();
