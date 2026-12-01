@@ -168,7 +168,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
   echo "log_level: $LOG_LEVEL"
   echo "odom_topic: $ODOM_TOPIC"
   echo "topics: ${TOPICS[*]}"
-  echo "launch: ros2 launch scan_planner run.launch.py is_real_world:=true robot:=$ROBOT navi_mode:=$NAVI_MODE controller_mode:=$CONTROLLER_MODE log_level:=$LOG_LEVEL ${LAUNCH_EXTRA[*]:-}"
+  echo "launch: ros2 launch scan_planner run.launch.py robot:=$ROBOT navi_mode:=$NAVI_MODE controller_mode:=$CONTROLLER_MODE log_level:=$LOG_LEVEL ${LAUNCH_EXTRA[*]:-}"
   exit 0
 fi
 
@@ -337,7 +337,7 @@ echo "[bag] recording -> $RUN_DIR/bag"
 # ---- 启动规划栈（可选）----
 if [[ $NO_LAUNCH -eq 0 ]]; then
   LAUNCH_CMD=(ros2 launch scan_planner run.launch.py
-              is_real_world:=true robot:="$ROBOT" navi_mode:="$NAVI_MODE"
+              robot:="$ROBOT" navi_mode:="$NAVI_MODE"
               controller_mode:="$CONTROLLER_MODE" log_level:="$LOG_LEVEL")
   # 用户在 "--" 后传入的 launch 参数优先级最高
   LAUNCH_CMD+=("${LAUNCH_EXTRA[@]}")
