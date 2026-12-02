@@ -113,6 +113,9 @@ scan_planner_node:
     fsm.global_replan_max_requests: 3
     # 两次请求之间的最小间隔(秒)，防止同一时刻连续触发
     fsm.global_replan_min_interval: 1.0
+    # 发出 /goal_3d 后等待 /global_path 的最长时间(秒)。
+    #   等待期间任务仍是 running + problem；超时/请求失败才上报 failed。
+    fsm.global_replan_wait_timeout: 5.0
     # 发给 /goal_3d 的坐标系；global_planner 会自行用 TF 转换到它的 map_frame
     fsm.global_goal_frame: world
     # 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）

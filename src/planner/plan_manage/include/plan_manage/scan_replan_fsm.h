@@ -175,11 +175,17 @@ namespace scan_planner
     int global_replan_max_requests_{3};
     // 两次请求之间的最小间隔(秒)
     double global_replan_min_interval_{1.0};
+    // 发出 /goal_3d 后等待 /global_path 的最长时间(秒)。
+    //   超时仍未收到可用的全局路径 → 才把任务判 failed。
+    double global_replan_wait_timeout_{5.0};
     // 发给 /goal_3d 的坐标系；global_planner 会自行转换到它的 map_frame
     std::string global_goal_frame_{"world"};
     // 当前目标已请求次数（新目标 / 真实前进时清零）
     int global_replan_requests_{0};
     rclcpp::Time last_global_replan_time_{0, 0, RCL_ROS_TIME};
+    // 已发出 /goal_3d、正在等 /global_path：此时任务仍属 running（不是 failed）。
+    bool global_replan_waiting_{false};
+    rclcpp::Time global_replan_wait_since_{0, 0, RCL_ROS_TIME};
     // 收尾时是否发一条“停在原地”轨迹让控制器刹停（P1）
     bool stop_traj_on_finish_{true};
     // 急停最长持续时间(秒)：超过后按 EMERGENCY_EXIT 结束任务（<=0 关闭）。
@@ -356,10 +362,10 @@ namespace scan_planner
     bool status_fatal_{false};
     // 置位时刻（供 diagnostics 输出持续时长）
     rclcpp::Time status_fatal_since_{0, 0, RCL_ROS_TIME};
-    // 【单发事件】本任务已判定"失败终结"（彻底无解，不会再规划曲线）。
-    //   由 abandonMission() 统一按 !normal_done 推断，判定后**立即发布**一帧
-    //   failed（不等下一拍，避免同一拍内被新目标的 armPlannerStatus 复位而漏报），
-    //   下一拍 status_have_goal_ 已为 false ⇒ 自然回落 idle。
+    // 【单发事件】本任务已判定"失败终结"（等待全局重规划也失败/超时）。
+    //   STUCK_GIVEUP / CONSECUTIVE_FAIL_LIMIT 先进入 global_replan_waiting_，
+    //   只有等待失败/超时后才会置位并由 abandonMission()/finishGlobalReplanWait()
+    //   **立即发布**一帧 failed；下一拍 status_have_goal_ 已为 false ⇒ 回落 idle。
     bool status_task_failed_{false};
     // 重试节流：上次真正尝试规划的时刻、连续失败次数（成功即清零）
     rclcpp::Time last_plan_attempt_{0, 0, RCL_ROS_TIME};
@@ -466,6 +472,12 @@ namespace scan_planner
     // 异常终止后请求全局规划器从当前位置重规划到原目标。
     // 返回 true 表示已发出请求。受开关/次数上限/最小间隔约束。
     bool requestGlobalReplan(const char *reason);
+    // 方案 A：请求已发出，保留任务目标并等待 /global_path（running + problem）
+    void beginGlobalReplanWait(const char *reason);
+    // 等待失败/超时：此时才上报 failed 并清任务
+    void finishGlobalReplanWait(const char *reason);
+    // 清除等待标记（收到可用路径 / 新任务接管 / 任务正常结束时）
+    void clearGlobalReplanWait();
     // 全局轨迹是否可用（navi_mode=3 下 resume 前必须为真）
     bool hasUsableGlobalTraj() const;
     // 把实测位置投影到当前局部轨迹，返回对应轨迹时刻（P0：仅诊断用）

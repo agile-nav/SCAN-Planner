@@ -181,6 +181,7 @@ TEST(TaskStatusAvailability, RecoverableProblemTruthTable)
   EXPECT_TRUE(isRecoverableProblem(false, true, false, false));   // 重试退避中
   EXPECT_TRUE(isRecoverableProblem(false, false, true, false));   // resume 待重建
   EXPECT_TRUE(isRecoverableProblem(false, false, false, true));   // 急停
+  EXPECT_TRUE(isRecoverableProblem(false, false, false, false, true)); // 等全局重规划
   EXPECT_TRUE(isRecoverableProblem(true, true, true, true));
 }
 

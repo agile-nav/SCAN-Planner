@@ -110,6 +110,8 @@ namespace scan_planner
     pending_path_ = false;
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
+    global_replan_waiting_ = false;
+    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     // 失败原因表预分配：enterFatalError() 是在 bad_alloc 的 catch 里调用的，
     //   那里不能再做新的堆分配（push_back 扩容）。
     status_reasons_.reserve(16);
@@ -222,9 +224,12 @@ namespace scan_planner
         load_parameter<int>(node_, "fsm.global_replan_max_requests", 3);
     global_replan_min_interval_ =
         load_parameter<double>(node_, "fsm.global_replan_min_interval", 1.0);
+    global_replan_wait_timeout_ =
+        load_parameter<double>(node_, "fsm.global_replan_wait_timeout", 5.0);
     global_goal_frame_ = load_parameter<std::string>(node_, "fsm.global_goal_frame", "world");
     if (global_replan_max_requests_ < 0) global_replan_max_requests_ = 0;
     if (global_replan_min_interval_ < 0.0) global_replan_min_interval_ = 0.0;
+    if (global_replan_wait_timeout_ <= 0.0) global_replan_wait_timeout_ = 5.0;
     if (global_goal_frame_.empty()) global_goal_frame_ = "world";
     // 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     traj_clock_max_lead_ = load_parameter<double>(node_, "fsm.traj_clock_max_lead", 0.3);
@@ -1153,6 +1158,17 @@ namespace scan_planner
     // 成功 → 按当前状态切到“生成新轨迹”或“重新规划”
     if (success)
     {
+      // 方案 A：等待全局重规划期间收到可用路径 → 解除等待，继续同一任务。
+      //   目标未变时 status_new_goal=false，不会递增 task_id。
+      if (global_replan_waiting_)
+      {
+        clearGlobalReplanWait();
+        status_reason_ = ReplanFailure::NONE;
+        status_reasons_.clear();
+        RCLCPP_INFO(node_->get_logger(),
+                    "[fsm] event=global_replan_wait_resolved rid=%llu",
+                    static_cast<unsigned long long>(replan_rid_));
+      }
       // 【P23】新全局路径必须强制替换旧目标/旧失败状态，
       //   否则 REPLAN_TRAJ 里的 close_to_goal 循环会继续沿用旧 end_pt_。
       have_target_ = true;
@@ -1459,6 +1475,7 @@ namespace scan_planner
     // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
     status_task_failed_ = false;
     close_to_goal_waiting_ = false;
+    clearGlobalReplanWait();
     consecutive_plan_fails_ = 0;
     status_have_goal_ = true;
     status_is_stop_ = false;
@@ -1832,7 +1849,7 @@ namespace scan_planner
     //   含 resume 重建重试——此时任务仍是 running，但上层应该能看出"它在重试"。
     const bool problem = isRecoverableProblem(
         replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
-        exec_state_ == EMERGENCY_STOP);
+        exec_state_ == EMERGENCY_STOP, global_replan_waiting_);
 
     // 到达判定只在"正常执行"这一层才需要算（其它分支用不到，也不该动计时器）：
     // 分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
@@ -1846,7 +1863,8 @@ namespace scan_planner
       resetArrivalCandidate();
 
     const bool run_arrival_check = !in.fatal && !in.task_failed && !in.externally_stopped &&
-                                   in.has_task && !in.reached && in.target_valid;
+                                   in.has_task && !in.reached && in.target_valid &&
+                                   !global_replan_waiting_;
     if (run_arrival_check)
     {
       const double speed_now = odom_vel_.norm();
@@ -2082,7 +2100,7 @@ namespace scan_planner
     //   上层可据此自行决定"多久不恢复该报警"——状态话题本身不做时间推断。
     const bool problem = isRecoverableProblem(
         replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
-        exec_state_ == EMERGENCY_STOP);
+        exec_state_ == EMERGENCY_STOP, global_replan_waiting_);
     double problem_since_s = 0.0;
     if (problem && status_problem_since_.nanoseconds() != 0)
       problem_since_s = std::max(0.0, (node_->now() - status_problem_since_).seconds());
@@ -2975,6 +2993,7 @@ namespace scan_planner
     //   requestGlobalReplan 再分配内存（堆已不可用）。FSM 的目标语义已无意义。
     if (status_fatal_)
     {
+      clearGlobalReplanWait();
       have_target_ = false;
       have_new_target_ = false;
       trigger_ = false;
@@ -2990,6 +3009,38 @@ namespace scan_planner
       return;
     }
 
+    // 方案 A：卡死 / 连续失败且当前是 mode3 时，先不判 failed。
+    //   保留任务目标（status_have_goal_/mission_goal_pt_/status_goal_ref_），
+    //   向全局规划器发 /goal_3d，等它回一条到同一目标的 /global_path。
+    //   等待期间状态是 running + problem，超时/请求失败才进入下面的 failed 收尾。
+    const bool wait_for_global =
+        (std::string(reason) == "STUCK_GIVEUP" ||
+         std::string(reason) == "CONSECUTIVE_FAIL_LIMIT") &&
+        navi_mode_ == NAVI_MODE::REFERENCE_PATH && status_have_goal_;
+    bool global_replan_attempted = false;
+    if (wait_for_global)
+    {
+      // 先立具体原因，等待期间 JSON 的 reason 用它。
+      if (status_reason_ == ReplanFailure::NONE)
+      {
+        if (std::string(reason) == "STUCK_GIVEUP")
+          setStatusReason(ReplanFailure::STUCK_GIVEUP);
+        else
+          setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
+      }
+      global_replan_attempted = true;
+      if (requestGlobalReplan(reason))
+      {
+        beginGlobalReplanWait(reason);
+        return;
+      }
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=global_replan_wait_unavailable reason=%s; failing task",
+                  reason);
+    }
+
+    // 非等待路径（正常到达/其它失败/急停收尾）必须清掉等待标记，避免残留。
+    clearGlobalReplanWait();
     have_target_ = false;
     have_new_target_ = false;
     trigger_ = false;
@@ -3084,13 +3135,96 @@ namespace scan_planner
       // 非正常结束（卡死放弃 / 连续失败 / 急停退出）：请全局规划器从
       //   机器人当前位置重规划一条到原目标的路径，避免无限停在 WAIT_TARGET。
       //   正常完成不请求；RESUME/RESUME_FAILED 走的是另一条路径，不会到这里。
-      requestGlobalReplan(reason);
+      //   方案 A 的 path 已经在上面的等待分支尝试过，避免重复请求。
+      if (!global_replan_attempted)
+        requestGlobalReplan(reason);
     }
 
     // 【重置任务级目标状态】必须放在 requestGlobalReplan 之后：
     //   它靠 mission_goal_truncated_ 判断"截断任务不该再请求全局重规划"，
     //   提前清掉会改变这条既有行为。
     clearMissionGoalState();
+  }
+
+  // 方案 A：已发出 /goal_3d，保留任务目标，进入“等待全局重规划”态。
+  //   等待期间不是 failed：状态话题仍是 running，problem=true，reason 用
+  //   stuck_giveup / max_replan_fail；收到可用 /global_path 后继续同一 task_id。
+  void SCANReplanFSM::beginGlobalReplanWait(const char *reason)
+  {
+    global_replan_waiting_ = true;
+    global_replan_wait_since_ = node_->now();
+    // 同一任务继续：保留/补齐 goal 快照，避免路径回调把同一目标当成新 task。
+    if (!status_goal_valid_ && mission_goal_pt_.allFinite())
+    {
+      status_goal_ref_ = mission_goal_pt_;
+      status_goal_valid_ = true;
+    }
+    resetPlanRetry();
+    // FSM 暂时不再消费旧轨迹；目标本身保留在 status_* / mission_goal_pt_ 中。
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    need_hover_stop_ = false;
+    stuck_retry_count_ = 0;
+    // 这两个计数会每拍触发 finishProcess；等待期间必须清零，否则下一拍
+    // 又会走 CONSECUTIVE_FAIL_LIMIT。具体失败原因已保存在 status_reason_。
+    replan_fail_count_ = 0;
+    consecutive_plan_fails_ = 0;
+    memory_error_latched_ = false;
+    escape_active_ = false;
+    escape_strategy_ = 0;
+    close_to_goal_waiting_ = false;
+    resetArrivalCandidate();
+    status_is_stop_ = false;
+    status_task_failed_ = false;
+    // 让 updatePlannerStatus 下一拍重新开始记录 problem_since_s
+    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    // 等待期间不接受 resume 的旧任务重放；新 /global_path 会重新建立轨迹
+    resume_rebuild_pending_ = false;
+    resume_rebuild_fails_ = 0;
+    pending_path_ = false;
+    pending_goal_ = false;
+    changeFSMExecState(WAIT_TARGET, "GLOBAL_REPLAN_WAIT");
+    RCLCPP_WARN(node_->get_logger(),
+                "[fsm] event=global_replan_wait reason=%s timeout=%.1fs rid=%llu",
+                reason, global_replan_wait_timeout_,
+                static_cast<unsigned long long>(replan_rid_));
+  }
+
+  // 等待失败/超时：到这里才真正上报 failed，并清掉任务级目标状态。
+  void SCANReplanFSM::finishGlobalReplanWait(const char *reason)
+  {
+    global_replan_waiting_ = false;
+    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    status_task_failed_ = true;
+    // 任务失败：目标、到达判定、FSM 状态全部收口
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    need_hover_stop_ = false;
+    close_to_goal_waiting_ = false;
+    resetArrivalCandidate();
+    status_have_goal_ = false;
+    status_target_valid_ = false;
+    status_is_stop_ = false;
+    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    // 立即单发 failed；发不出去保留标记，由 updatePlannerStatus 下一拍补发
+    if (publishPlannerStatusSafe("failed"))
+      status_task_failed_ = false;
+    resetReferenceTfStopState();
+    clearResumeLatch();
+    clearMissionGoalState();
+    changeFSMExecState(WAIT_TARGET, reason);
+    RCLCPP_ERROR(node_->get_logger(),
+                 "[fsm] event=global_replan_wait_failed reason=%s detail=%s rid=%llu",
+                 reason, replanFailureToString(status_reason_),
+                 static_cast<unsigned long long>(replan_rid_));
+  }
+
+  void SCANReplanFSM::clearGlobalReplanWait()
+  {
+    global_replan_waiting_ = false;
+    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
   }
 
   // 异常终止后请求全局规划器重规划。
@@ -3100,7 +3234,16 @@ namespace scan_planner
   {
     if (!global_replan_enable_ || !goal_request_pub_)
       return false;
-    // 没有可信目标就不发（例如目标从未成功换算到 world 系）
+    // 没有订阅者时 /goal_3d 发出去也不会有人回 /global_path。
+    //   方案 A 的等待态依赖这个前提；直接判失败，避免空等超时。
+    if (goal_request_pub_->get_subscription_count() == 0)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=global_replan_no_subscriber reason=%s; fail immediately",
+                  reason);
+      return false;
+    }
+    // 没有可信目标就不发（例如目标从未成功换算到 world 系），
     if (!mission_goal_pt_.allFinite() || mission_goal_pt_.squaredNorm() < 1e-6)
       return false;
     // 目标已被截断（整条全局路径都被占、只能走到最后一个可达点）→ 不请求。
@@ -3244,6 +3387,35 @@ namespace scan_planner
                   exec_state_ == EXEC_TRAJ ? "EXEC_TRAJ" : "not_exec");
       abandonMission("GOAL_REACHED");
       return;
+    }
+
+    // 【方案 A】等待全局重规划：任务保持 running + problem，不推进 FSM。
+    //   收到可用路径时 pathCallback 会 clearGlobalReplanWait；这里再做一次兜底，
+    //   并用 global_replan_wait_timeout_ 超时收口为 failed。
+    if (global_replan_waiting_ && exec_state_ != EMERGENCY_STOP)
+    {
+      if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
+      {
+        clearGlobalReplanWait();
+        status_reason_ = ReplanFailure::NONE;
+        status_reasons_.clear();
+      }
+      else
+      {
+        const double waited =
+            global_replan_wait_since_.nanoseconds() == 0
+                ? 0.0
+                : (node_->now() - global_replan_wait_since_).seconds();
+        if (waited > global_replan_wait_timeout_)
+        {
+          RCLCPP_ERROR(node_->get_logger(),
+                       "[fsm] event=global_replan_wait_timeout waited=%.1fs rid=%llu",
+                       waited, static_cast<unsigned long long>(replan_rid_));
+          finishGlobalReplanWait("GLOBAL_REPLAN_WAIT_TIMEOUT");
+          return;
+        }
+        return;
+      }
     }
 
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
