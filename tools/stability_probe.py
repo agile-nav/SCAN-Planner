@@ -8,7 +8,8 @@
 #
 # 【两个子命令】
 #   record  ：订阅 /local_planner/status 与 /local_planner/diagnostics，
-#             把每一帧 JSON 追加成 JSONL（带本地墙钟）。数据量很小：
+#             把每一帧 JSON 追加成 JSONL（带本地墙钟）。默认追加、不覆盖，
+#             每次启动写一条 session 标记。数据量很小：
 #             状态是“变化即发 + 1 Hz 心跳”，诊断是 1 Hz。
 #   report  ：读取 run.log（可选）+ status.jsonl（必需）+ diagnostics.jsonl（可选），
 #             按 task_id 给每个任务判分，输出 per_task.csv / summary.md。
@@ -140,6 +141,35 @@ def load_frames(path, kind):
     return frames
 
 
+def load_stream(path):
+    """读取 status 事件流：session 标记 + status 帧，按 t_wall 排序。
+
+    t_ros 用于把状态帧和 run.log 的时间戳对上（两者都是同一个 ROS 时钟），
+    这样即使规划器重启、rid 归零，也不会把不同会话的日志串在一起。
+    """
+    events = []
+    for obj in iter_jsonl(path):
+        if obj.get("kind") == "session":
+            events.append({
+                "t": _as_float(obj.get("t_wall")),
+                "t_ros": _as_float(obj.get("t_ros"), float("nan")),
+                "session": True,
+                "data": obj,
+            })
+            continue
+        data = _payload(obj, "status")
+        if data is None:
+            continue
+        events.append({
+            "t": _as_float(obj.get("t_wall", obj.get("t", 0.0))),
+            "t_ros": _as_float(obj.get("t_ros"), float("nan")),
+            "session": False,
+            "data": data,
+        })
+    events.sort(key=lambda item: item["t"])
+    return events
+
+
 def counters(data):
     return {key: _as_int(data.get(key, 0)) for key in COUNTER_KEYS}
 
@@ -165,39 +195,61 @@ def load_scene_map(path):
 # ---------------------------------------------------------------------------
 # 按 task_id 切任务
 # ---------------------------------------------------------------------------
-def build_task_groups(frames):
-    """把状态帧按 task_id 切成任务；task_id=0 的启动前 idle 只作为基线。"""
+def build_task_groups(events):
+    """按 (session, task_id) 切任务。
+
+    录制端每次启动都写一条 kind=session。会话内计数从 0 重新累计，
+    所以遇到 session 标记时清空基线，避免上一会话的 reached/fail 被算进来；
+    这样同一个 JSONL 里可以安全地累积多次录制。
+    """
     groups = []
     current = None
     previous = None
-    for frame in frames:
-        data = frame["data"]
+    session = 0
+    session_start = 0.0
+    saw_session = False
+
+    def close_current():
+        nonlocal current
+        if current is not None:
+            groups.append(current)
+            current = None
+
+    for event in events:
+        if event.get("session"):
+            close_current()
+            previous = None
+            saw_session = True
+            session += 1
+            session_start = event["t"]
+            continue
+
+        data = event["data"]
         task_id = _as_int(data.get("task_id", 0))
         if task_id <= 0:
             previous = counters(data)
             continue
+
         if current is None or task_id != current["task_id"]:
-            if current is not None:
-                groups.append(current)
-            # 基线取“上一个任务最后一帧”的累计值。
-            # 没有前一帧时（录制从任务中途开始）累计值可能已经非零：
-            #   只有确实非零才标记 partial，避免“录制先于目标、只是还没发过 idle”
-            #   被误报成中途加入。
+            close_current()
             snapshot = counters(data)
-            joined_mid = previous is None and any(
+            # 没有 session 标记的旧文件：仍用“累计值是否非零”判断是否中途加入。
+            joined_mid = (not saw_session and previous is None and any(
                 snapshot[key] > 0
-                for key in ("reached_events", "fail_events", "degrade", "backup"))
+                for key in ("reached_events", "fail_events", "degrade", "backup")))
             baseline = dict(previous) if previous is not None else snapshot
             current = {
                 "task_id": task_id,
+                "session": session,
                 "frames": [],
                 "baseline": baseline,
                 "joined_mid": joined_mid,
+                "session_start_t": session_start,
             }
-        current["frames"].append(frame)
+        current["frames"].append(event)
         previous = counters(data)
-    if current is not None:
-        groups.append(current)
+
+    close_current()
     return groups
 
 
@@ -218,28 +270,6 @@ def _record_rid(record):
     return _as_int(value, -1)
 
 
-def log_rid_set(records, event):
-    return {_record_rid(record) for record in records
-            if record.get("event") == event and _record_rid(record) >= 0}
-
-
-def plan_ms_by_rid(records):
-    """从 [diag] stage=opt event=total 里取每次规划的耗时（需 log_level=debug）。"""
-    result = {}
-    for record in records:
-        if record.get("event") != "total":
-            continue
-        rid = _record_rid(record)
-        if rid < 0:
-            continue
-        fields = record.get("fields", {})
-        parts = [_as_float(fields.get(key), 0.0) for key in ("t_init", "t_opt", "t_refine")]
-        total = sum(parts) if any(parts) else _as_float(fields.get("total"), 0.0)
-        if total > 0.0:
-            result[rid] = max(result.get(rid, 0.0), total * 1000.0)  # s -> ms
-    return result
-
-
 def _rid_range(frames):
     rids = [_as_int(frame["data"].get("rid"), -1) for frame in frames]
     rids = [rid for rid in rids if rid > 0]
@@ -251,13 +281,27 @@ def _rid_range(frames):
 # ---------------------------------------------------------------------------
 # 单任务判分
 # ---------------------------------------------------------------------------
-def finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map,
+def finalize_task(group, run_t0, log_records, diag_frames, scene_map,
                   default_scene, default_terrain):
     frames = group["frames"]
     base = group["baseline"]
     last = frames[-1]["data"]
     first = frames[0]["data"]
     task_id = group["task_id"]
+
+    # 本任务在 ROS 时钟上的时间窗：优先用它关联日志。
+    # 规划器重启后 rid 会从 1 重新开始，只按 rid 关联会把不同会话串在一起。
+    ros_times = [frame["t_ros"] for frame in frames
+                 if isinstance(frame.get("t_ros"), float) and math.isfinite(frame["t_ros"])]
+    ros_lo = min(ros_times) if ros_times else None
+    ros_hi = max(ros_times) if ros_times else None
+
+    def log_in_window(record):
+        """True/False；返回 None 表示这条状态帧没有 t_ros，调用方退回 rid 判断。"""
+        if ros_lo is None or ros_hi is None:
+            return None
+        stamp = record.get("t")
+        return stamp is not None and ros_lo - 0.5 <= stamp <= ros_hi + 1.0
 
     reached = _as_int(last.get("reached_events")) - base["reached_events"]
     failed = _as_int(last.get("fail_events")) - base["fail_events"]
@@ -280,8 +324,17 @@ def finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map
         result = "interrupted"
 
     rid_range = _rid_range(frames)
-    truncated = bool(rid_range and any(
-        rid_range[0] <= rid <= rid_range[1] for rid in truncated_rids))
+    truncated = False
+    for record in log_records:
+        if record.get("event") != "goal_truncated":
+            continue
+        in_window = log_in_window(record)
+        if in_window is None:
+            rid = _record_rid(record)
+            in_window = bool(rid_range and rid_range[0] <= rid <= rid_range[1])
+        if in_window:
+            truncated = True
+            break
 
     success_class = ""
     if result == "success":
@@ -316,11 +369,22 @@ def finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map
     elif result == "interrupted":
         reason = str(last.get("last_reason") or "").strip()
 
-    # 轨迹耗时：优先 debug 日志的精确值，其次状态帧里的 plan_ms_last。
+    # 轨迹耗时：优先 debug 日志的精确值（按时间窗关联），其次状态帧里的 plan_ms_last。
     task_plan_ms = []
-    if rid_range:
-        task_plan_ms = [value for rid, value in plan_ms.items()
-                        if rid_range[0] <= rid <= rid_range[1]]
+    for record in log_records:
+        if record.get("event") != "total":
+            continue
+        in_window = log_in_window(record)
+        if in_window is None:
+            rid = _record_rid(record)
+            in_window = bool(rid_range and rid_range[0] <= rid <= rid_range[1])
+        if not in_window:
+            continue
+        fields = record.get("fields", {})
+        parts = [_as_float(fields.get(key), 0.0) for key in ("t_init", "t_opt", "t_refine")]
+        total = sum(parts) if any(parts) else _as_float(fields.get("total"), 0.0)
+        if total > 0.0:
+            task_plan_ms.append(total * 1000.0)
     if not task_plan_ms:
         task_plan_ms = [_as_float(frame["data"].get("plan_ms_last"), 0.0) for frame in frames]
         task_plan_ms = [value for value in task_plan_ms if value > 0.0]
@@ -333,7 +397,9 @@ def finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map
               if frames[0]["t"] <= frame["t"] <= end_frame["t"]]
     replans = ""
     if window:
-        before = [frame for frame in diag_frames if frame["t"] < frames[0]["t"]]
+        session_start = group.get("session_start_t", 0.0)
+        before = [frame for frame in diag_frames
+                  if session_start <= frame["t"] < frames[0]["t"]]
         base_frame = before[-1] if before else window[0]
         replans = max(0, _as_int(window[-1]["data"].get("replans"))
                       - _as_int(base_frame["data"].get("replans")))
@@ -346,6 +412,7 @@ def finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map
 
     return {
         "task_id": task_id,
+        "session": group.get("session", 0),
         "scene": scene,
         "terrain": terrain,
         "result": result,
@@ -460,6 +527,25 @@ def build_summary(tasks, log_records, label, log_path, status_path, diag_path):
             f"{_pct(group_success, group_total)} | {_pct(group_pure, group_total)} |")
     lines.append("")
 
+    session_ids = sorted({int(task.get("session", 0)) for task in tasks})
+    if len(session_ids) > 1:
+        lines.append("## 按会话")
+        lines.append("")
+        lines.append("| 会话 | 任务 | 成功 | 严格 | 失败 | 中断 | 成功率 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for session_id in session_ids:
+            rows = [task for task in tasks if int(task.get("session", 0)) == session_id]
+            session_total = len(rows)
+            session_success = sum(row["result"] == "success" for row in rows)
+            session_pure = sum(row["success_class"] == "pure" for row in rows)
+            session_failed = sum(row["result"] == "failed" for row in rows)
+            session_interrupted = sum(row["result"] == "interrupted" for row in rows)
+            lines.append(
+                f"| {session_id} | {session_total} | {session_success} | {session_pure} | "
+                f"{session_failed} | {session_interrupted} | "
+                f"{_pct(session_success, session_total)} |")
+        lines.append("")
+
     reasons = Counter(task["reason"] or "(unknown)" for task in tasks
                       if task["result"] in ("failed", "error"))
     lines.append("## 失败原因")
@@ -511,20 +597,18 @@ def build_summary(tasks, log_records, label, log_path, status_path, diag_path):
 
 def build_report(log_path, status_path, diag_path, scene="", terrain="", scenes_csv=None,
                  label="", out_dir=None):
-    status_frames = load_frames(status_path, "status")
+    events = load_stream(status_path)
+    status_frames = [event for event in events if not event["session"]]
     if not status_frames:
         raise SystemExit(f"状态文件里没有可用帧：{status_path}")
     diag_frames = load_frames(diag_path, "diagnostics") if diag_path else []
     log_records = load_log_records(log_path) if log_path else []
     scene_map = load_scene_map(scenes_csv)
-    truncated_rids = log_rid_set(log_records, "goal_truncated")
-    plan_ms = plan_ms_by_rid(log_records)
 
     run_t0 = status_frames[0]["t"]
     tasks = [
-        finalize_task(group, run_t0, truncated_rids, plan_ms, diag_frames, scene_map,
-                      scene, terrain)
-        for group in build_task_groups(status_frames)
+        finalize_task(group, run_t0, log_records, diag_frames, scene_map, scene, terrain)
+        for group in build_task_groups(events)
     ]
     summary = build_summary(tasks, log_records, label, log_path, status_path, diag_path)
     return {"tasks": tasks, "summary": summary}
@@ -569,7 +653,8 @@ def cmd_record(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     diag_path = Path(args.diag_out) if args.diag_out else out_path.with_name("diagnostics.jsonl")
     diag_path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "a" if args.append else "w"
+    # 默认追加：重复录制不会覆盖上一次的数据；--truncate 才清空重来。
+    mode = "w" if args.truncate else "a"
 
     qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -632,8 +717,17 @@ def cmd_record(args):
             "diag_topic": args.diag_topic,
             "version": 1,
         }, ensure_ascii=False) + "\n")
+        # 会话标记：报告据此重置 task_id / 累计计数；同一文件可安全累积多次录制。
+        status_handle.write(json.dumps({
+            "kind": "session",
+            "t_wall": time.time(),
+            "t_ros": recorder.get_clock().now().nanoseconds / 1e9,
+            "host": socket.gethostname(),
+            "version": 1,
+        }, ensure_ascii=False) + "\n")
         status_handle.flush()
-        print(f"[probe] 只读记录中：{args.status_topic} -> {out_path}")
+        print(f"[probe] 只读记录中（{'覆盖' if args.truncate else '追加'}）："
+              f"{args.status_topic} -> {out_path}")
         print(f"[probe] 只读记录中：{args.diag_topic} -> {diag_path}")
         print("[probe] 本工具不发布任何话题；目标/START/复位请用遥控器或 RViz。Ctrl-C 停止。")
         started = time.monotonic()
@@ -691,7 +785,8 @@ def cmd_report(args):
         diag_path = candidate if candidate.is_file() else None
 
     # 录制了但规划器没起/没收到消息：status 里只有 meta，退化成日志汇总。
-    if status_path is not None and not load_frames(status_path, "status"):
+    if status_path is not None and not any(
+            not event["session"] for event in load_stream(status_path)):
         status_path = None
         if log_path is None:
             print("[report] 没有可判分的数据：status 为空且未提供 run.log",
@@ -716,7 +811,7 @@ def cmd_report(args):
     tasks = report["tasks"]
 
     csv_path = out_dir / "per_task.csv"
-    fields = ["task_id", "scene", "terrain", "result", "success_class", "reason",
+    fields = ["session", "task_id", "scene", "terrain", "result", "success_class", "reason",
               "partial", "start_s", "duration_s", "replans", "replan_fail_peak",
               "backup", "degrade", "plan_ms_max", "frames", "rid_min", "rid_max",
               "first_state"]
@@ -752,6 +847,9 @@ def cmd_run(args):
         print(f"[run] 警告：{log_path} 还不存在；判分将只基于 status"
               "（truncated 无法识别）")
         print(f"[run] 提示：ros2 launch ... 2>&1 | tee {log_path}")
+    if status_path.exists() and not args.truncate:
+        print(f"[run] 追加模式：已有记录会保留（{status_path}）；"
+              "要清空重来用 --truncate")
     print("[run] Ctrl-C 结束录制后会自动判分")
 
     # 复用 record / report，保证“分步”和“一键”走的是同一套逻辑。
@@ -759,7 +857,7 @@ def cmd_run(args):
         out=str(status_path),
         diag_out=str(diag_path),
         duration=args.duration,
-        append=args.append,
+        truncate=args.truncate,
         status_topic=args.status_topic,
         diag_topic=args.diag_topic,
     )
@@ -791,7 +889,13 @@ def _status_line(t, **kwargs):
         "replan_fail": 0, "rid": 0, "latched": False,
     }
     data.update(kwargs)
-    return json.dumps({"kind": "status", "t_wall": t, "data": data}, ensure_ascii=False)
+    return json.dumps({"kind": "status", "t_wall": t, "t_ros": t, "data": data},
+                      ensure_ascii=False)
+
+
+def _session_line(t):
+    return json.dumps({"kind": "session", "t_wall": t, "t_ros": t},
+                      ensure_ascii=False)
 
 
 def _diag_line(t, replans, plan_ms=0.0):
@@ -901,6 +1005,47 @@ def cmd_selftest(_args):
         assert mid["tasks"][0]["partial"] == 1, mid["tasks"]
         assert mid["tasks"][0]["result"] == "success", mid["tasks"]
 
+        # 同一文件累积两次录制（规划器重启、task_id 从 1 重新开始）：
+        # 必须按 session 分开，不能把两次的 task 1 合并成一个。
+        multi_path = root / "status_multi.jsonl"
+        multi_path.write_text("\n".join([
+            _session_line(3000.0),
+            _status_line(3000.5, task_id=1, have_goal=True, rid=1),
+            _status_line(3001.5, state="goal_reached", task_id=1, have_goal=True,
+                         reached_events=1, rid=2),
+            _session_line(3010.0),
+            _status_line(3010.5, task_id=1, have_goal=True, rid=1),
+            _status_line(3011.5, state="failed", task_id=1, fail_events=1, rid=2,
+                         last_fail_reason="optimize_failed"),
+        ]) + "\n", encoding="utf-8")
+        multi = build_report(None, multi_path, None)
+        assert len(multi["tasks"]) == 2, multi["tasks"]
+        assert multi["tasks"][0]["session"] != multi["tasks"][1]["session"], multi["tasks"]
+        assert multi["tasks"][0]["result"] == "success", multi["tasks"][0]
+        assert multi["tasks"][1]["result"] == "failed", multi["tasks"][1]
+        assert "按会话" in multi["summary"], multi["summary"]
+
+        # 两个会话的 rid 都从 1 开始：truncated 只能记到日志时间落点所在的会话。
+        window_status = root / "status_window.jsonl"
+        window_status.write_text("\n".join([
+            _session_line(3000.0),
+            _status_line(3000.5, task_id=1, have_goal=True, rid=1),
+            _status_line(3001.5, state="goal_reached", task_id=1, have_goal=True,
+                         reached_events=1, rid=2),
+            _session_line(3010.0),
+            _status_line(3010.5, task_id=1, have_goal=True, rid=1),
+            _status_line(3011.5, state="goal_reached", task_id=1, have_goal=True,
+                         reached_events=1, rid=2),
+        ]) + "\n", encoding="utf-8")
+        window_log = root / "window.log"
+        window_log.write_text(
+            _log_line(3010.8, "WARN",
+                      "[fsm] event=goal_truncated rid=1 from=(1.0,2.0,0.3) to=(0.5,1.5,0.3)")
+            + "\n", encoding="utf-8")
+        windowed = build_report(window_log, window_status, None)
+        assert windowed["tasks"][0]["success_class"] == "pure", windowed["tasks"][0]
+        assert windowed["tasks"][1]["success_class"] == "truncated", windowed["tasks"][1]
+
     print("[selftest] stability_probe OK（5 个任务：pure/degraded/failed/interrupted/truncated）")
     return 0
 
@@ -920,7 +1065,8 @@ def build_parser():
                         help="diagnostics JSONL 路径（默认与 status 同目录）")
     record.add_argument("--duration", type=float, default=0.0,
                         help="录制时长（秒）；0 表示一直录到 Ctrl-C")
-    record.add_argument("--append", action="store_true", help="追加而不是覆盖")
+    record.add_argument("--truncate", action="store_true",
+                        help="覆盖已有文件（默认追加，不丢历史）")
     record.add_argument("--status-topic", default=STATUS_TOPIC)
     record.add_argument("--diag-topic", default=DIAG_TOPIC)
     record.set_defaults(func=cmd_record)
@@ -935,7 +1081,8 @@ def build_parser():
                      help="报告目录（默认 <dir>/stability_report）")
     run.add_argument("--duration", type=float, default=0.0,
                      help="录制时长（秒）；0 表示录到 Ctrl-C")
-    run.add_argument("--append", action="store_true", help="追加而不是覆盖")
+    run.add_argument("--truncate", action="store_true",
+                     help="覆盖已有记录（默认追加，不丢历史）")
     run.add_argument("--status-topic", default=STATUS_TOPIC)
     run.add_argument("--diag-topic", default=DIAG_TOPIC)
     run.add_argument("--scene", default="", help="整份录制的场景名（默认 all）")
