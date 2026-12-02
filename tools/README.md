@@ -47,6 +47,44 @@ python3 tools/view_stair_log.py
 
 详细说明见 [clock_sync_test/README.md](clock_sync_test/README.md)。
 
+## 稳定性验证（成功率）
+
+只读探针 + 离线判分：**不发布任何话题**，真机上只订阅、只写文件；
+目标下发、START/B、复位仍由遥控器或 RViz 完成。
+
+本分支是单速版本（没有楼梯地形限速），平地与楼梯共用
+`manager.max_vel` / `manager.max_acc`；因此报告不做“地形档位”判定，
+`scene` / `terrain` 只是人工场景标签，仅用于分组统计。
+
+```bash
+# 1) 起栈，日志 tee 到本次运行目录
+ros2 launch scan_planner run.launch.py navi_mode:=3 robot:=a2 \
+  sensor_type:=lidar controller_mode:=closed_loop 2>&1 | tee runs/a/run.log
+
+# 2) 一键：录制 -> Ctrl-C 停止 -> 自动判分
+python3 tools/stability_probe.py run --dir runs/a --scene corridor --terrain flat
+```
+
+`run` 在 `runs/a/` 下写 `status.jsonl` / `diagnostics.jsonl`，停止录制后自动生成
+`runs/a/stability_report/{per_task.csv,summary.md}`；`run.log` 不存在时退化为仅
+status 判分（`truncated` 无法识别）。定时录制用 `--duration 300`。
+
+同一场景连续做多次任务时**不要中途停录制**：一次录制里 `task_id` 会递增，
+报告按任务统计成功率；换场景或重启节点时另开一个 `--dir`。
+
+输出内容：
+
+- 每任务：`success / failed / error / interrupted`；
+- 成功再分 `pure / degraded / truncated`（降级、截断不算严格成功）；
+- 汇总：总成功率、严格成功率（pure）、失败原因 Top-N、过程指标中位数。
+
+多个任务可用 `--scenes scenes.csv`（列：`task_id,scene,terrain`）逐任务打标签。
+判分逻辑自测（合成数据，不接触真机）：
+
+```bash
+python3 tools/stability_probe.py selftest
+```
+
 ## 场景 → 推荐工具
 
 | 你想知道 | 用什么 |
@@ -56,6 +94,7 @@ python3 tools/view_stair_log.py
 | 失败原因分布/规划耗时 | `log_query.py summary` / `slow` |
 | 真机时钟/控制/卡住复盘 | `record_run.sh` → `analyze_run.py` |
 | 楼梯/窄通道碰撞复盘 | `view_stair_log.py` |
+| 这次任务成没成 / 成功率 | `stability_probe.py report` |
 | 现场实时健康 | `/local_planner/diagnostics` + `event=health` |
 
 工具自测：

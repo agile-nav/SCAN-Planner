@@ -18,6 +18,7 @@ fi
 bash -n tools/clock_sync_test/record_run.sh tools/record_raw_bag.sh
 python3 -m py_compile \
   tools/log_query.py \
+  tools/stability_probe.py \
   tools/clock_sync_test/analyze_run.py \
   tools/view_stair_log.py
 
@@ -56,6 +57,9 @@ mkdir -p "$TMP/root/current"
 cp "$TMP/run.log" "$TMP/root/current/run.log"
 CLOCK_SYNC_ROOT="$TMP/root" python3 tools/log_query.py summary > "$TMP/default.txt"
 grep -q "replan_failed: 1" "$TMP/default.txt"
+
+# 稳定性探针的判分逻辑（合成数据，不需要 ROS，也不接触真机）
+python3 tools/stability_probe.py selftest
 
 if python3 -c 'import rclpy, visualization_msgs' >/dev/null 2>&1; then
   python3 - "$TMP/run.log" <<'PY'
