@@ -8,8 +8,7 @@
 #
 # 【两个子命令】
 #   record  ：订阅 /local_planner/status 与 /local_planner/diagnostics，
-#             把每一帧 JSON 追加成 JSONL（带本地墙钟）。默认追加、不覆盖，
-#             每次启动写一条 session 标记。数据量很小：
+#             把每一帧 JSON 追加成 JSONL（带本地墙钟）。数据量很小：
 #             状态是“变化即发 + 1 Hz 心跳”，诊断是 1 Hz。
 #   report  ：读取 run.log（可选）+ status.jsonl（必需）+ diagnostics.jsonl（可选），
 #             按 task_id 给每个任务判分，输出 per_task.csv / summary.md。
@@ -37,15 +36,15 @@
 #   scene / terrain 只是人工填的场景标签，仅用于分组统计。
 #
 # 【用法】
-#   # 一键：录制 -> Ctrl-C -> 自动判分（推荐）
+#   # 一键：每次新建 runs/a/run_<时间>/，录制 -> Ctrl-C -> 自动判分（推荐）
 #   python3 tools/stability_probe.py run --dir runs/a \
 #       --scene corridor --terrain flat
 #
-#   # 分步（可选）
-#   python3 tools/stability_probe.py record --out runs/a/status.jsonl
+#   # 分步（可选；目录自己指定）
+#   python3 tools/stability_probe.py record --out runs/a/run_x/status.jsonl
 #   python3 tools/stability_probe.py report \
-#       --log runs/a/run.log --status runs/a/status.jsonl \
-#       --scene corridor --terrain flat --out runs/a/report
+#       --log runs/a/run_x/run.log --status runs/a/run_x/status.jsonl \
+#       --scene corridor --terrain flat --out runs/a/run_x
 #   python3 tools/stability_probe.py selftest
 # ============================================================================
 """Read-only stability probe and offline success-rate report for SCAN-Planner."""
@@ -56,6 +55,7 @@ import argparse
 import csv
 import json
 import math
+import shutil
 import socket
 import sys
 import tempfile
@@ -136,38 +136,13 @@ def load_frames(path, kind):
         data = _payload(obj, kind)
         if data is None:
             continue
-        frames.append({"t": _as_float(obj.get("t_wall", obj.get("t", 0.0))), "data": data})
-    frames.sort(key=lambda item: item["t"])
-    return frames
-
-
-def load_stream(path):
-    """读取 status 事件流：session 标记 + status 帧，按 t_wall 排序。
-
-    t_ros 用于把状态帧和 run.log 的时间戳对上（两者都是同一个 ROS 时钟），
-    这样即使规划器重启、rid 归零，也不会把不同会话的日志串在一起。
-    """
-    events = []
-    for obj in iter_jsonl(path):
-        if obj.get("kind") == "session":
-            events.append({
-                "t": _as_float(obj.get("t_wall")),
-                "t_ros": _as_float(obj.get("t_ros"), float("nan")),
-                "session": True,
-                "data": obj,
-            })
-            continue
-        data = _payload(obj, "status")
-        if data is None:
-            continue
-        events.append({
+        frames.append({
             "t": _as_float(obj.get("t_wall", obj.get("t", 0.0))),
             "t_ros": _as_float(obj.get("t_ros"), float("nan")),
-            "session": False,
             "data": data,
         })
-    events.sort(key=lambda item: item["t"])
-    return events
+    frames.sort(key=lambda item: item["t"])
+    return frames
 
 
 def counters(data):
@@ -195,61 +170,39 @@ def load_scene_map(path):
 # ---------------------------------------------------------------------------
 # 按 task_id 切任务
 # ---------------------------------------------------------------------------
-def build_task_groups(events):
-    """按 (session, task_id) 切任务。
-
-    录制端每次启动都写一条 kind=session。会话内计数从 0 重新累计，
-    所以遇到 session 标记时清空基线，避免上一会话的 reached/fail 被算进来；
-    这样同一个 JSONL 里可以安全地累积多次录制。
-    """
+def build_task_groups(frames):
+    """把状态帧按 task_id 切成任务；task_id=0 的启动前 idle 只作为基线。"""
     groups = []
     current = None
     previous = None
-    session = 0
-    session_start = 0.0
-    saw_session = False
-
-    def close_current():
-        nonlocal current
-        if current is not None:
-            groups.append(current)
-            current = None
-
-    for event in events:
-        if event.get("session"):
-            close_current()
-            previous = None
-            saw_session = True
-            session += 1
-            session_start = event["t"]
-            continue
-
-        data = event["data"]
+    for frame in frames:
+        data = frame["data"]
         task_id = _as_int(data.get("task_id", 0))
         if task_id <= 0:
             previous = counters(data)
             continue
-
         if current is None or task_id != current["task_id"]:
-            close_current()
+            if current is not None:
+                groups.append(current)
+            # 基线取“上一个任务最后一帧”的累计值。
+            # 没有前一帧时（录制从任务中途开始）累计值可能已经非零：
+            #   只有确实非零才标记 partial，避免“录制先于目标、只是还没发过 idle”
+            #   被误报成中途加入。
             snapshot = counters(data)
-            # 没有 session 标记的旧文件：仍用“累计值是否非零”判断是否中途加入。
-            joined_mid = (not saw_session and previous is None and any(
+            joined_mid = previous is None and any(
                 snapshot[key] > 0
-                for key in ("reached_events", "fail_events", "degrade", "backup")))
+                for key in ("reached_events", "fail_events", "degrade", "backup"))
             baseline = dict(previous) if previous is not None else snapshot
             current = {
                 "task_id": task_id,
-                "session": session,
                 "frames": [],
                 "baseline": baseline,
                 "joined_mid": joined_mid,
-                "session_start_t": session_start,
             }
-        current["frames"].append(event)
+        current["frames"].append(frame)
         previous = counters(data)
-
-    close_current()
+    if current is not None:
+        groups.append(current)
     return groups
 
 
@@ -289,15 +242,15 @@ def finalize_task(group, run_t0, log_records, diag_frames, scene_map,
     first = frames[0]["data"]
     task_id = group["task_id"]
 
-    # 本任务在 ROS 时钟上的时间窗：优先用它关联日志。
-    # 规划器重启后 rid 会从 1 重新开始，只按 rid 关联会把不同会话串在一起。
+    # 本任务在 ROS 时钟上的时间窗：优先用它关联 run.log。
+    # 规划器若在录制中途重启，rid 会从 1 重新开始；只按 rid 会串日志。
     ros_times = [frame["t_ros"] for frame in frames
                  if isinstance(frame.get("t_ros"), float) and math.isfinite(frame["t_ros"])]
     ros_lo = min(ros_times) if ros_times else None
     ros_hi = max(ros_times) if ros_times else None
 
     def log_in_window(record):
-        """True/False；返回 None 表示这条状态帧没有 t_ros，调用方退回 rid 判断。"""
+        """True/False；None 表示状态帧没有 t_ros，调用方退回 rid 判断。"""
         if ros_lo is None or ros_hi is None:
             return None
         stamp = record.get("t")
@@ -369,7 +322,7 @@ def finalize_task(group, run_t0, log_records, diag_frames, scene_map,
     elif result == "interrupted":
         reason = str(last.get("last_reason") or "").strip()
 
-    # 轨迹耗时：优先 debug 日志的精确值（按时间窗关联），其次状态帧里的 plan_ms_last。
+    # 轨迹耗时：优先 debug 日志的精确值（按时间窗），其次状态帧里的 plan_ms_last。
     task_plan_ms = []
     for record in log_records:
         if record.get("event") != "total":
@@ -397,9 +350,7 @@ def finalize_task(group, run_t0, log_records, diag_frames, scene_map,
               if frames[0]["t"] <= frame["t"] <= end_frame["t"]]
     replans = ""
     if window:
-        session_start = group.get("session_start_t", 0.0)
-        before = [frame for frame in diag_frames
-                  if session_start <= frame["t"] < frames[0]["t"]]
+        before = [frame for frame in diag_frames if frame["t"] < frames[0]["t"]]
         base_frame = before[-1] if before else window[0]
         replans = max(0, _as_int(window[-1]["data"].get("replans"))
                       - _as_int(base_frame["data"].get("replans")))
@@ -412,7 +363,6 @@ def finalize_task(group, run_t0, log_records, diag_frames, scene_map,
 
     return {
         "task_id": task_id,
-        "session": group.get("session", 0),
         "scene": scene,
         "terrain": terrain,
         "result": result,
@@ -527,25 +477,6 @@ def build_summary(tasks, log_records, label, log_path, status_path, diag_path):
             f"{_pct(group_success, group_total)} | {_pct(group_pure, group_total)} |")
     lines.append("")
 
-    session_ids = sorted({int(task.get("session", 0)) for task in tasks})
-    if len(session_ids) > 1:
-        lines.append("## 按会话")
-        lines.append("")
-        lines.append("| 会话 | 任务 | 成功 | 严格 | 失败 | 中断 | 成功率 |")
-        lines.append("|---|---|---|---|---|---|---|")
-        for session_id in session_ids:
-            rows = [task for task in tasks if int(task.get("session", 0)) == session_id]
-            session_total = len(rows)
-            session_success = sum(row["result"] == "success" for row in rows)
-            session_pure = sum(row["success_class"] == "pure" for row in rows)
-            session_failed = sum(row["result"] == "failed" for row in rows)
-            session_interrupted = sum(row["result"] == "interrupted" for row in rows)
-            lines.append(
-                f"| {session_id} | {session_total} | {session_success} | {session_pure} | "
-                f"{session_failed} | {session_interrupted} | "
-                f"{_pct(session_success, session_total)} |")
-        lines.append("")
-
     reasons = Counter(task["reason"] or "(unknown)" for task in tasks
                       if task["result"] in ("failed", "error"))
     lines.append("## 失败原因")
@@ -597,8 +528,7 @@ def build_summary(tasks, log_records, label, log_path, status_path, diag_path):
 
 def build_report(log_path, status_path, diag_path, scene="", terrain="", scenes_csv=None,
                  label="", out_dir=None):
-    events = load_stream(status_path)
-    status_frames = [event for event in events if not event["session"]]
+    status_frames = load_frames(status_path, "status")
     if not status_frames:
         raise SystemExit(f"状态文件里没有可用帧：{status_path}")
     diag_frames = load_frames(diag_path, "diagnostics") if diag_path else []
@@ -608,7 +538,7 @@ def build_report(log_path, status_path, diag_path, scene="", terrain="", scenes_
     run_t0 = status_frames[0]["t"]
     tasks = [
         finalize_task(group, run_t0, log_records, diag_frames, scene_map, scene, terrain)
-        for group in build_task_groups(events)
+        for group in build_task_groups(status_frames)
     ]
     summary = build_summary(tasks, log_records, label, log_path, status_path, diag_path)
     return {"tasks": tasks, "summary": summary}
@@ -653,8 +583,7 @@ def cmd_record(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     diag_path = Path(args.diag_out) if args.diag_out else out_path.with_name("diagnostics.jsonl")
     diag_path.parent.mkdir(parents=True, exist_ok=True)
-    # 默认追加：重复录制不会覆盖上一次的数据；--truncate 才清空重来。
-    mode = "w" if args.truncate else "a"
+    mode = "a" if args.append else "w"
 
     qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -717,17 +646,8 @@ def cmd_record(args):
             "diag_topic": args.diag_topic,
             "version": 1,
         }, ensure_ascii=False) + "\n")
-        # 会话标记：报告据此重置 task_id / 累计计数；同一文件可安全累积多次录制。
-        status_handle.write(json.dumps({
-            "kind": "session",
-            "t_wall": time.time(),
-            "t_ros": recorder.get_clock().now().nanoseconds / 1e9,
-            "host": socket.gethostname(),
-            "version": 1,
-        }, ensure_ascii=False) + "\n")
         status_handle.flush()
-        print(f"[probe] 只读记录中（{'覆盖' if args.truncate else '追加'}）："
-              f"{args.status_topic} -> {out_path}")
+        print(f"[probe] 只读记录中：{args.status_topic} -> {out_path}")
         print(f"[probe] 只读记录中：{args.diag_topic} -> {diag_path}")
         print("[probe] 本工具不发布任何话题；目标/START/复位请用遥控器或 RViz。Ctrl-C 停止。")
         started = time.monotonic()
@@ -785,8 +705,7 @@ def cmd_report(args):
         diag_path = candidate if candidate.is_file() else None
 
     # 录制了但规划器没起/没收到消息：status 里只有 meta，退化成日志汇总。
-    if status_path is not None and not any(
-            not event["session"] for event in load_stream(status_path)):
+    if status_path is not None and not load_frames(status_path, "status"):
         status_path = None
         if log_path is None:
             print("[report] 没有可判分的数据：status 为空且未提供 run.log",
@@ -811,7 +730,7 @@ def cmd_report(args):
     tasks = report["tasks"]
 
     csv_path = out_dir / "per_task.csv"
-    fields = ["session", "task_id", "scene", "terrain", "result", "success_class", "reason",
+    fields = ["task_id", "scene", "terrain", "result", "success_class", "reason",
               "partial", "start_s", "duration_s", "replans", "replan_fail_peak",
               "backup", "degrade", "plan_ms_max", "frames", "rid_min", "rid_max",
               "first_state"]
@@ -831,33 +750,47 @@ def cmd_report(args):
 # ---------------------------------------------------------------------------
 # run（一键：录制 -> 停止 -> 判分）
 # ---------------------------------------------------------------------------
+def _make_run_dir(base_dir):
+    """按录制时间新建一个目录（同秒冲突时加 -1/-2）。"""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d-%H-%M-%S")
+    candidate = base_dir / f"run_{stamp}"
+    suffix = 1
+    while candidate.exists():
+        candidate = base_dir / f"run_{stamp}-{suffix}"
+        suffix += 1
+    candidate.mkdir()
+    return candidate
+
+
 def cmd_run(args):
-    run_dir = Path(args.dir) if args.dir else Path("runs") / time.strftime("%Y%m%d-%H%M%S")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    base_dir = Path(args.dir) if args.dir else Path("runs")
+    run_dir = _make_run_dir(base_dir)
+    status_path = run_dir / "status.jsonl"
+    diag_path = run_dir / "diagnostics.jsonl"
+    run_log = run_dir / "run.log"
+    external_log = Path(args.log) if args.log else None
+    # 常见顺序是 launch 先起、tee 到 <base>/run.log；结束时复制进本次目录。
+    legacy_log = base_dir / "run.log"
 
-    status_path = Path(args.status) if args.status else run_dir / "status.jsonl"
-    diag_path = Path(args.diag) if args.diag else run_dir / "diagnostics.jsonl"
-    log_path = Path(args.log) if args.log else run_dir / "run.log"
-    report_dir = Path(args.report_out) if args.report_out else run_dir / "stability_report"
-
-    print(f"[run] 运行目录：{run_dir}")
-    if log_path.is_file():
-        print(f"[run] 日志：{log_path}")
+    print(f"[run] 本次目录：{run_dir}")
+    if external_log:
+        print(f"[run] 日志来源：{external_log}（结束后复制到 {run_log}）")
+    elif run_log.is_file():
+        print(f"[run] 日志：{run_log}")
     else:
-        print(f"[run] 警告：{log_path} 还不存在；判分将只基于 status"
-              "（truncated 无法识别）")
-        print(f"[run] 提示：ros2 launch ... 2>&1 | tee {log_path}")
-    if status_path.exists() and not args.truncate:
-        print(f"[run] 追加模式：已有记录会保留（{status_path}）；"
-              "要清空重来用 --truncate")
-    print("[run] Ctrl-C 结束录制后会自动判分")
+        print(f"[run] 日志：{run_log}（暂时不存在；判分将只用 status）")
+        print(f"[run] 提示：ros2 launch ... 2>&1 | tee -a {run_log}")
+        if legacy_log.is_file():
+            print(f"[run] 也检测到 {legacy_log}；结束后会复制进本次目录")
+    print("[run] Ctrl-C 结束录制后自动判分")
 
     # 复用 record / report，保证“分步”和“一键”走的是同一套逻辑。
     record_args = argparse.Namespace(
         out=str(status_path),
         diag_out=str(diag_path),
         duration=args.duration,
-        truncate=args.truncate,
+        append=False,
         status_topic=args.status_topic,
         diag_topic=args.diag_topic,
     )
@@ -865,16 +798,28 @@ def cmd_run(args):
     if result != 0:
         return result
 
+    # 日志归位：本次目录的 run.log 优先，其次 --log，最后 <base>/run.log。
+    source_log = None
+    if run_log.is_file():
+        source_log = run_log
+    elif external_log and external_log.is_file():
+        source_log = external_log
+    elif legacy_log.is_file():
+        source_log = legacy_log
+    if source_log is not None and source_log.resolve() != run_log.resolve():
+        shutil.copy2(source_log, run_log)
+        print(f"[run] 日志已复制：{source_log} -> {run_log}")
+
     print("[run] 录制结束，开始判分……")
     report_args = argparse.Namespace(
-        log=str(log_path) if log_path.is_file() else "",
+        log=str(run_log) if run_log.is_file() else "",
         status=str(status_path),
         diag=str(diag_path) if diag_path.is_file() else "",
         scene=args.scene,
         terrain=args.terrain,
         scenes=args.scenes,
         label=args.label or run_dir.name,
-        out=str(report_dir),
+        out=str(run_dir),
     )
     return cmd_report(report_args)
 
@@ -890,11 +835,6 @@ def _status_line(t, **kwargs):
     }
     data.update(kwargs)
     return json.dumps({"kind": "status", "t_wall": t, "t_ros": t, "data": data},
-                      ensure_ascii=False)
-
-
-def _session_line(t):
-    return json.dumps({"kind": "session", "t_wall": t, "t_ros": t},
                       ensure_ascii=False)
 
 
@@ -1005,41 +945,20 @@ def cmd_selftest(_args):
         assert mid["tasks"][0]["partial"] == 1, mid["tasks"]
         assert mid["tasks"][0]["result"] == "success", mid["tasks"]
 
-        # 同一文件累积两次录制（规划器重启、task_id 从 1 重新开始）：
-        # 必须按 session 分开，不能把两次的 task 1 合并成一个。
-        multi_path = root / "status_multi.jsonl"
-        multi_path.write_text("\n".join([
-            _session_line(3000.0),
-            _status_line(3000.5, task_id=1, have_goal=True, rid=1),
-            _status_line(3001.5, state="goal_reached", task_id=1, have_goal=True,
-                         reached_events=1, rid=2),
-            _session_line(3010.0),
-            _status_line(3010.5, task_id=1, have_goal=True, rid=1),
-            _status_line(3011.5, state="failed", task_id=1, fail_events=1, rid=2,
-                         last_fail_reason="optimize_failed"),
-        ]) + "\n", encoding="utf-8")
-        multi = build_report(None, multi_path, None)
-        assert len(multi["tasks"]) == 2, multi["tasks"]
-        assert multi["tasks"][0]["session"] != multi["tasks"][1]["session"], multi["tasks"]
-        assert multi["tasks"][0]["result"] == "success", multi["tasks"][0]
-        assert multi["tasks"][1]["result"] == "failed", multi["tasks"][1]
-        assert "按会话" in multi["summary"], multi["summary"]
-
-        # 两个会话的 rid 都从 1 开始：truncated 只能记到日志时间落点所在的会话。
+        # 日志按 ROS 时间窗归属：rid=1 也出现在 task 1 的 rid 区间里，
+        # 但日志时间落在 task 2 的窗口内，所以只能算 task 2 截断。
         window_status = root / "status_window.jsonl"
         window_status.write_text("\n".join([
-            _session_line(3000.0),
-            _status_line(3000.5, task_id=1, have_goal=True, rid=1),
-            _status_line(3001.5, state="goal_reached", task_id=1, have_goal=True,
+            _status_line(1000.5, task_id=1, have_goal=True, rid=1),
+            _status_line(1001.5, state="goal_reached", task_id=1, have_goal=True,
                          reached_events=1, rid=2),
-            _session_line(3010.0),
-            _status_line(3010.5, task_id=1, have_goal=True, rid=1),
-            _status_line(3011.5, state="goal_reached", task_id=1, have_goal=True,
-                         reached_events=1, rid=2),
+            _status_line(1010.5, task_id=2, have_goal=True, reached_events=1, rid=3),
+            _status_line(1011.5, state="goal_reached", task_id=2, have_goal=True,
+                         reached_events=2, rid=4),
         ]) + "\n", encoding="utf-8")
         window_log = root / "window.log"
         window_log.write_text(
-            _log_line(3010.8, "WARN",
+            _log_line(1010.8, "WARN",
                       "[fsm] event=goal_truncated rid=1 from=(1.0,2.0,0.3) to=(0.5,1.5,0.3)")
             + "\n", encoding="utf-8")
         windowed = build_report(window_log, window_status, None)
@@ -1065,24 +984,18 @@ def build_parser():
                         help="diagnostics JSONL 路径（默认与 status 同目录）")
     record.add_argument("--duration", type=float, default=0.0,
                         help="录制时长（秒）；0 表示一直录到 Ctrl-C")
-    record.add_argument("--truncate", action="store_true",
-                        help="覆盖已有文件（默认追加，不丢历史）")
+    record.add_argument("--append", action="store_true", help="追加而不是覆盖")
     record.add_argument("--status-topic", default=STATUS_TOPIC)
     record.add_argument("--diag-topic", default=DIAG_TOPIC)
     record.set_defaults(func=cmd_record)
 
-    run = sub.add_parser("run", help="一键：录制 -> Ctrl-C -> 自动判分")
-    run.add_argument("--dir", default="", help="运行目录（默认 runs/<时间戳>）")
-    run.add_argument("--log", default="", help="run.log 路径（默认 <dir>/run.log）")
-    run.add_argument("--status", default="", help="status JSONL（默认 <dir>/status.jsonl）")
-    run.add_argument("--diag", default="",
-                     help="diagnostics JSONL（默认 <dir>/diagnostics.jsonl）")
-    run.add_argument("--report-out", default="",
-                     help="报告目录（默认 <dir>/stability_report）")
+    run = sub.add_parser("run", help="一键：新建时间目录 -> 录制 -> 自动判分")
+    run.add_argument("--dir", default="runs",
+                     help="父目录（默认 runs）；每次运行在其下新建 run_<时间> 目录")
+    run.add_argument("--log", default="",
+                     help="已有的 run.log（可选；结束后复制进本次目录）")
     run.add_argument("--duration", type=float, default=0.0,
                      help="录制时长（秒）；0 表示录到 Ctrl-C")
-    run.add_argument("--truncate", action="store_true",
-                     help="覆盖已有记录（默认追加，不丢历史）")
     run.add_argument("--status-topic", default=STATUS_TOPIC)
     run.add_argument("--diag-topic", default=DIAG_TOPIC)
     run.add_argument("--scene", default="", help="整份录制的场景名（默认 all）")

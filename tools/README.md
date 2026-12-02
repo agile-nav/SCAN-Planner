@@ -57,32 +57,39 @@ python3 tools/view_stair_log.py
 `scene` / `terrain` 只是人工场景标签，仅用于分组统计。
 
 ```bash
-# 1) 起栈，日志追加到本次运行目录（tee -a，多轮录制不丢旧日志）
+# 1) 起栈（日志可以先 tee 到任意位置，run 结束会复制进本次目录）
 ros2 launch scan_planner run.launch.py navi_mode:=3 robot:=a2 \
-  sensor_type:=lidar controller_mode:=closed_loop 2>&1 | tee -a runs/a/run.log
+  sensor_type:=lidar controller_mode:=closed_loop 2>&1 | tee runs/a/run.log
 
-# 2) 一键：录制 -> Ctrl-C 停止 -> 自动判分
+# 2) 一键：新建时间目录 -> 录制 -> Ctrl-C -> 自动判分
 python3 tools/stability_probe.py run --dir runs/a --scene corridor --terrain flat
 ```
 
-`run` **默认追加**写 `runs/a/status.jsonl` / `diagnostics.jsonl`，重复录制不会
-覆盖上次数据；每次启动写一条 `session` 标记，报告按会话重置 `task_id`/计数，
-并额外给出“按会话”明细。要清空重来加 `--truncate`。
+每次 `run` 都在 `runs/a/` 下新建一个按时间命名的目录（例如
+`runs/a/run_2026-12-02-11-47-48/`），本次所有产物都在里面：
 
-停止录制后自动生成 `runs/a/stability_report/{per_task.csv,summary.md}`；
-`run.log` 不存在时退化为仅 status 判分（`truncated` 无法识别）。
-定时录制用 `--duration 300`。
+```
+run_2026-12-02-11-47-48/
+├── status.jsonl
+├── diagnostics.jsonl
+├── run.log              # 从 tee 位置复制进来（或直接 tee 到这里）
+├── per_task.csv
+└── summary.md
+```
 
-日志也用 `tee -a`：否则旧会话的 `goal_truncated` 会丢（status 仍保留，
-只是 `truncated` 会被算成 `pure`）。重启规划器不影响统计——会话标记会把
-两次录制分开；同一会话里连续做多次任务时 `task_id` 会递增。
+再次录制会新建另一个 `run_<时间>/`，不会覆盖上一次。若先启动 `run`，它会
+打印本次目录，把 launch 输出 tee 到该目录的 `run.log` 即可；已经在别处 tee
+的话也可以加 `--log <path>`，结束时同样会复制进来。`run.log` 缺失时退化为
+仅 status 判分（`truncated` 无法识别）。定时录制用 `--duration 300`。
+
+同一场景连续做多次任务时不必停录制：一次录制里 `task_id` 会递增，
+报告按任务统计成功率；换场景时换一个 `--dir`。
 
 输出内容：
 
 - 每任务：`success / failed / error / interrupted`；
 - 成功再分 `pure / degraded / truncated`（降级、截断不算严格成功）；
-- 汇总：总成功率、严格成功率（pure）、按场景/按会话明细、失败原因 Top-N、
-  过程指标中位数。
+- 汇总：总成功率、严格成功率（pure）、失败原因 Top-N、过程指标中位数。
 
 多个任务可用 `--scenes scenes.csv`（列：`task_id,scene,terrain`）逐任务打标签。
 判分逻辑自测（合成数据，不接触真机）：
