@@ -66,7 +66,7 @@ TOPICS=(/tf /tf_static /lio/robo/odom)
 if [[ "$WITH_LOC" -eq 1 ]]; then TOPICS+=(/loc/robo/odom); fi
 TOPICS+=(/lio/imu/odom /lio/cloud_world)
 if [[ "$WITH_CAMERA" -eq 1 ]]; then TOPICS+=(/camera/color/image_raw); fi
-TOPICS+=(/cmd_vel /global_path /planning/bspline /local_path /local_planner/diagnostics)
+TOPICS+=(/cmd_vel /global_path /planning/bspline /local_path /local_planner/diagnostics /planning/failure_debug)
 if [[ "$WITH_GRID_MAP" -eq 1 ]]; then
   TOPICS+=(/grid_map/occupancy /grid_map/occupancy_inflate)
 fi
@@ -176,6 +176,12 @@ cat > "$QOS_FILE" <<'EOF'
   durability: transient_local
   history: keep_last
   depth: 10
+
+/planning/failure_debug:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 1
 EOF
 
 for t in "${EXTRA_TOPICS[@]}"; do
