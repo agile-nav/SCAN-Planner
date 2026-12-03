@@ -29,6 +29,7 @@
 #include <plan_manage/plan_container.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <traj_utils/planning_visualization.h>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 namespace scan_planner
 {
@@ -103,6 +104,11 @@ namespace scan_planner
 
     // B 样条优化器：真正负责“算出平滑轨迹”的工具
     BsplineOptimizer::Ptr bspline_optimizer_rebound_;
+
+    // 失败调试：只在 optimization.failure_debug=true 且重规划失败时发布
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr failure_debug_pub_;
+    bool failure_debug_enable_{false};
+    void publishFailureDebug(const FailureDebug &debug);
 
     // 连续失败了几次（用来做退避策略和随机重试）
     int continuous_failures_count_{0};

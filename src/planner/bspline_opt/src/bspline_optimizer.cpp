@@ -1392,6 +1392,51 @@ namespace scan_planner
     return flag_success;
   }
 
+// 失败调试采样：沿 B 样条按固定步长采样，记录曲线和真正碰撞的采样点。
+//   只做可视化/复盘，不参与任何规划决策。
+  void BsplineOptimizer::captureFailureDebug(const Eigen::MatrixXd &initial_cps)
+  {
+    if (!failure_debug_enable_)
+      return;
+
+    failure_debug_.valid = false;
+    failure_debug_.initial_cps = initial_cps;
+    failure_debug_.final_cps = cps_.points;
+    failure_debug_.initial_curve.clear();
+    failure_debug_.final_curve.clear();
+    failure_debug_.initial_collision_samples.clear();
+    failure_debug_.final_collision_samples.clear();
+
+    auto sample = [&](const Eigen::MatrixXd &cps,
+                      std::vector<Eigen::Vector3d> &curve,
+                      std::vector<Eigen::Vector3d> &hits) {
+      if (!grid_map_ || cps.cols() < order_ + 1)
+        return;
+      UniformBspline traj(cps, order_, bspline_interval_);
+      traj.setLogger(logger_);
+      double tm = 0.0, tmp = 0.0;
+      if (!traj.getTimeSpan(tm, tmp) || tmp - tm < 1e-6)
+        return;
+      constexpr double dt = 0.05;
+      for (double t = tm; t <= tmp + 1e-6; t += dt)
+      {
+        const double tc = std::min(t, tmp);
+        const Eigen::Vector3d pos = traj.evaluateDeBoorT(tc);
+        const Eigen::Vector3d pos_next =
+            traj.evaluateDeBoorT(std::min(tc + dt, tmp));
+        curve.push_back(pos);
+        if (grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next)) != 0)
+          hits.push_back(pos);
+      }
+    };
+
+    sample(initial_cps, failure_debug_.initial_curve,
+           failure_debug_.initial_collision_samples);
+    sample(cps_.points, failure_debug_.final_curve,
+           failure_debug_.final_collision_samples);
+    failure_debug_.valid = true;
+  }
+
 // Rebound 求解流程：
 //   1. 把控制点拉直成一维数组（L-BFGS 只认一维数组）
 //   2. 配置 L-BFGS 参数并求解（回调是 costFunctionRebound）
@@ -1399,6 +1444,13 @@ namespace scan_planner
 // ==========================================================================
   bool BsplineOptimizer::rebound_optimize()
   {
+    // 保存本次优化的初始控制点（即失败那次的初始猜测），供失败时采样。
+    const Eigen::MatrixXd initial_cps = cps_.points;
+    failure_debug_.valid = false;
+    failure_debug_.rid = diag_rid_;
+    failure_debug_.ts = bspline_interval_;
+    failure_debug_.order = order_;
+
     last_failure_ = ReplanFailure::NONE;
     // 迭代计数清零
     iter_num_ = 0;
@@ -1513,6 +1565,7 @@ namespace scan_planner
               }
 
               if (last_failure_ == ReplanFailure::NONE) last_failure_ = ReplanFailure::START_IN_OBSTACLE;
+              captureFailureDebug(initial_cps);
               return false;
             }
 
@@ -1576,6 +1629,8 @@ namespace scan_planner
 
     if (!success && last_failure_ == ReplanFailure::NONE)
       last_failure_ = ReplanFailure::OPTIMIZE_FAILED;
+    if (!success)
+      captureFailureDebug(initial_cps);
 
     return success;
   }
