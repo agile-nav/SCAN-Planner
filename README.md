@@ -130,20 +130,26 @@ common.yaml → config/robots/<机型>.yaml → 命令行/launch 覆盖
 
 ### 地图可视化点云降采样
 
-`/grid_map/occupancy` 与 `/grid_map/occupancy_inflate` 只用于 RViz / 外部前端显示；规划器的碰撞检测直接读内存中的膨胀层，不订阅这两个话题。因此可以只对发布链路降采样，不影响规划精度。
+原来的 `/grid_map/occupancy` 与 `/grid_map/occupancy_inflate` **保持不变**（5cm、20Hz），供已有订阅者继续使用。新增一个只用于显示的降采样话题：
+
+```text
+/grid_map/occupancy_inflate_downsampled
+```
+
+它把膨胀层按 10cm 大块聚合，每块只发一个质心点，只发外皮，默认 10Hz。规划器的碰撞检测直接读内存中的 5cm 膨胀层，不订阅这个话题，所以新话题只影响显示，不影响规划精度。
 
 默认配置（`src/planner/plan_manage/config/common.yaml`）：
 
 ```yaml
 grid_map.publish_voxel_size: 0.10   # 每 10cm 大块发一个质心点
 grid_map.publish_surface_only: true # 只发外皮，去掉内部点
-grid_map.publish_rate: 10.0         # 地图点云 10Hz；bbox/TF 仍 20Hz
+grid_map.publish_rate: 10.0         # 新话题 10Hz；原话题仍 20Hz
 ```
 
 - 地图分辨率仍然是 5cm，A*、碰撞检测、膨胀层都不变；
-- 块内只要有一个被占的 5cm 格子，就输出一个点，因此薄墙不会漏；
-- 前端点大小应设为 **0.10m**，与块大小匹配，否则会看到点之间有缝；
-- 想回到原来的 5cm 全量点云：`publish_voxel_size: 0.0` 且 `publish_surface_only: false`。
+- 新话题的块内只要有一个被占的 5cm 格子，就输出一个点，因此薄墙不会漏；
+- 前端订阅 **`/grid_map/occupancy_inflate_downsampled`**，点大小应设为 **0.10m**，与块大小匹配，否则会看到点之间有缝；
+- 想让新话题也发 5cm 全量点云：`publish_voxel_size: 0.0` 且 `publish_surface_only: false`；原话题始终不受影响。
 
 ## 测试
 

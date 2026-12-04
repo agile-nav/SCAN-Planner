@@ -281,21 +281,19 @@ void GridMap::initMap(rclcpp::Node *node)
   // 50ms 定时器：融合传感器数据、更新地图
   occ_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::updateOccupancyCallback, this));
-  // 50ms 定时器：只发 bbox / TF，保持 RViz 的坐标系与地图框流畅。
+  // 50ms 定时器：保持原有可视化行为：占据/膨胀/bbox/TF/深度点云。
   vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::visCallback, this));
-  // 地图点云单独按 publish_rate 发布：降采样后通常 5~10Hz 已足够，
-  //   同时避免占用 20Hz 的 bbox/TF 时间片。
+  // 新话题：降采样后的膨胀点云，单独按 publish_rate 发布。
   cloud_timer_ = node_->create_wall_timer(std::chrono::milliseconds(publish_period_ms),
-                                          [this]() {
-                                            publishMap();
-                                            publishMapInflate(true);
-                                            publishDepthCloud();
-                                          });
+                                          [this]() { publishInflateDownsampled(); });
 
   // 发布器：占据点云、膨胀点云、地图盒子
   map_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy", rclcpp::SensorDataQoS());
   map_inf_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy_inflate", rclcpp::SensorDataQoS());
+  // 降采样膨胀点云（新话题）；原 /grid_map/occupancy_inflate 继续发全分辨率。
+  map_inf_downsampled_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
+      "grid_map/occupancy_inflate_downsampled", rclcpp::SensorDataQoS());
   sliding_map_bbox_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("grid_map/sliding_map_bbox", 10);
 
   // 发布器：未知区域点云、深度投影点云、传感器外参位姿
@@ -1014,12 +1012,15 @@ Eigen::Vector3d GridMap::closetPointInMap(const Eigen::Vector3d &pt, const Eigen
   return ray_pos + (min_t - 1e-3) * diff;
 }
 
-// 每 50ms 发布地图盒子 / 坐标系。
-//   点云改由 cloud_timer_ 按 publish_rate 单独发布，避免降采样后仍占 20Hz 时间片。
+// 每 50ms 把当前地图内容发布出去（给 RViz 显示）：
+// 占据点云、膨胀点云、地图盒子、深度投影点。没人订阅时会自动跳过。
 void GridMap::visCallback()
 {
+  publishMap();
+  publishMapInflate(true);
   publishSlidingMapFrame();
   publishSlidingMapBBox();
+  publishDepthCloud();
 }
 
 // 每 50ms 触发一次的地图更新入口：
@@ -1398,22 +1399,67 @@ void GridMap::publishPointCloud(const vector<Eigen::Vector3d> &points,
   pub->publish(cloud_msg);
 }
 
-// 把“判定为障碍 / 膨胀”的格子导出成显示点云。
-//   降采样、质心、外皮、高度过滤都在 collectVoxelizedCloud() 里完成；
-//   本函数只负责选择缓冲区和发布器。
+// 把“判定为障碍”的格子导出成点云，发布到 grid_map/occupancy 供 RViz 显示。
 void GridMap::publishMap()
 {
-  publishOccupancyCloud(false);
+  // 没有订阅者就不做（省算力）
+  if (map_pub_->get_subscription_count() == 0)
+    return;
+
+  vector<Eigen::Vector3d> points;
+  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
+  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
+
+  for (int x = min_cut(0); x <= max_cut(0); ++x)
+    for (int y = min_cut(1); y <= max_cut(1); ++y)
+      for (int z = min_cut(2); z <= max_cut(2); ++z)
+      {
+        if (md_.occupancy_buffer_[toAddress(x, y, z)] < mp_.min_occupancy_log_)
+          continue;
+
+        Eigen::Vector3d pos;
+        indexToPos(Eigen::Vector3i(x, y, z), pos);
+        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
+          continue;
+        points.push_back(pos);
+      }
+
+  publishPointCloud(points, map_pub_);
 }
 
 void GridMap::publishMapInflate(bool /*all_info*/)
 {
-  publishOccupancyCloud(true);
+  // 没有订阅者就跳过
+  if (map_inf_pub_->get_subscription_count() == 0)
+    return;
+
+  vector<Eigen::Vector3d> points;
+  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
+  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
+
+  const std::vector<char> &inflate_buffer = md_.occupancy_buffer_inflate_;
+  for (int x = min_cut(0); x <= max_cut(0); ++x)
+    for (int y = min_cut(1); y <= max_cut(1); ++y)
+      for (int z = min_cut(2); z <= max_cut(2); ++z)
+      {
+        if (inflate_buffer[toAddress(x, y, z)] == 0)
+          continue;
+
+        Eigen::Vector3d pos;
+        indexToPos(Eigen::Vector3i(x, y, z), pos);
+        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
+          continue;
+
+        points.push_back(pos);
+      }
+
+  publishPointCloud(points, map_inf_pub_);
 }
 
-void GridMap::publishOccupancyCloud(bool inflated)
+// 只把膨胀层降采样后发布到新话题；原 /grid_map/occupancy_inflate 保持全分辨率。
+void GridMap::publishInflateDownsampled()
 {
-  auto pub = inflated ? map_inf_pub_ : map_pub_;
+  auto pub = map_inf_downsampled_pub_;
   if (!pub || pub->get_subscription_count() == 0)
     return;
 
@@ -1421,10 +1467,8 @@ void GridMap::publishOccupancyCloud(bool inflated)
                                  ? md_.ray_pos_(2) + mp_.vis_height_
                                  : std::numeric_limits<double>::infinity();
 
-  auto occupied = [this, inflated](int x, int y, int z) {
-    const int addr = toAddress(x, y, z);
-    return inflated ? (md_.occupancy_buffer_inflate_[addr] != 0)
-                    : (md_.occupancy_buffer_[addr] >= mp_.min_occupancy_log_);
+  auto occupied = [this](int x, int y, int z) {
+    return md_.occupancy_buffer_inflate_[toAddress(x, y, z)] != 0;
   };
 
   const std::vector<Eigen::Vector3d> points =
