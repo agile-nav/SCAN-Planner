@@ -109,6 +109,36 @@ void GridMap::initMap(rclcpp::Node *node)
   // 可视化高度（超过它的障碍不显示）、是否打印耗时
   load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
   load_parameter(node_, "grid_map.show_occ_time", mp_.show_occ_time_, false);
+  // 发布给 RViz / 外部前端的显示降采样。只影响两个地图点云话题，
+  //   不改变 resolution / 膨胀层 / A* / 碰撞检测。
+  load_parameter(node_, "grid_map.publish_voxel_size", mp_.publish_voxel_size_, 0.0);
+  if (!std::isfinite(mp_.publish_voxel_size_) || mp_.publish_voxel_size_ < 0.0)
+  {
+    RCLCPP_WARN(logger_,
+                "[GridMap] grid_map.publish_voxel_size=%.3f is invalid; disabling downsample",
+                mp_.publish_voxel_size_);
+    mp_.publish_voxel_size_ = 0.0;
+  }
+  load_parameter(node_, "grid_map.publish_surface_only", mp_.publish_surface_only_, false);
+  load_parameter(node_, "grid_map.publish_rate", mp_.publish_rate_, 20.0);
+  if (!std::isfinite(mp_.publish_rate_) || mp_.publish_rate_ <= 0.0)
+  {
+    RCLCPP_WARN(logger_,
+                "[GridMap] grid_map.publish_rate=%.3f is invalid; falling back to 20Hz",
+                mp_.publish_rate_);
+    mp_.publish_rate_ = 20.0;
+  }
+  const double publish_rate_hz = std::clamp(mp_.publish_rate_, 1.0, 50.0);
+  const int publish_period_ms =
+      std::max(1, static_cast<int>(std::lround(1000.0 / publish_rate_hz)));
+  const int publish_stride =
+      scan_planner::publishVoxelStride(mp_.resolution_, mp_.publish_voxel_size_);
+  RCLCPP_INFO(logger_,
+              "[GridMap] publish cloud: requested_voxel=%.2fm stride=%d actual_voxel=%.2fm "
+              "surface_only=%d rate=%.1fHz",
+              mp_.publish_voxel_size_, publish_stride,
+              publish_stride * mp_.resolution_, static_cast<int>(mp_.publish_surface_only_),
+              publish_rate_hz);
 
   // 坐标框架名、滑动地图框架名、地面高度
   load_parameter(node_, "grid_map.frame_id", mp_.frame_id_, string("world"));
@@ -251,9 +281,17 @@ void GridMap::initMap(rclcpp::Node *node)
   // 50ms 定时器：融合传感器数据、更新地图
   occ_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::updateOccupancyCallback, this));
-  // 50ms 定时器：把地图内容发出去给 RViz 显示
+  // 50ms 定时器：只发 bbox / TF，保持 RViz 的坐标系与地图框流畅。
   vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::visCallback, this));
+  // 地图点云单独按 publish_rate 发布：降采样后通常 5~10Hz 已足够，
+  //   同时避免占用 20Hz 的 bbox/TF 时间片。
+  cloud_timer_ = node_->create_wall_timer(std::chrono::milliseconds(publish_period_ms),
+                                          [this]() {
+                                            publishMap();
+                                            publishMapInflate(true);
+                                            publishDepthCloud();
+                                          });
 
   // 发布器：占据点云、膨胀点云、地图盒子
   map_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy", rclcpp::SensorDataQoS());
@@ -976,18 +1014,12 @@ Eigen::Vector3d GridMap::closetPointInMap(const Eigen::Vector3d &pt, const Eigen
   return ray_pos + (min_t - 1e-3) * diff;
 }
 
-// 每 50ms 把当前地图内容发布出去（给 RViz 显示）：
-// 占据点云、膨胀点云、地图盒子、深度投影点。没人订阅时会自动跳过。
+// 每 50ms 发布地图盒子 / 坐标系。
+//   点云改由 cloud_timer_ 按 publish_rate 单独发布，避免降采样后仍占 20Hz 时间片。
 void GridMap::visCallback()
 {
-
-  // 依次发布：占据点云、膨胀点云、地图坐标系、地图盒子、深度投影点
-  publishMap();
-  // 每个发布函数内部都会先看有没有人订阅，没人订阅就跳过
-  publishMapInflate(true);
   publishSlidingMapFrame();
   publishSlidingMapBBox();
-  publishDepthCloud();
 }
 
 // 每 50ms 触发一次的地图更新入口：
@@ -1366,74 +1398,41 @@ void GridMap::publishPointCloud(const vector<Eigen::Vector3d> &points,
   pub->publish(cloud_msg);
 }
 
-// 把“判定为障碍”的格子导出成点云，发布到 grid_map/occupancy 供 RViz 显示。
+// 把“判定为障碍 / 膨胀”的格子导出成显示点云。
+//   降采样、质心、外皮、高度过滤都在 collectVoxelizedCloud() 里完成；
+//   本函数只负责选择缓冲区和发布器。
 void GridMap::publishMap()
 {
-
-  // 没有订阅者就不做（省算力）
-  if (map_pub_->get_subscription_count() == 0)
-    return;
-
-  vector<Eigen::Vector3d> points;
-
-  // 要遍历整张地图的格子范围
-  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
-  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
-
-  // 三层循环扫过所有格子
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
-      {
-        // 概率没到门槛（不是障碍）→ 跳过
-        if (md_.occupancy_buffer_[toAddress(x, y, z)] < mp_.min_occupancy_log_)
-          continue;
-
-        Eigen::Vector3d pos;
-        indexToPos(Eigen::Vector3i(x, y, z), pos);
-        // 比传感器高出太多（比如天花板）→ 不显示，避免挡住视线
-        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
-          continue;
-        points.push_back(pos);
-      }
-
-  // 打包成点云消息并发布
-  publishPointCloud(points, map_pub_);
+  publishOccupancyCloud(false);
 }
 
 void GridMap::publishMapInflate(bool /*all_info*/)
 {
+  publishOccupancyCloud(true);
+}
 
-  // 没有订阅者就跳过
-  if (map_inf_pub_->get_subscription_count() == 0)
+void GridMap::publishOccupancyCloud(bool inflated)
+{
+  auto pub = inflated ? map_inf_pub_ : map_pub_;
+  if (!pub || pub->get_subscription_count() == 0)
     return;
 
-  vector<Eigen::Vector3d> points;
+  const double max_point_z = md_.has_ray_pose_
+                                 ? md_.ray_pos_(2) + mp_.vis_height_
+                                 : std::numeric_limits<double>::infinity();
 
-  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
-  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
+  auto occupied = [this, inflated](int x, int y, int z) {
+    const int addr = toAddress(x, y, z);
+    return inflated ? (md_.occupancy_buffer_inflate_[addr] != 0)
+                    : (md_.occupancy_buffer_[addr] >= mp_.min_occupancy_log_);
+  };
 
-  // 这次导出的依据是“膨胀后的障碍标志”
-  const std::vector<char> &inflate_buffer = md_.occupancy_buffer_inflate_;
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
-      {
-        // 没有被膨胀覆盖 → 跳过
-        if (inflate_buffer[toAddress(x, y, z)] == 0)
-          continue;
-
-        Eigen::Vector3d pos;
-        indexToPos(Eigen::Vector3i(x, y, z), pos);
-        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
-          continue;
-
-        points.push_back(pos);
-      }
-
-  publishPointCloud(points, map_inf_pub_);
-
-  // ROS_INFO("pub map");
+  const std::vector<Eigen::Vector3d> points =
+      scan_planner::collectVoxelizedCloud(
+          mp_.map_bound_min_idx_, mp_.map_bound_max_idx_,
+          mp_.resolution_, mp_.publish_voxel_size_, mp_.publish_surface_only_,
+          max_point_z, occupied, publish_block_grid_);
+  publishPointCloud(points, pub);
 }
 
 void GridMap::publishSlidingMapFrame()
