@@ -128,6 +128,23 @@ common.yaml → config/robots/<机型>.yaml → 命令行/launch 覆盖
 
 自定义消息：`scan_planner_msgs/msg/Bspline`、`scan_planner_msgs/msg/DataDisp`。核心输出话题：`planning/bspline`、`planning/data_display`、`planning/speed_limit`、`local_path`、`/local_planner/status`、`/local_planner/diagnostics`。
 
+### 地图可视化点云降采样
+
+`/grid_map/occupancy` 与 `/grid_map/occupancy_inflate` 只用于 RViz / 外部前端显示；规划器的碰撞检测直接读内存中的膨胀层，不订阅这两个话题。因此可以只对发布链路降采样，不影响规划精度。
+
+默认配置（`src/planner/plan_manage/config/common.yaml`）：
+
+```yaml
+grid_map.publish_voxel_size: 0.10   # 每 10cm 大块发一个质心点
+grid_map.publish_surface_only: true # 只发外皮，去掉内部点
+grid_map.publish_rate: 10.0         # 地图点云 10Hz；bbox/TF 仍 20Hz
+```
+
+- 地图分辨率仍然是 5cm，A*、碰撞检测、膨胀层都不变；
+- 块内只要有一个被占的 5cm 格子，就输出一个点，因此薄墙不会漏；
+- 前端点大小应设为 **0.10m**，与块大小匹配，否则会看到点之间有缝；
+- 想回到原来的 5cm 全量点云：`publish_voxel_size: 0.0` 且 `publish_surface_only: false`。
+
 ## 测试
 
 ```bash

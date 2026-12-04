@@ -254,6 +254,19 @@ scan_planner_node:
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
+    # ---- 地图可视化点云降采样（只影响 RViz / 外部前端，不影响规划） ----
+    # /grid_map/occupancy 与 /grid_map/occupancy_inflate 是显示话题；
+    # 规划器直接读内存中的 5cm 膨胀层做碰撞检测，不订阅这两个话题。
+    # publish_voxel_size：0=关闭降采样；0.10=每 10cm 大块只发一个质心点。
+    #   块内只要有一个被占的 5cm 格子，就发一个点；不会漏掉薄墙。
+    grid_map.publish_voxel_size: 0.10
+    # 只发外皮：六个邻居都被占的内部格不输出。显示轮廓不变，点数更少。
+    grid_map.publish_surface_only: true
+    # 地图点云单独按此频率发布；bbox/TF 仍保持 20Hz。
+    grid_map.publish_rate: 10.0
+    # 前端显示时把点大小设为 0.10m，才能和降采样块大小匹配；
+    # 想回到原来的 5cm 全量点云，把上面两项改成 0.0 / false。
+
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
     manager.max_vel: 1.0
     # 物理限制：最大加速度(米/秒²)
