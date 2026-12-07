@@ -16,12 +16,14 @@
 #include "plan_env/grid_map.h"
 #include "plan_env/depth_projection_utils.h"
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 #include <stdexcept>
 #include <Eigen/Geometry>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 
 namespace
 {
@@ -643,11 +645,13 @@ void GridMap::projectDepthImage()
   // 清空投影点计数（下面重新填）
   md_.proj_points_cnt = 0;
 
-  uint16_t *row_ptr;
-  // int cols = current_img_.cols, rows = current_img_.rows;
-  // 深度图的宽和高
-  int cols = md_.depth_image_.cols;
-  int rows = md_.depth_image_.rows;
+  const uint16_t *row_ptr = nullptr;
+  // 深度图的宽和高（解码时已去掉行填充，按 cols 紧凑排列）
+  const int cols = md_.depth_cols_;
+  const int rows = md_.depth_rows_;
+  if (cols <= 0 || rows <= 0 ||
+      md_.depth_buffer_.size() < static_cast<std::size_t>(cols) * static_cast<std::size_t>(rows))
+    return;
 
   double depth;
 
@@ -678,8 +682,8 @@ void GridMap::projectDepthImage()
   // 逐行扫描（跳过图像边缘的几行）
   for (int v = mp_.depth_filter_margin_; v < rows - mp_.depth_filter_margin_; v += mp_.skip_pixel_)
   {
-    // 直接取这一行的裸指针，比逐个元素访问快
-    row_ptr = md_.depth_image_.ptr<uint16_t>(v) + mp_.depth_filter_margin_;
+    // 直接取这一行的裸指针，比逐个元素访问快（紧凑缓冲：第 v 行从 v*cols 开始）
+    row_ptr = md_.depth_buffer_.data() + static_cast<std::size_t>(v) * cols + mp_.depth_filter_margin_;
 
     // 逐列扫描（每隔 skip_pixel 个像素取一个，加快速度）
     for (int u = mp_.depth_filter_margin_; u < cols - mp_.depth_filter_margin_; u += mp_.skip_pixel_)
@@ -1046,18 +1050,23 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &i
                          img->encoding.c_str());
     return;
   }
-  cv_bridge::CvImagePtr cv_ptr;
-  cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
-
-  // 32 位浮点深度 → 统一转成 16 位整数格式
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
+  // 解码成"16UC1 原始单位"的紧凑缓冲（等价于原来的 cv_bridge + convertTo）。
+  //   32FC1 会按 k_depth_scaling_factor_ 换算成整数单位；行填充在这里被去掉，
+  //   下游 projectDepthImage 直接按 cols 索引，不需要再关心 step。
+  std::vector<uint16_t> decoded;
+  if (!scan_planner::decodeDepthImage(img->encoding, img->data.data(), img->data.size(),
+                                      img->width, img->height, img->step,
+                                      mp_.k_depth_scaling_factor_, decoded))
   {
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, mp_.k_depth_scaling_factor_);
+    RCLCPP_WARN_THROTTLE(logger_, *node_->get_clock(), 2000,
+                         "[GridMap] malformed depth image (%ux%u step=%u enc=%s); ignoring frame",
+                         img->width, img->height, img->step, img->encoding.c_str());
+    return;
   }
   // 存下深度图，等定时器触发时再统一处理
-  cv_ptr->image.copyTo(md_.depth_image_);
-
-  // std::cout << "depth: " << md_.depth_image_.cols << ", " << md_.depth_image_.rows << std::endl;
+  md_.depth_buffer_ = std::move(decoded);
+  md_.depth_cols_ = static_cast<int>(img->width);
+  md_.depth_rows_ = static_cast<int>(img->height);
 
   /* get pose */
   // 从位姿消息里取出姿态（四元数）
@@ -1208,16 +1217,51 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
     return;
   }
 
-  // 把 ROS 点云消息转成 PCL 点云
-  pcl::PointCloud<pcl::PointXYZ> latest_cloud;
-  pcl::fromROSMsg(*img, latest_cloud);
-
   // 标记“收到过点云”
   md_.has_cloud_ = true;
 
   // 空点云 → 什么都不做
-  if (latest_cloud.points.size() == 0)
+  if (img->width == 0 || img->height == 0 || img->data.empty())
     return;
+
+  // 直接按 PointCloud2 的字段布局读 x/y/z（替代原来的 pcl::fromROSMsg）。
+  //   只接受 float32 —— 与 pcl::PointXYZ 的口径一致；字段缺失/类型不符时整帧丢弃，
+  //   避免按错误偏移解引用内存。ROS 2 的点云按小端存放，大端消息直接拒绝。
+  if (img->is_bigendian)
+  {
+    RCLCPP_WARN_THROTTLE(logger_, *node_->get_clock(), 5000,
+                         "[GridMap] big-endian point cloud is not supported; ignoring frame");
+    return;
+  }
+  auto float_field_offset = [&img](const char *name, uint32_t &offset) {
+    for (const auto &field : img->fields)
+    {
+      if (field.name != name)
+        continue;
+      if (field.datatype != sensor_msgs::msg::PointField::FLOAT32)
+        return false;
+      offset = field.offset;
+      return true;
+    }
+    return false;
+  };
+  uint32_t off_x = 0, off_y = 0, off_z = 0;
+  if (!float_field_offset("x", off_x) || !float_field_offset("y", off_y) ||
+      !float_field_offset("z", off_z))
+  {
+    RCLCPP_WARN_THROTTLE(logger_, *node_->get_clock(), 5000,
+                         "[GridMap] cloud has no float32 x/y/z fields; ignoring frame");
+    return;
+  }
+  const std::size_t points_num = static_cast<std::size_t>(img->width) * img->height;
+  if (img->point_step < off_x + 4 || img->point_step < off_y + 4 ||
+      img->point_step < off_z + 4 || img->data.size() < points_num * img->point_step)
+  {
+    RCLCPP_WARN_THROTTLE(logger_, *node_->get_clock(), 5000,
+                         "[GridMap] malformed point cloud (step=%u size=%zu points=%zu); ignoring frame",
+                         img->point_step, img->data.size(), points_num);
+    return;
+  }
 
   // 传感器姿态的旋转矩阵（用来把点转到世界系）
   const Eigen::Matrix3d sensor_r = md_.ray_q_.toRotationMatrix();
@@ -1233,25 +1277,28 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   md_.proj_points_cnt = 0;
 
   // 逐个点处理
-  for (size_t i = 0; i < latest_cloud.points.size(); ++i)
+  for (std::size_t i = 0; i < points_num; ++i)
   {
-    const pcl::PointXYZ &pt = latest_cloud.points[i];
+    const uint8_t *base = img->data.data() + i * img->point_step;
+    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+    std::memcpy(&fx, base + off_x, sizeof(float));
+    std::memcpy(&fy, base + off_y, sizeof(float));
+    std::memcpy(&fz, base + off_z, sizeof(float));
     // 跳过无效点（NaN/Inf）
-    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz))
       continue;
 
     // 把点统一到世界坐标系
     Eigen::Vector3d pt_world;
-    // 如果点云本身就是世界系（仿真模式），直接用
+    // 点云本身已是世界系（如 LIO 输出的 *_world 点云）→ 直接用
     if (mp_.cloud_is_world_)
     {
-      pt_world = Eigen::Vector3d(pt.x, pt.y, pt.z);
+      pt_world = Eigen::Vector3d(fx, fy, fz);
     }
     else
     {
-      // 否则（真机）用传感器位姿把它旋转平移到世界系
-      const Eigen::Vector3d pt_sensor(pt.x, pt.y, pt.z);
-      pt_world = sensor_r * pt_sensor + ray_pos;
+      // 否则（传感器系点云）用传感器位姿把它旋转平移到世界系
+      pt_world = sensor_r * Eigen::Vector3d(fx, fy, fz) + ray_pos;
     }
     // 这个点离传感器多远
     const Eigen::Vector3d devi = pt_world - ray_pos;
@@ -1286,6 +1333,39 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   md_.occ_need_update_ = true;
 }
 
+// 把一组世界系点以 xyz（float32）点云发出去。
+//   这是 pcl::toROSMsg 的等价替代：只做序列化，不含任何算法，因此不需要 PCL。
+//   发布器类型固定为 PointCloud2；订阅者（RViz / record_raw_bag）看到的消息格式
+//   与原来一致（x/y/z 三个 float32 字段，point_step=12）。
+void GridMap::publishPointCloud(const vector<Eigen::Vector3d> &points,
+                                const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pub)
+{
+  if (!pub)
+    return;
+
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+  sensor_msgs::PointCloud2Modifier modifier(cloud_msg);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  modifier.resize(points.size());
+
+  sensor_msgs::PointCloud2Iterator<float> iter_x(cloud_msg, "x");
+  sensor_msgs::PointCloud2Iterator<float> iter_y(cloud_msg, "y");
+  sensor_msgs::PointCloud2Iterator<float> iter_z(cloud_msg, "z");
+  for (const auto &p : points)
+  {
+    *iter_x = static_cast<float>(p.x());
+    *iter_y = static_cast<float>(p.y());
+    *iter_z = static_cast<float>(p.z());
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
+  }
+
+  cloud_msg.header.frame_id = mp_.frame_id_;
+  cloud_msg.header.stamp = node_->now();
+  pub->publish(cloud_msg);
+}
+
 // 把“判定为障碍”的格子导出成点云，发布到 grid_map/occupancy 供 RViz 显示。
 void GridMap::publishMap()
 {
@@ -1294,8 +1374,7 @@ void GridMap::publishMap()
   if (map_pub_->get_subscription_count() == 0)
     return;
 
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
+  vector<Eigen::Vector3d> points;
 
   // 要遍历整张地图的格子范围
   Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
@@ -1315,22 +1394,11 @@ void GridMap::publishMap()
         // 比传感器高出太多（比如天花板）→ 不显示，避免挡住视线
         if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
           continue;
-        pt.x = pos(0);
-        pt.y = pos(1);
-        pt.z = pos(2);
-        cloud.push_back(pt);
+        points.push_back(pos);
       }
 
   // 打包成点云消息并发布
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = mp_.frame_id_;
-  sensor_msgs::msg::PointCloud2 cloud_msg;
-
-  pcl::toROSMsg(cloud, cloud_msg);
-  cloud_msg.header.stamp = node_->now();
-  map_pub_->publish(cloud_msg);
+  publishPointCloud(points, map_pub_);
 }
 
 void GridMap::publishMapInflate(bool /*all_info*/)
@@ -1340,8 +1408,7 @@ void GridMap::publishMapInflate(bool /*all_info*/)
   if (map_inf_pub_->get_subscription_count() == 0)
     return;
 
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
+  vector<Eigen::Vector3d> points;
 
   Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
   Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
@@ -1361,21 +1428,10 @@ void GridMap::publishMapInflate(bool /*all_info*/)
         if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
           continue;
 
-        pt.x = pos(0);
-        pt.y = pos(1);
-        pt.z = pos(2);
-        cloud.push_back(pt);
+        points.push_back(pos);
       }
 
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = mp_.frame_id_;
-  sensor_msgs::msg::PointCloud2 cloud_msg;
-
-  pcl::toROSMsg(cloud, cloud_msg);
-  cloud_msg.header.stamp = node_->now();
-  map_inf_pub_->publish(cloud_msg);
+  publishPointCloud(points, map_inf_pub_);
 
   // ROS_INFO("pub map");
 }
@@ -1463,8 +1519,7 @@ void GridMap::publishSlidingMapBBox()
 
 void GridMap::publishUnknown()
 {
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
+  vector<Eigen::Vector3d> points;
 
   // 只遍历“本次更新过的范围”（比扫整张图快得多）
   Eigen::Vector3i min_cut = md_.local_bound_min_;
@@ -1486,23 +1541,12 @@ void GridMap::publishUnknown()
           if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
             continue;
 
-          pt.x = pos(0);
-          pt.y = pos(1);
-          pt.z = pos(2);
-          cloud.push_back(pt);
+          points.push_back(pos);
         }
       }
 
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = mp_.frame_id_;
-
-  sensor_msgs::msg::PointCloud2 cloud_msg;
-  pcl::toROSMsg(cloud, cloud_msg);
-  cloud_msg.header.stamp = node_->now();
   // 发布未知区域点云
-  unknown_pub_->publish(cloud_msg);
+  publishPointCloud(points, unknown_pub_);
 }
 
 // 下面三个是一句话的小查询接口：有没有位姿 / 有没有深度观测 / 地图原点在哪
@@ -1534,25 +1578,11 @@ void GridMap::publishDepthCloud()
   if (md_.proj_points_cnt == 0)
     return;
 
-  pcl::PointCloud<pcl::PointXYZ> cloud;
-  pcl::PointXYZ pt;
-
-  // 把投影点逐个搬进 PCL 点云
+  // 把投影点逐个搬进待发布点集（只取前 proj_points_cnt 个有效点）
+  vector<Eigen::Vector3d> points;
+  points.reserve(static_cast<std::size_t>(md_.proj_points_cnt));
   for (int i = 0; i < md_.proj_points_cnt; ++i)
-  {
-    pt.x = md_.proj_points_[i](0);
-    pt.y = md_.proj_points_[i](1);
-    pt.z = md_.proj_points_[i](2);
-    cloud.push_back(pt);
-  }
+    points.push_back(md_.proj_points_[i]);
 
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = mp_.frame_id_;
-
-  sensor_msgs::msg::PointCloud2 cloud_msg;
-  pcl::toROSMsg(cloud, cloud_msg);
-  cloud_msg.header.stamp = node_->now();
-  depth_cloud_pub_->publish(cloud_msg);
+  publishPointCloud(points, depth_cloud_pub_);
 }

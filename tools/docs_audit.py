@@ -6,7 +6,8 @@
 #   1. 旧文件名 / 旧节点名 / 旧说法是否还出现在用户文档里；
 #   2. Markdown 本地链接指向的文件是否存在；
 #   3. 文档表格里不应出现“精确行数”（极易过期）；
-#   4. 关键文档是否仍覆盖日志工具 / 真机录制 / CI。
+#   4. 关键文档是否仍覆盖日志工具 / 真机录制 / CI；
+#   5. 依赖声明是否与各包 package.xml 一致（见 DEPENDENCY_CLAIMS）。
 #
 # 用法：python3 tools/docs_audit.py
 # ============================================================================
@@ -37,6 +38,38 @@ BANNED = [
 ]
 
 WHITELIST_LINE = ("已移除", "原 planner.yaml", "原 controllers.yaml", "原 simulator.yaml")
+
+# ---------------------------------------------------------------------------
+# 依赖声明 ↔ package.xml 一致性
+#
+#   背景：README 曾写"本分支不再需要 PCL / OpenCV / OpenGL / GLFW / GLEW /
+#   Gazebo 依赖"，而当时 plan_env 仍声明 libpcl-all-dev / libopencv-dev /
+#   cv_bridge —— 照文档装依赖会直接踩坑。文档与构建文件是两处独立真相，
+#   只靠人记必然漂移，所以在这里把两者绑在一起检查：
+#     · 文档说"不依赖 / 不需要 / 已移除 X" → 任何 package.xml 都不得声明 X；
+#     · 文档说"仍依赖 / 仍使用 X"         → 必须真有包声明它。
+#   新增/移除依赖时，这一条会立刻把过期文案顶出来。
+# ---------------------------------------------------------------------------
+DEPENDENCY_CLAIMS = [
+    ("PCL",
+     re.compile(r"(?:不依赖|不需要|已移除)[^\n]*\bPCL\b"),
+     {"libpcl-all-dev", "pcl_conversions", "pcl_common", "pcl-dev"}, False),
+    ("OpenCV",
+     re.compile(r"(?:不依赖|不需要|已移除)[^\n]*\bOpenCV\b"),
+     {"libopencv-dev", "cv_bridge", "opencv"}, False),
+    ("Gazebo",
+     re.compile(r"(?:不依赖|不需要|已移除)[^\n]*\bGazebo\b"),
+     {"gazebo_ros", "gazebo_ros_pkgs", "gazebo"}, False),
+    ("GLFW",
+     re.compile(r"(?:不依赖|不需要|已移除)[^\n]*\bGLFW\b"),
+     {"libglfw3-dev", "glfw"}, False),
+    ("PCL",
+     re.compile(r"仍(?:依赖|使用)[^\n]*\bPCL\b"),
+     {"libpcl-all-dev", "pcl_conversions", "pcl_common", "pcl-dev"}, True),
+    ("OpenCV",
+     re.compile(r"仍(?:依赖|使用)[^\n]*\bOpenCV\b"),
+     {"libopencv-dev", "cv_bridge", "opencv"}, True),
+]
 
 
 def iter_lines():
@@ -124,12 +157,55 @@ def audit_required_mentions():
     return errors
 
 
+def declared_dependencies():
+    """收集 src 下所有 package.xml 声明的依赖名。
+
+    四种标签都算：depend / build_depend / exec_depend / test_depend。
+    """
+    declared = set()
+    tag = re.compile(r"<([A-Za-z_]*depend)>\s*([^<]+?)\s*</\1>")
+    for path in glob.glob(os.path.join(ROOT, "src", "**", "package.xml"), recursive=True):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for _tag, name in tag.findall(text):
+            declared.add(name.strip())
+    return declared
+
+
+def audit_dependency_claims():
+    """文档里的依赖声明必须与 package.xml 实际声明一致。
+
+    这是对"README 说不需要 PCL、plan_env 却依赖 libpcl-all-dev"这类
+    文档-构建漂移的兜底：改文案或改 package.xml，任何一侧都会让这里报错。
+    """
+    errors = []
+    declared = declared_dependencies()
+    for name, pattern, deps, expected_present in DEPENDENCY_CLAIMS:
+        present = sorted(deps & declared)
+        for path, line_no, line in iter_lines():
+            if not pattern.search(line):
+                continue
+            rel = os.path.relpath(path, ROOT)
+            if expected_present and not present:
+                errors.append(
+                    f"{rel}:{line_no}: 文档称仍在使用 {name}，但没有任何 package.xml 声明它")
+            elif not expected_present and present:
+                errors.append(
+                    f"{rel}:{line_no}: 文档称不需要/已移除 {name}，"
+                    f"但 package.xml 仍声明: {', '.join(present)}")
+    return errors
+
+
 def main():
     errors = []
     errors += audit_banned_text()
     errors += audit_local_links()
     errors += audit_no_exact_line_counts()
     errors += audit_required_mentions()
+    errors += audit_dependency_claims()
     if errors:
         print("文档审计失败：")
         for error in errors:
