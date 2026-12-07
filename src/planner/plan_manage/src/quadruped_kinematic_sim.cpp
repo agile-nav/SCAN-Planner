@@ -18,6 +18,10 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
@@ -55,6 +59,19 @@ public:
     publish_tf_ = declare_parameter<bool>("publish_tf", false);
     frame_id_ = declare_parameter<std::string>("frame_id", "world");
     child_frame_id_ = declare_parameter<std::string>("child_frame_id", "base");
+    // 测试专用：让假机器人高度跟随 PCD 地面（仅仿真使用）
+    use_pcd_terrain_ = declare_parameter<bool>("use_pcd_terrain", false);
+    pcd_terrain_file_ = declare_parameter<std::string>("pcd_terrain_file", "");
+    terrain_resolution_ = declare_parameter<double>("terrain_resolution", 0.05);
+    terrain_radius_ = declare_parameter<double>("terrain_radius", 0.10);
+    terrain_max_rate_ = declare_parameter<double>("terrain_max_rate", 1.0);
+    if (use_pcd_terrain_)
+    {
+      if (!loadTerrainPcd(pcd_terrain_file_))
+        throw std::runtime_error("failed to load terrain PCD: " + pcd_terrain_file_);
+      const double g0 = groundAt(x_, y_);
+      terrain_offset_ = z_ - (std::isfinite(g0) ? g0 : 0.0);
+    }
 
     // 用于广播 world→base 的坐标变换
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
@@ -182,8 +199,74 @@ private:
     y_ += vy_world_ * dt;
     // 更新朝向并规整到 [-π, π]
     yaw_ = normalizeAngle(yaw_ + wz * dt);
+    if (use_pcd_terrain_)
+    {
+      const double g = groundAt(x_, y_);
+      if (std::isfinite(g))
+      {
+        const double target_z = g + terrain_offset_;
+        const double max_dz = terrain_max_rate_ * dt;
+        z_ += std::clamp(target_z - z_, -max_dz, max_dz);
+      }
+    }
     // 发布新的里程计
     publishOdom(current_time);
+  }
+
+  // ---------- 测试专用地形高度 ----------
+  bool loadTerrainPcd(const std::string &file)
+  {
+    std::ifstream in(file);
+    if (!in) return false;
+    std::string line;
+    bool ascii = false;
+    while (std::getline(in, line))
+    {
+      if (line.rfind("DATA ", 0) == 0)
+      {
+        ascii = line.find("ascii") != std::string::npos;
+        break;
+      }
+    }
+    if (!ascii) return false;
+    long long key = 0;
+    double max_z = std::numeric_limits<double>::lowest();
+    while (std::getline(in, line))
+    {
+      std::istringstream ss(line);
+      double x, y, z;
+      if (!(ss >> x >> y >> z)) continue;
+      const int ix = static_cast<int>(std::floor(x / terrain_resolution_));
+      const int iy = static_cast<int>(std::floor(y / terrain_resolution_));
+      key = (static_cast<long long>(ix) << 32) ^ static_cast<unsigned int>(iy);
+      auto it = terrain_heights_.find(key);
+      if (it == terrain_heights_.end() || z > it->second) terrain_heights_[key] = z;
+      max_z = std::max(max_z, z);
+    }
+    terrain_loaded_ = !terrain_heights_.empty();
+    if (terrain_loaded_)
+      RCLCPP_INFO(get_logger(), "terrain PCD loaded: %s cells=%zu max_z=%.2f",
+                  file.c_str(), terrain_heights_.size(), max_z);
+    return terrain_loaded_;
+  }
+
+  double groundAt(double x, double y) const
+  {
+    if (!terrain_loaded_) return std::numeric_limits<double>::quiet_NaN();
+    const int r = std::max(0, static_cast<int>(std::ceil(terrain_radius_ / terrain_resolution_)));
+    const int cx = static_cast<int>(std::floor(x / terrain_resolution_));
+    const int cy = static_cast<int>(std::floor(y / terrain_resolution_));
+    double best = std::numeric_limits<double>::lowest();
+    for (int dx = -r; dx <= r; ++dx)
+      for (int dy = -r; dy <= r; ++dy)
+      {
+        const long long key = (static_cast<long long>(cx + dx) << 32) ^
+                              static_cast<unsigned int>(cy + dy);
+        auto it = terrain_heights_.find(key);
+        if (it != terrain_heights_.end()) best = std::max(best, it->second);
+      }
+    return best == std::numeric_limits<double>::lowest()
+               ? std::numeric_limits<double>::quiet_NaN() : best;
   }
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -201,6 +284,14 @@ private:
   std::string frame_id_, child_frame_id_;
   rclcpp::Time last_cmd_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_sim_time_{0, 0, RCL_ROS_TIME};
+  bool use_pcd_terrain_{false};
+  bool terrain_loaded_{false};
+  std::string pcd_terrain_file_;
+  double terrain_resolution_{0.05};
+  double terrain_radius_{0.10};
+  double terrain_max_rate_{1.0};
+  double terrain_offset_{0.0};
+  std::unordered_map<long long, double> terrain_heights_;
 };
 }  // namespace scan_planner
 

@@ -104,6 +104,8 @@ def _setup(context):
         initial_position.append(default if value == "" else float(value))
     init_x, init_y, init_z = initial_position
 
+    use_pcd_terrain = LaunchConfiguration("use_pcd_terrain").perform(context) == "true"
+    pcd_terrain_file = LaunchConfiguration("pcd_terrain_file").perform(context)
     common = {"use_sim_time": use_sim_time}
     motion_default = auto_enable
 
@@ -314,6 +316,8 @@ def _setup(context):
                         "init_x": init_x,
                         "init_y": init_y,
                         "init_z": init_z,
+                        "use_pcd_terrain": use_pcd_terrain,
+                        "pcd_terrain_file": pcd_terrain_file,
                         "publish_tf": False,
                     },
                 ],
@@ -398,6 +402,8 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument("log_level", default_value="info"),
             DeclareLaunchArgument("auto_enable", default_value="true"),
+            DeclareLaunchArgument("use_pcd_terrain", default_value="false"),
+            DeclareLaunchArgument("pcd_terrain_file", default_value=""),
             OpaqueFunction(function=_setup),
         ]
     )

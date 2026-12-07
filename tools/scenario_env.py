@@ -15,7 +15,7 @@ import yaml
 # 允许的变量名（白名单）。tsv 模式只输出这些键，避免任何"意外变量"进入 shell。
 ALLOWED_KEYS = {
     "name", "path_file", "navi_mode", "obstacle_number", "use_pcd_map",
-    "pcd_map_file", "timeout", "min_move", "goal_x", "goal_y", "goal_tol",
+    "pcd_map_file", "use_pcd_terrain", "pcd_terrain_file", "init_z", "timeout", "min_move", "goal_x", "goal_y", "goal_tol",
     "goal_settle", "obstacle_bbox", "obstacle_bboxes", "min_clearance",
     "min_yaw_change", "expect_degrade", "goal_to_obstacle", "goal_dist_min",
     "goal_dist_max", "max_degrade_count", "map_size_x", "map_size_y",
@@ -29,6 +29,9 @@ DEFAULTS = {
     "obstacle_number": 0,
     "use_pcd_map": False,
     "pcd_map_file": "",
+    "use_pcd_terrain": False,
+    "pcd_terrain_file": "",
+    "init_z": "",
     "timeout": 45,
     "min_move": 1.0,
     "goal_x": "",
@@ -62,6 +65,9 @@ VARIABLES = {
     "obstacle_number": "OBSTACLE_NUMBER",
     "use_pcd_map": "USE_PCD_MAP",
     "pcd_map_file": "PCD_MAP_FILE",
+    "use_pcd_terrain": "USE_PCD_TERRAIN",
+    "pcd_terrain_file": "PCD_TERRAIN_FILE",
+    "init_z": "INIT_Z",
     "timeout": "TIMEOUT",
     "min_move": "MIN_MOVE",
     "goal_x": "GOAL_X",

@@ -1,0 +1,14 @@
+name: z_external_bump
+path_file: scenarios/z_bump_path.yaml
+navi_mode: 3
+obstacle_number: 0
+use_pcd_map: false
+timeout: 60
+min_move: 3.0
+goal_x: -5.5
+goal_y: 1.0
+goal_tol: 0.6
+goal_settle: 1.0
+map_size_x: 40.0
+map_size_y: 40.0
+map_size_z: 5.0

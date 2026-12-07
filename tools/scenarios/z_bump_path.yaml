@@ -1,0 +1,10 @@
+reference_path_publisher:
+  ros__parameters:
+    frame_id: world
+    publish_delay_sec: 2.0
+    waypoints:
+      [-5.5, 5.5, 0.0,
+       -5.5, 4.5, 0.2,
+       -5.5, 3.5, 0.4,
+       -5.5, 2.5, 0.2,
+       -5.5, 1.0, 0.0]

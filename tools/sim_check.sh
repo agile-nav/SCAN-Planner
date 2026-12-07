@@ -84,6 +84,9 @@ while IFS=$'\t' read -r key value; do
     obstacle_number)     OBSTACLE_NUMBER="${value}" ;;
     use_pcd_map)         USE_PCD_MAP="${value}" ;;
     pcd_map_file)        PCD_MAP_FILE="${value}" ;;
+    use_pcd_terrain)     USE_PCD_TERRAIN="${value}" ;;
+    pcd_terrain_file)    PCD_TERRAIN_FILE="${value}" ;;
+    init_z)              INIT_Z="${value}" ;;
     timeout)             TIMEOUT="${value}" ;;
     min_move)            MIN_MOVE="${value}" ;;
     goal_x)              GOAL_X="${value}" ;;
@@ -183,6 +186,9 @@ for robot in "${ROBOTS[@]}"; do
     use_pcd_map:="${USE_PCD_MAP}"
   )
   [ -n "${PCD_MAP_FILE}" ] && LAUNCH_ARGS+=("pcd_map_file:=${PCD_MAP_FILE}")
+  [ -n "${USE_PCD_TERRAIN}" ] && LAUNCH_ARGS+=("use_pcd_terrain:=${USE_PCD_TERRAIN}")
+  [ -n "${PCD_TERRAIN_FILE}" ] && LAUNCH_ARGS+=("pcd_terrain_file:=${PCD_TERRAIN_FILE}")
+  [ -n "${INIT_Z}" ] && LAUNCH_ARGS+=("init_z:=${INIT_Z}")
   [ -n "${MAP_SIZE_X}" ] && LAUNCH_ARGS+=("map_size_x:=${MAP_SIZE_X}")
   [ -n "${MAP_SIZE_Y}" ] && LAUNCH_ARGS+=("map_size_y:=${MAP_SIZE_Y}")
   [ -n "${MAP_SIZE_Z}" ] && LAUNCH_ARGS+=("map_size_z:=${MAP_SIZE_Z}")
