@@ -18,6 +18,8 @@
 //   4) 其余辅助函数            —— 用到时再查
 // ============================================================================
 #include <plan_manage/scan_replan_fsm.h>
+#include <sstream>
+#include <iomanip>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/reference_frame_utils.h>
 #include <plan_manage/replan_retry.h>
@@ -206,6 +208,25 @@ namespace scan_planner
     // 沿全局轨迹前方采样，超过坡度/高差阈值就降到 stair 速度。
     // 具体算法与参数含义见 plan_manage/terrain_speed_governor.h。
     terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", true);
+    // 新接口：fsm.terrain_speed_mode = 0 AUTO / 1 OFF / 2 FORCE_FLAT / 3 FORCE_STAIR。
+    // 默认 -1 表示未显式配置，此时沿用旧的 terrain_speed_enable 开关。
+    const int terrain_mode_param = load_parameter<int>(node_, "fsm.terrain_speed_mode", -1);
+    if (terrain_mode_param < 0)
+    {
+      terrain_requested_mode_ = terrainModeFromLegacyEnable(terrain_speed_enable_);
+    }
+    else if (!parseTerrainSpeedMode(terrain_mode_param, terrain_requested_mode_))
+    {
+      throw std::runtime_error(
+          "fsm.terrain_speed_mode must be 0(AUTO), 1(OFF), 2(FORCE_FLAT), or 3(FORCE_STAIR)");
+    }
+    terrain_mode_ = terrain_requested_mode_;
+    terrain_reset_on_task_end_ =
+        load_parameter<bool>(node_, "fsm.terrain_speed_reset_on_task_end", false);
+    terrain_key_debounce_ms_ =
+        load_parameter<int>(node_, "fsm.terrain_speed_key_debounce_ms", 200);
+    if (terrain_key_debounce_ms_ < 0)
+      throw std::runtime_error("fsm.terrain_speed_key_debounce_ms must be >= 0");
     terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
     terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
     terrain_acc_flat_ = load_parameter<double>(node_, "fsm.acc_flat", 0.0);
@@ -338,48 +359,24 @@ namespace scan_planner
 
     // 地形速度调节器：speed_flat/acc_flat 允许配 0，表示沿用机型档案里的基准值。
     {
-      TerrainSpeedConfig cfg;
-      cfg.enable = terrain_speed_enable_;
-      cfg.speed_flat = terrain_speed_flat_ > 0.0 ? terrain_speed_flat_
-                                                 : planner_manager_->baseMaxVel();
-      cfg.speed_stair = terrain_speed_stair_;
-      cfg.acc_flat = terrain_acc_flat_ > 0.0 ? terrain_acc_flat_
-                                             : planner_manager_->baseMaxAcc();
-      cfg.acc_stair = terrain_acc_stair_;
-      // 基准值是上限：配置写大了也不能让调节器把规划器放大到超过机型限制。
-      cfg.speed_flat = std::min(cfg.speed_flat, planner_manager_->baseMaxVel());
-      cfg.acc_flat = std::min(cfg.acc_flat, planner_manager_->baseMaxAcc());
-      cfg.stair_enter_slope = terrain_stair_enter_slope_;
-      cfg.stair_exit_slope = terrain_stair_exit_slope_;
-      cfg.stair_enter_step = terrain_stair_enter_step_;
-      cfg.stair_exit_step = terrain_stair_exit_step_;
-      cfg.confirm_time = terrain_stair_confirm_time_;
-      cfg.exit_time = terrain_stair_exit_time_;
-      cfg.slew = terrain_speed_slew_;
-      if (cfg.speed_stair > cfg.speed_flat)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "[terrain] fsm.speed_stair=%.2f > flat=%.2f; clamping stair speed",
-                    cfg.speed_stair, cfg.speed_flat);
-        cfg.speed_stair = cfg.speed_flat;
-      }
-      if (cfg.acc_stair > cfg.acc_flat)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "[terrain] fsm.acc_stair=%.2f > flat=%.2f; clamping stair acc",
-                    cfg.acc_stair, cfg.acc_flat);
-        cfg.acc_stair = cfg.acc_flat;
-      }
+      const TerrainSpeedConfig cfg = makeTerrainSpeedConfig();
       terrain_governor_.configure(cfg);
       current_speed_limit_ = planner_manager_->currentMaxVel();
       current_acc_limit_ = planner_manager_->currentMaxAcc();
       RCLCPP_INFO(node_->get_logger(),
-                  "[terrain] enable=%d flat=%.2fm/s stair=%.2fm/s "
+                  "[terrain] mode=%s flat=%.2fm/s stair=%.2fm/s "
                   "acc_flat=%.2f acc_stair=%.2f enter_slope=%.3f lookahead=%.2fm",
-                  static_cast<int>(terrain_speed_enable_), cfg.speed_flat, cfg.speed_stair,
+                  terrainSpeedModeName(terrain_mode_), cfg.speed_flat, cfg.speed_stair,
                   cfg.acc_flat, cfg.acc_stair, cfg.stair_enter_slope,
                   terrain_stair_lookahead_);
     }
+
+    // 地形模式/限值的热更新入口。只做校验与记录，真正的速度/重规划应用
+    // 由主循环 applyPendingTerrainControl() 完成，避免参数服务线程与规划线程竞争。
+    terrain_param_cb_ = node_->add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter> &params) {
+          return terrainParametersCallback(params);
+        });
 
     /* callback */
     // ---------- 第5步：创建两个定时器 ----------
@@ -425,6 +422,22 @@ namespace scan_planner
     // 地形限速：控制器/运动学仿真订阅；transient_local 让晚启动的节点也能拿到最新值。
     speed_limit_pub_ = node_->create_publisher<std_msgs::msg::Float64>(
         "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local());
+    // 地形模式状态：requested/effective/last_source/last_change_time/限值等。
+    terrain_state_pub_ = node_->create_publisher<std_msgs::msg::String>(
+        "planning/terrain_speed_state", rclcpp::QoS(1).reliable().transient_local());
+    // 兼容旧接口：Bool 开关（true=AUTO, false=OFF）。
+    terrain_enable_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "planning/terrain_speed_enable", rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&SCANReplanFSM::terrainEnableCallback, this, std::placeholders::_1));
+    // 完整模式：0 AUTO / 1 OFF / 2 FORCE_FLAT / 3 FORCE_STAIR。
+    terrain_mode_sub_ = node_->create_subscription<std_msgs::msg::UInt8>(
+        "planning/terrain_speed_mode", rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&SCANReplanFSM::terrainModeCallback, this, std::placeholders::_1));
+    // 带回执的开关服务：std_srvs/SetBool。
+    terrain_enable_srv_ = node_->create_service<std_srvs::srv::SetBool>(
+        "local_planner/set_terrain_speed_enable",
+        std::bind(&SCANReplanFSM::terrainEnableService, this, std::placeholders::_1,
+                  std::placeholders::_2));
     // 发布调试数据（给 RViz 显示）
     self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
         // 发布机器人外形（前后两个圆柱的 Marker）
@@ -452,9 +465,12 @@ namespace scan_planner
     start_wall_time_ = node_->now();
     last_health_log_time_ = start_wall_time_;
     last_diag_pub_time_ = start_wall_time_;
+    if (terrain_last_change_time_.nanoseconds() == 0)
+      terrain_last_change_time_ = start_wall_time_;
     // 先把当前（基准）限速发一次，控制器/仿真不必等第一次地形检测。
     last_speed_limit_pub_ = start_wall_time_;
     publishSpeedLimit();
+    publishTerrainState();
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -3323,6 +3339,25 @@ namespace scan_planner
   //   关键点：status_have_goal_ 必须一起清，否则 updatePlannerStatus 会一直报 running。
   void SCANReplanFSM::abandonMission(const char *reason)
   {
+    // 任务结束策略：默认保持用户当前模式；显式配置 true 时回 AUTO。
+    if (terrain_reset_on_task_end_ && terrain_mode_ != TerrainSpeedMode::AUTO)
+    {
+      const TerrainSpeedMode old_mode = terrain_mode_;
+      terrain_mode_ = TerrainSpeedMode::AUTO;
+      terrain_requested_mode_ = TerrainSpeedMode::AUTO;
+      terrain_mode_change_pending_ = false;
+      terrain_param_update_pending_ = false;
+      terrain_speed_enable_ = true;
+      refreshTerrainGovernorConfig(true);
+      resetTerrainSpeedLimit(false);
+      terrain_last_source_ = "task_end";
+      terrain_last_reason_ = "reset_on_task_end";
+      terrain_last_change_time_ = node_->now();
+      auditTerrainChange("mode_change", old_mode, TerrainSpeedMode::AUTO, "task_end",
+                         "reset_on_task_end");
+      publishTerrainState(true);
+    }
+
     if (stop_traj_on_finish_ && have_odom_)
       callEmergencyStop(odom_pos_);
     // 若停车轨迹都分配失败，callEmergencyStop 已置 status_fatal_（进程内终态）。
@@ -3691,6 +3726,8 @@ namespace scan_planner
     // 同步运行状态（running/goal_reached/stopped）；放在最前，避免被后续的提前 return 跳过
     updatePlannerStatus();
     updateHealthSummary();
+    // 模式/限值变化在本拍统一应用；门控期间也应用，但不推进 FSM。
+    applyPendingTerrainControl();
     // 【问题5修正】参考 TF 监控必须每拍都跑，包括门控（paused / disabled）期间。
     //   原来它排在两个门控 return 之后，于是门控期间 reference_tf_missing_since_
     //   不会被更新：等恢复时若 TF 已缺失很久，会立刻拿一个陈旧的时间戳判超时急停。
@@ -5554,6 +5591,348 @@ namespace scan_planner
     return points.size() >= 2;
   }
 
+  TerrainSpeedConfig SCANReplanFSM::makeTerrainSpeedConfig() const
+  {
+    TerrainSpeedConfig cfg;
+    if (!planner_manager_)
+      return cfg;
+
+    const double base_v = planner_manager_->baseMaxVel();
+    const double base_a = planner_manager_->baseMaxAcc();
+    cfg.enable = terrain_mode_ != TerrainSpeedMode::OFF;
+    cfg.speed_flat = terrain_speed_flat_ > 0.0 ? terrain_speed_flat_ : base_v;
+    cfg.speed_stair = terrain_speed_stair_ > 0.0 ? terrain_speed_stair_ : base_v;
+    cfg.acc_flat = terrain_acc_flat_ > 0.0 ? terrain_acc_flat_ : base_a;
+    cfg.acc_stair = terrain_acc_stair_ > 0.0 ? terrain_acc_stair_ : base_a;
+
+    // 机型基准是硬上限；stair 不能高于 flat，避免配置错误把楼梯速度放大。
+    cfg.speed_flat = std::min(cfg.speed_flat, base_v);
+    cfg.speed_stair = std::min(cfg.speed_stair, cfg.speed_flat);
+    cfg.acc_flat = std::min(cfg.acc_flat, base_a);
+    cfg.acc_stair = std::min(cfg.acc_stair, cfg.acc_flat);
+    cfg.stair_enter_slope = terrain_stair_enter_slope_;
+    cfg.stair_exit_slope = terrain_stair_exit_slope_;
+    cfg.stair_enter_step = terrain_stair_enter_step_;
+    cfg.stair_exit_step = terrain_stair_exit_step_;
+    cfg.confirm_time = terrain_stair_confirm_time_;
+    cfg.exit_time = terrain_stair_exit_time_;
+    cfg.slew = terrain_speed_slew_;
+    return cfg;
+  }
+
+  void SCANReplanFSM::refreshTerrainGovernorConfig(bool reset_state)
+  {
+    const TerrainSpeedConfig cfg = makeTerrainSpeedConfig();
+    if (reset_state)
+      terrain_governor_.configure(cfg);
+    else
+      terrain_governor_.reconfigure(cfg);
+  }
+
+  void SCANReplanFSM::auditTerrainChange(const char *event, TerrainSpeedMode old_mode,
+                                         TerrainSpeedMode new_mode, const char *source,
+                                         const char *reason)
+  {
+    RCLCPP_INFO(node_->get_logger(),
+                "[terrain] event=%s old=%s new=%s source=%s reason=%s "
+                "flat=%.2f stair=%.2f acc_flat=%.2f acc_stair=%.2f speed_limit=%.2f",
+                event ? event : "change", terrainSpeedModeName(old_mode),
+                terrainSpeedModeName(new_mode), source ? source : "unknown",
+                reason ? reason : "", makeTerrainSpeedConfig().speed_flat,
+                makeTerrainSpeedConfig().speed_stair, makeTerrainSpeedConfig().acc_flat,
+                makeTerrainSpeedConfig().acc_stair, current_speed_limit_);
+  }
+
+  void SCANReplanFSM::requestTerrainSpeedMode(TerrainSpeedMode mode, const char *source,
+                                              const char *reason)
+  {
+    if (mode == terrain_requested_mode_ && !terrain_mode_change_pending_)
+      return;
+    terrain_requested_mode_ = mode;
+    terrain_mode_change_pending_ = true;
+    terrain_pending_source_ = source ? source : "unknown";
+    terrain_pending_reason_ = reason ? reason : "";
+  }
+
+  void SCANReplanFSM::applyPendingTerrainControl()
+  {
+    if (!terrain_mode_change_pending_ && !terrain_param_update_pending_)
+      return;
+
+    const TerrainSpeedMode old_mode = terrain_mode_;
+    const bool mode_changed = terrain_mode_change_pending_;
+    if (mode_changed)
+      terrain_mode_ = terrain_requested_mode_;
+
+    // 配置变化总是先落盘，再按新模式下发限速。
+    refreshTerrainGovernorConfig(mode_changed && terrain_mode_ == TerrainSpeedMode::AUTO);
+
+    if (terrain_mode_ == TerrainSpeedMode::OFF)
+    {
+      resetTerrainSpeedLimit(mode_changed || terrain_param_update_pending_);
+    }
+    else if (terrain_mode_ == TerrainSpeedMode::FORCE_FLAT ||
+             terrain_mode_ == TerrainSpeedMode::FORCE_STAIR)
+    {
+      const TerrainSpeedConfig cfg = makeTerrainSpeedConfig();
+      const bool stair = terrain_mode_ == TerrainSpeedMode::FORCE_STAIR;
+      terrain_force_replan_ = true;
+      applySpeedLimit(stair ? cfg.speed_stair : cfg.speed_flat,
+                      stair ? cfg.acc_stair : cfg.acc_flat,
+                      stair ? "force_stair" : "force_flat", true);
+    }
+    else
+    {
+      // AUTO：从基准值重新开始，下一拍按新路径/新限值重新判定。
+      if (mode_changed)
+        resetTerrainSpeedLimit(true);
+      else
+        terrain_force_replan_ = true;
+      last_terrain_check_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    }
+
+    if (mode_changed)
+    {
+      terrain_last_source_ = terrain_pending_source_;
+      terrain_last_reason_ = terrain_pending_reason_;
+      terrain_last_change_time_ = node_->now();
+      auditTerrainChange("mode_change", old_mode, terrain_mode_, terrain_last_source_.c_str(),
+                         terrain_last_reason_.c_str());
+    }
+    else
+    {
+      terrain_last_source_ = terrain_pending_source_;
+      terrain_last_reason_ = terrain_pending_reason_;
+      terrain_last_change_time_ = node_->now();
+      auditTerrainChange("limit_change", terrain_mode_, terrain_mode_,
+                         terrain_last_source_.c_str(), terrain_last_reason_.c_str());
+    }
+
+    terrain_mode_change_pending_ = false;
+    terrain_param_update_pending_ = false;
+    terrain_pending_reason_.clear();
+    publishTerrainState(true);
+  }
+
+  void SCANReplanFSM::publishTerrainState(bool force)
+  {
+    if (!terrain_state_pub_)
+      return;
+    const auto now = node_->now();
+    if (!force && last_terrain_state_pub_.nanoseconds() != 0 &&
+        (now - last_terrain_state_pub_).seconds() < 1.0)
+      return;
+    last_terrain_state_pub_ = now;
+
+    const TerrainSpeedConfig cfg = makeTerrainSpeedConfig();
+    const bool stair = terrain_mode_ == TerrainSpeedMode::FORCE_STAIR ||
+                       (terrain_mode_ == TerrainSpeedMode::AUTO && terrain_governor_.stair());
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2)
+       << "{\"requested_mode\":\"" << terrainSpeedModeName(terrain_requested_mode_)
+       << "\",\"effective_mode\":\"" << terrainSpeedModeName(terrain_mode_)
+       << "\",\"last_source\":\"" << terrain_last_source_
+       << "\",\"last_reason\":\"" << terrain_last_reason_
+       << "\",\"last_change_time\":" << terrain_last_change_time_.seconds()
+       << ",\"speed_flat\":" << cfg.speed_flat
+       << ",\"speed_stair\":" << cfg.speed_stair
+       << ",\"acc_flat\":" << cfg.acc_flat
+       << ",\"acc_stair\":" << cfg.acc_stair
+       << ",\"stair\":" << (stair ? "true" : "false")
+       << ",\"speed_limit\":" << (current_speed_limit_ > 0.0 ? current_speed_limit_ : 0.0)
+       << ",\"acc_limit\":" << (current_acc_limit_ > 0.0 ? current_acc_limit_ : 0.0)
+       << ",\"reset_on_task_end\":" << (terrain_reset_on_task_end_ ? "true" : "false")
+       << ",\"pending\":" << ((terrain_mode_change_pending_ || terrain_param_update_pending_)
+                                  ? "true" : "false")
+       << "}";
+    std_msgs::msg::String msg;
+    msg.data = os.str();
+    terrain_state_pub_->publish(msg);
+  }
+
+  void SCANReplanFSM::terrainEnableCallback(const std_msgs::msg::Bool::SharedPtr msg)
+  {
+    const auto now = node_->now();
+    const bool value = msg->data;
+    if (terrain_enable_msg_initialized_ && value == terrain_last_enable_msg_)
+      return;
+    if (terrain_enable_msg_initialized_ && terrain_key_debounce_ms_ > 0 &&
+        (now - terrain_last_enable_msg_time_).seconds() * 1000.0 <
+            static_cast<double>(terrain_key_debounce_ms_))
+      return;
+
+    terrain_enable_msg_initialized_ = true;
+    terrain_last_enable_msg_ = value;
+    terrain_last_enable_msg_time_ = now;
+    requestTerrainSpeedMode(terrainModeFromLegacyEnable(value), "topic",
+                            value ? "enable_true" : "enable_false");
+  }
+
+  void SCANReplanFSM::terrainModeCallback(const std_msgs::msg::UInt8::SharedPtr msg)
+  {
+    TerrainSpeedMode mode;
+    if (!parseTerrainSpeedMode(static_cast<int>(msg->data), mode))
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[terrain] event=mode_rejected source=topic value=%u reason=invalid_mode",
+                  static_cast<unsigned>(msg->data));
+      return;
+    }
+    requestTerrainSpeedMode(mode, "mode_topic", "mode_topic");
+  }
+
+  void SCANReplanFSM::terrainEnableService(
+      const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+      std::shared_ptr<std_srvs::srv::SetBool::Response> res)
+  {
+    const TerrainSpeedMode mode = terrainModeFromLegacyEnable(req->data);
+    requestTerrainSpeedMode(mode, "service", req->data ? "enable_true" : "enable_false");
+    applyPendingTerrainControl();
+    res->success = true;
+    std::ostringstream os;
+    os << "mode=" << terrainSpeedModeName(terrain_mode_)
+       << " speed_limit=" << std::fixed << std::setprecision(2) << current_speed_limit_
+       << " acc_limit=" << current_acc_limit_;
+    res->message = os.str();
+  }
+
+  rcl_interfaces::msg::SetParametersResult SCANReplanFSM::terrainParametersCallback(
+      const std::vector<rclcpp::Parameter> &params)
+  {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+    if (!planner_manager_)
+    {
+      result.successful = false;
+      result.reason = "planner_manager not initialized";
+      return result;
+    }
+
+    double flat = terrain_speed_flat_;
+    double stair = terrain_speed_stair_;
+    double acc_flat = terrain_acc_flat_;
+    double acc_stair = terrain_acc_stair_;
+    int mode_value = static_cast<int>(terrain_requested_mode_);
+    bool mode_explicit = false;
+    bool enable_explicit = false;
+    bool enable_value = true;
+    bool reset_on_end = terrain_reset_on_task_end_;
+    int debounce_ms = terrain_key_debounce_ms_;
+    bool terrain_param_changed = false;
+
+    for (const auto &p : params)
+    {
+      const std::string &name = p.get_name();
+      if (name == "fsm.terrain_speed_mode")
+      {
+        mode_value = static_cast<int>(p.as_int());
+        mode_explicit = true;
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.terrain_speed_enable")
+      {
+        enable_value = p.as_bool();
+        enable_explicit = true;
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.speed_flat")
+      {
+        flat = p.as_double();
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.speed_stair")
+      {
+        stair = p.as_double();
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.acc_flat")
+      {
+        acc_flat = p.as_double();
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.acc_stair")
+      {
+        acc_stair = p.as_double();
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.terrain_speed_reset_on_task_end")
+      {
+        reset_on_end = p.as_bool();
+        terrain_param_changed = true;
+      }
+      else if (name == "fsm.terrain_speed_key_debounce_ms")
+      {
+        debounce_ms = static_cast<int>(p.as_int());
+        terrain_param_changed = true;
+      }
+    }
+
+    if (!terrain_param_changed)
+      return result;
+
+    if (debounce_ms < 0)
+    {
+      result.successful = false;
+      result.reason = "fsm.terrain_speed_key_debounce_ms must be >= 0";
+      return result;
+    }
+
+    TerrainSpeedMode mode = terrain_requested_mode_;
+    if (mode_explicit && !parseTerrainSpeedMode(mode_value, mode))
+    {
+      result.successful = false;
+      result.reason =
+          "fsm.terrain_speed_mode must be 0(AUTO), 1(OFF), 2(FORCE_FLAT), or 3(FORCE_STAIR)";
+      return result;
+    }
+    if (enable_explicit && !mode_explicit)
+      mode = terrainModeFromLegacyEnable(enable_value);
+
+    const double base_v = planner_manager_->baseMaxVel();
+    const double base_a = planner_manager_->baseMaxAcc();
+    const double eff_flat = flat > 0.0 ? flat : base_v;
+    const double eff_acc_flat = acc_flat > 0.0 ? acc_flat : base_a;
+    if (!std::isfinite(flat) || flat < 0.0 || flat > base_v)
+    {
+      result.successful = false;
+      result.reason = "fsm.speed_flat must be >= 0 and <= base max_vel";
+      return result;
+    }
+    if (!std::isfinite(stair) || stair <= 0.0 || stair > eff_flat)
+    {
+      result.successful = false;
+      result.reason = "fsm.speed_stair must be > 0 and <= effective flat speed";
+      return result;
+    }
+    if (!std::isfinite(acc_flat) || acc_flat < 0.0 || acc_flat > base_a)
+    {
+      result.successful = false;
+      result.reason = "fsm.acc_flat must be >= 0 and <= base max_acc";
+      return result;
+    }
+    if (!std::isfinite(acc_stair) || acc_stair <= 0.0 || acc_stair > eff_acc_flat)
+    {
+      result.successful = false;
+      result.reason = "fsm.acc_stair must be > 0 and <= effective flat acceleration";
+      return result;
+    }
+
+    terrain_speed_flat_ = flat;
+    terrain_speed_stair_ = stair;
+    terrain_acc_flat_ = acc_flat;
+    terrain_acc_stair_ = acc_stair;
+    terrain_reset_on_task_end_ = reset_on_end;
+    terrain_key_debounce_ms_ = debounce_ms;
+    terrain_requested_mode_ = mode;
+    terrain_speed_enable_ = mode != TerrainSpeedMode::OFF;
+    terrain_pending_source_ = "parameter";
+    terrain_pending_reason_ = "parameter_update";
+    terrain_param_update_pending_ = true;
+    if (mode != terrain_mode_)
+      terrain_mode_change_pending_ = true;
+    return result;
+  }
+
   void SCANReplanFSM::publishSpeedLimit()
   {
     if (!speed_limit_pub_)
@@ -5564,7 +5943,8 @@ namespace scan_planner
     last_speed_limit_pub_ = node_->now();
   }
 
-  void SCANReplanFSM::applySpeedLimit(double v_max, double a_max, const char *source)
+  void SCANReplanFSM::applySpeedLimit(double v_max, double a_max, const char *source,
+                                      bool force_replan)
   {
     if (!planner_manager_)
       return;
@@ -5580,7 +5960,15 @@ namespace scan_planner
     const double old_v = current_speed_limit_ > 0.0 ? current_speed_limit_ : base_v;
     const double old_a = current_acc_limit_ > 0.0 ? current_acc_limit_ : base_a;
 
-    if (std::fabs(v - old_v) < 1e-3 && std::fabs(a - old_a) < 1e-3)
+    const bool force_replan_now = force_replan || terrain_force_replan_;
+    if (force_replan && !terrain_force_replan_)
+      terrain_force_replan_ = true;  // 门控期间也记住，恢复执行后再重规划
+    const bool can_replan = exec_state_ == EXEC_TRAJ && motion_enabled_ &&
+                            !externally_stopped_ && !status_fatal_;
+    // 值没变但还欠一次重规划时，只有真正执行中才继续；门控期间直接返回，
+    // 否则 OFF/强制模式会在暂停时每 10ms 重复打日志/发话题。
+    if (std::fabs(v - old_v) < 1e-3 && std::fabs(a - old_a) < 1e-3 &&
+        (!force_replan_now || !can_replan))
     {
       last_speed_limit_stair_ = terrain_governor_.stair();
       return;
@@ -5605,16 +5993,21 @@ namespace scan_planner
     const bool replan_interval_ok =
         last_speed_replan_time_.nanoseconds() == 0 ||
         (now - last_speed_replan_time_).seconds() >= 0.60;
-    if (exec_state_ == EXEC_TRAJ &&
-        (state_changed || (std::fabs(v - old_v) > 0.10 && replan_interval_ok)))
+    if (can_replan &&
+        (force_replan_now || state_changed ||
+         (std::fabs(v - old_v) > 0.10 && replan_interval_ok)))
     {
       last_speed_replan_time_ = now;
       changeFSMExecState(REPLAN_TRAJ, "TERRAIN_SPEED");
     }
     last_speed_limit_stair_ = stair_now;
+    // 只有真正执行了重规划（或本次根本没有强制重规划请求）才消费标志；
+    // 暂停/未使能期间保留，恢复后再补一次，避免旧轨迹继续用旧限值。
+    if (!force_replan_now || can_replan)
+      terrain_force_replan_ = false;
   }
 
-  void SCANReplanFSM::resetTerrainSpeedLimit()
+  void SCANReplanFSM::resetTerrainSpeedLimit(bool force_replan)
   {
     terrain_governor_.reset();
     last_speed_limit_stair_ = false;
@@ -5625,25 +6018,38 @@ namespace scan_planner
     if (!(base_v > 0.0) || !(base_a > 0.0))
       return;
 
-    if (current_speed_limit_ < 0.0 ||
-        std::fabs(current_speed_limit_ - base_v) >= 1e-3 ||
-        std::fabs(current_acc_limit_ - base_a) >= 1e-3)
-    {
-      planner_manager_->setRuntimeLimits(base_v, base_a);
-      current_speed_limit_ = base_v;
-      current_acc_limit_ = base_a;
-      publishSpeedLimit();
-      RCLCPP_INFO(node_->get_logger(),
-                  "[terrain] event=speed_limit_reset v=%.2f acc=%.2f",
-                  base_v, base_a);
-    }
+    // 统一走 applySpeedLimit：OFF 也要遵守“变化后强制重规划”的开关。
+    applySpeedLimit(base_v, base_a, "terrain_off", force_replan);
   }
 
   void SCANReplanFSM::updateTerrainSpeedLimit()
   {
-    if (!terrain_speed_enable_)
+    // 模式优先于旧 terrain_speed_enable 布尔量：AUTO 才做路径地形判定。
+    if (terrain_mode_ == TerrainSpeedMode::OFF)
     {
-      resetTerrainSpeedLimit();
+      if (planner_manager_)
+      {
+        const double base_v = planner_manager_->baseMaxVel();
+        const double base_a = planner_manager_->baseMaxAcc();
+        if (base_v > 0.0 && base_a > 0.0)
+          applySpeedLimit(base_v, base_a, "terrain_off");
+      }
+      // 1Hz 心跳重发，不能每 10ms 重发一次。
+      if (last_speed_limit_pub_.nanoseconds() == 0 ||
+          (node_->now() - last_speed_limit_pub_).seconds() >= 1.0)
+        publishSpeedLimit();
+      publishTerrainState();
+      return;
+    }
+    if (terrain_mode_ == TerrainSpeedMode::FORCE_FLAT ||
+        terrain_mode_ == TerrainSpeedMode::FORCE_STAIR)
+    {
+      const TerrainSpeedConfig cfg = makeTerrainSpeedConfig();
+      const bool force_stair = terrain_mode_ == TerrainSpeedMode::FORCE_STAIR;
+      const double v = force_stair ? cfg.speed_stair : cfg.speed_flat;
+      const double a = force_stair ? cfg.acc_stair : cfg.acc_flat;
+      applySpeedLimit(v, a, force_stair ? "force_stair" : "force_flat");
+      publishTerrainState();
       return;
     }
 
@@ -5676,6 +6082,7 @@ namespace scan_planner
     if (last_speed_limit_pub_.nanoseconds() == 0 ||
         (now - last_speed_limit_pub_).seconds() >= 1.0)
       publishSpeedLimit();
+    publishTerrainState();
   }
 
   // 取“局部目标点”：沿全局轨迹往前走大约 planning_horizon_ 米，

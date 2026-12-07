@@ -49,6 +49,8 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <vector>
@@ -60,6 +62,7 @@
 #include <plan_env/replan_failure.h>
 #include <plan_manage/task_status.h>
 #include <plan_manage/terrain_speed_governor.h>
+#include <plan_manage/terrain_speed_mode.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
 #include <plan_manage/planner_manager.h>
@@ -159,6 +162,37 @@ namespace scan_planner
     double terrain_speed_slew_{0.50};
     double terrain_check_period_{0.10};
     TerrainSpeedGovernor terrain_governor_;
+
+    // 运行模式：所有接口只改 requested_mode_，主循环统一应用。
+    TerrainSpeedMode terrain_mode_{TerrainSpeedMode::AUTO};
+    TerrainSpeedMode terrain_requested_mode_{TerrainSpeedMode::AUTO};
+    bool terrain_mode_change_pending_{false};
+    std::string terrain_pending_source_{"startup"};
+    std::string terrain_pending_reason_;
+    std::string terrain_last_source_{"startup"};
+    std::string terrain_last_reason_{"startup"};
+    rclcpp::Time terrain_last_change_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_terrain_state_pub_{0, 0, RCL_ROS_TIME};
+    // 任务结束后是否恢复 AUTO；默认 false = 保持用户当前选择。
+    bool terrain_reset_on_task_end_{false};
+    // 遥控器按键去抖（ms）；0 = 关闭。
+    int terrain_key_debounce_ms_{200};
+    // 参数/模式/限值变化后，下一次应用时强制重规划一次。
+    bool terrain_force_replan_{false};
+    bool terrain_param_update_pending_{false};
+
+    // Bool 话题的边沿/去抖状态
+    bool terrain_enable_msg_initialized_{false};
+    bool terrain_last_enable_msg_{true};
+    rclcpp::Time terrain_last_enable_msg_time_{0, 0, RCL_ROS_TIME};
+
+    // 运行时接口
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr terrain_enable_sub_;
+    rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr terrain_mode_sub_;
+    rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr terrain_enable_srv_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr terrain_state_pub_;
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr terrain_param_cb_;
+
     // 当前已经下发给规划器/控制器/仿真的限速（<=0 表示尚未初始化）
     double current_speed_limit_{-1.0};
     double current_acc_limit_{-1.0};
@@ -604,15 +638,38 @@ namespace scan_planner
     // 交给 TerrainSpeedGovernor 判断 FLAT/STAIR，并把限速下发给
     // planner_manager_（内部同步优化器）、控制器/仿真（通过话题）。
     void updateTerrainSpeedLimit();
+    // 由当前参数与机型基准值构造调节器配置；speed/acc 会夹到基准上限内。
+    TerrainSpeedConfig makeTerrainSpeedConfig() const;
+    // 重新生成并下发调节器配置；reset_state=true 时复位 FLAT/STAIR 状态。
+    void refreshTerrainGovernorConfig(bool reset_state);
+    // 所有外部接口的统一入口：只记录请求，由主循环 applyPendingTerrainControl() 应用。
+    void requestTerrainSpeedMode(TerrainSpeedMode mode, const char *source,
+                                 const char *reason = "");
+    // 在主循环中应用待处理的模式/限值变化；可在门控期间调用，不推进 FSM。
+    void applyPendingTerrainControl();
+    // 运行时话题/服务/参数回调
+    void terrainEnableCallback(const std_msgs::msg::Bool::SharedPtr msg);
+    void terrainModeCallback(const std_msgs::msg::UInt8::SharedPtr msg);
+    void terrainEnableService(const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+                              std::shared_ptr<std_srvs::srv::SetBool::Response> res);
+    rcl_interfaces::msg::SetParametersResult terrainParametersCallback(
+        const std::vector<rclcpp::Parameter> &params);
+    // 发布模式/限值/来源/时间等可复制状态（JSON 字符串）。
+    void publishTerrainState(bool force = false);
+    // 审计日志：模式或限值变化时记录 old/new/source/reason。
+    void auditTerrainChange(const char *event, TerrainSpeedMode old_mode,
+                            TerrainSpeedMode new_mode, const char *source,
+                            const char *reason);
     // 从全局轨迹上取“当前位置 → 前方 lookahead 米”的世界系采样点。
     // 返回 false 表示没有可用全局轨迹/参考 TF。
     bool buildTerrainPathSamples(std::vector<Eigen::Vector3d> &points);
     // 应用一个新的限速；变化超过阈值时触发一次重规划（提前减速/恢复）。
-    void applySpeedLimit(double v_max, double a_max, const char *source);
+    void applySpeedLimit(double v_max, double a_max, const char *source,
+                         bool force_replan = false);
     // 发布当前限速到 planning/speed_limit（控制器和运动学仿真订阅）。
     void publishSpeedLimit();
     // 没有任务/没有全局轨迹时恢复到基准速度，并复位调节器状态。
-    void resetTerrainSpeedLimit();
+    void resetTerrainSpeedLimit(bool force_replan = false);
     // 查询“参考坐标系 → world”的变换；查不到（超时等）时返回 false
     bool lookupReferenceTransform(Eigen::Isometry3d &reference_to_world);
     // 按显式 frame_id 查 "frame -> world" 变换。

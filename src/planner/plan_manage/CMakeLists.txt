@@ -37,9 +37,11 @@ find_package(nav_msgs REQUIRED)
 find_package(path_searching REQUIRED)
 find_package(plan_env REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(scan_planner_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -48,7 +50,7 @@ find_package(visualization_msgs REQUIRED)
 
 set(scan_planner_dependencies
   ament_index_cpp bspline_opt geometry_msgs nav_msgs path_searching plan_env
-  rclcpp scan_planner_msgs sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros
+  rclcpp rcl_interfaces scan_planner_msgs sensor_msgs std_msgs std_srvs tf2 tf2_geometry_msgs tf2_ros
   traj_utils visualization_msgs)
 
 add_executable(scan_planner_node
@@ -133,6 +135,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_terrain_speed_governor test/test_terrain_speed_governor.cpp)
   target_include_directories(test_terrain_speed_governor PRIVATE include)
   target_link_libraries(test_terrain_speed_governor Eigen3::Eigen)
+
+  ament_add_gtest(test_terrain_speed_mode test/test_terrain_speed_mode.cpp)
+  target_include_directories(test_terrain_speed_mode PRIVATE include)
+  target_link_libraries(test_terrain_speed_mode Eigen3::Eigen)
 
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")

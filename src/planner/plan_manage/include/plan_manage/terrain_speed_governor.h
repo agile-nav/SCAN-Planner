@@ -175,6 +175,17 @@ public:
     reset();
   }
 
+  // 运行中只更新速度/加速度等配置，保留 FLAT/STAIR 状态和当前 applied_v_。
+  //   reset() 会把 applied_v_ 拉回新的 speed_flat；在楼梯上改限值时会造成
+  //   “低速 -> 平地速度”的阶跃，因此参数热更新走这里。
+  void reconfigure(const TerrainSpeedConfig &cfg)
+  {
+    cfg_ = cfg;
+    const double lo = 0.0;
+    applied_v_ = std::clamp(applied_v_, lo, cfg_.speed_flat);
+    applied_a_ = std::clamp(applied_a_, lo, cfg_.acc_flat);
+  }
+
   void reset()
   {
     initialized_ = false;

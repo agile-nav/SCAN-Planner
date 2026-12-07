@@ -178,7 +178,15 @@ scan_planner_node:
     #   算法的唯一权威说明在 plan_manage/terrain_speed_governor.h（含 gtest），
     #   本段注释只解释参数含义。
     # ==========================================================================
+    # 运行模式：0 AUTO / 1 OFF / 2 FORCE_FLAT / 3 FORCE_STAIR
+    # 旧参数 fsm.terrain_speed_enable 仍兼容：true->AUTO, false->OFF；
+    # 显式配置本参数时优先。
+    fsm.terrain_speed_mode: 0
     fsm.terrain_speed_enable: true
+    # 任务结束后是否恢复 AUTO；false = 保持用户当前选择
+    fsm.terrain_speed_reset_on_task_end: false
+    # 遥控器 Bool 按键去抖（ms）；0 = 关闭
+    fsm.terrain_speed_key_debounce_ms: 200
     # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
     fsm.speed_flat: 1.0
     # 楼梯/台阶速度（m/s）；平地 1.0 的一半
