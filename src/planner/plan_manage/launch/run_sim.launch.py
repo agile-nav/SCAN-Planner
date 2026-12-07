@@ -30,6 +30,7 @@ from launch_ros.actions import Node
 from robot_profile import (
     as_bool as _as_bool,
     load_robot_profile as _load_robot_profile,
+    load_sim_profile as _load_sim_profile,
     profile_params as _profile_params,
     robot_description_command as _robot_description_command,
 )
@@ -86,9 +87,10 @@ def _setup(context):
 
     robot = LaunchConfiguration("robot").perform(context).strip() or "a2"
     profile = {} if robot == "none" else _load_robot_profile(scan_share, robot)
-    robot_meta = profile.get("robot") if robot != "none" else None
+    sim_profile = {} if robot == "none" else _load_sim_profile(scan_share, robot)
+    robot_meta = sim_profile.get("robot") if robot != "none" else None
     if robot != "none" and not robot_meta:
-        raise RuntimeError("robot profile '%s' is missing the 'robot' metadata" % robot)
+        raise RuntimeError("sim robot profile '%s' is missing the 'robot' metadata" % robot)
     profile_topics = profile.get("robot_topics", {}) or {}
 
     mode_default_init = (-19.0, 1.0, 0.25) if navi_mode == 1 else (-5.5, 5.5, 0.5)
@@ -149,7 +151,7 @@ def _setup(context):
                 parameters=[
                     common_yaml,
                     sim_yaml,
-                    _profile_params(profile, "mockamap_node"),
+                    _profile_params(sim_profile, "mockamap_node"),
                     {
                         "use_sim_time": use_sim_time,
                         "x_length": int(map_x),
@@ -173,7 +175,7 @@ def _setup(context):
             parameters=[
                 common_yaml,
                 sim_yaml,
-                _profile_params(profile, "pcl_render_node"),
+                _profile_params(sim_profile, "pcl_render_node"),
                 {
                     "use_sim_time": use_sim_time,
                     "sensor_type": sensor_type,
@@ -208,7 +210,7 @@ def _setup(context):
             parameters=[
                 common_yaml,
                 sim_yaml,
-                _profile_params(profile, "odom_visualization"),
+                _profile_params(sim_profile, "odom_visualization"),
                 common,
             ],
             remappings=[
@@ -306,7 +308,7 @@ def _setup(context):
                 parameters=[
                     common_yaml,
                     sim_yaml,
-                    _profile_params(profile, "quadruped_kinematic_sim"),
+                    _profile_params(sim_profile, "quadruped_kinematic_sim"),
                     common,
                     {
                         "init_x": init_x,
@@ -347,7 +349,7 @@ def _setup(context):
                 parameters=[
                     common_yaml,
                     sim_yaml,
-                    _profile_params(profile, "quadruped_gait_publisher"),
+                    _profile_params(sim_profile, "quadruped_gait_publisher"),
                     common,
                 ],
                 remappings=[("body_pose", "/quad_0/body_pose")],

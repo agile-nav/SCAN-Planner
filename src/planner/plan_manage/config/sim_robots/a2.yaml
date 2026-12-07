@@ -1,0 +1,17 @@
+# ============================================================================
+# 文件：config/sim_robots/a2.yaml —— a2 的仿真专用档案
+#
+# 只存放真机不需要的仿真/模型内容：robot 元数据、Gazebo、运动学仿真、
+# 步态、传感器安装位姿。真机参数仍在 config/robots/<机型>.yaml。
+# ============================================================================
+robot:
+  name: a2
+  description_package: a2_description
+  model_file: urdf/a2.urdf
+  model_args: []
+  root_link: base
+quadruped_kinematic_sim:
+  ros__parameters:
+    max_vx: 1.0
+    max_vy: 0.35
+    max_vyaw: 1.0

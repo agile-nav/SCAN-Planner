@@ -1,0 +1,23 @@
+# ============================================================================
+# 文件：config/sim_robots/go2w.yaml —— go2w 的仿真专用档案
+#
+# 只存放真机不需要的仿真/模型内容：robot 元数据、Gazebo、运动学仿真、
+# 步态、传感器安装位姿。真机参数仍在 config/robots/<机型>.yaml。
+# ============================================================================
+robot:
+  name: go2w
+  description_package: go2w_description
+  model_file: urdf/go2w_description.urdf
+  model_args: []
+  root_link: base
+quadruped_kinematic_sim:
+  ros__parameters:
+    max_vx: 1.0
+quadruped_gait_publisher:
+  ros__parameters:
+    wheel_joint_names:
+    - FL_foot_joint
+    - FR_foot_joint
+    - RL_foot_joint
+    - RR_foot_joint
+    wheel_radius: 0.09

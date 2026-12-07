@@ -1,0 +1,25 @@
+# ============================================================================
+# 文件：config/sim_robots/go2.yaml —— go2 的仿真专用档案
+#
+# 只存放真机不需要的仿真/模型内容：robot 元数据、Gazebo、运动学仿真、
+# 步态、传感器安装位姿。真机参数仍在 config/robots/<机型>.yaml。
+# ============================================================================
+robot:
+  name: go2
+  description_package: go2_description
+  model_file: xacro/robot.xacro
+  model_args:
+  - use_gazebo:=false
+  root_link: base
+gazebo:
+  world: worlds/empty.sdf
+  bridge_config: config/bridge.yaml
+  controllers:
+  - joint_state_broadcaster
+  - joint_trajectory_controller
+  spawn_name: go2
+  xacro_args:
+  - use_gazebo:=true
+quadruped_kinematic_sim:
+  ros__parameters:
+    max_vx: 1.0

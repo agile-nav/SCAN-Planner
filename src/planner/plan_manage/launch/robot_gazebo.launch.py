@@ -29,7 +29,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import Node
 
-from robot_profile import as_bool, load_robot_profile, robot_description_command
+from robot_profile import as_bool, load_sim_profile, robot_description_command
 
 
 def _resolve(description_share, value):
@@ -39,7 +39,7 @@ def _resolve(description_share, value):
 def _setup(context):
     scan_share = get_package_share_directory("scan_planner")
     robot = LaunchConfiguration("robot").perform(context).strip()
-    profile = load_robot_profile(scan_share, robot)
+    profile = load_sim_profile(scan_share, robot)
     meta = profile.get("robot")
     gazebo = profile.get("gazebo")
     if not meta:
@@ -48,8 +48,7 @@ def _setup(context):
         raise RuntimeError(
             "robot profile '%s' has no Gazebo assets (missing 'gazebo:' section). "
             "A2/Go2-W are intentionally unsupported. Use "
-            "`ros2 launch scan_planner run.launch.py robot:=%s "
-            "is_real_world:=false` for the kinematic simulation." % (robot, robot))
+            "`ros2 launch scan_planner run_sim.launch.py robot:=%s` for the kinematic simulation." % (robot, robot))
 
     description_share = get_package_share_directory(meta["description_package"])
     world = _resolve(description_share, gazebo["world"])

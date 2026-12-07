@@ -21,7 +21,7 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 
-from robot_profile import as_bool, description_path, load_robot_profile, robot_description_command
+from robot_profile import as_bool, description_path, load_sim_profile, robot_description_command
 
 
 def _setup(context):
@@ -30,7 +30,7 @@ def _setup(context):
     if not robot or robot == "none":
         raise RuntimeError("robot_view requires robot:=a2|go2|go2w")
 
-    profile = load_robot_profile(scan_share, robot)
+    profile = load_sim_profile(scan_share, robot)
     meta = profile.get("robot")
     if not meta:
         raise RuntimeError("robot profile '%s' is missing the 'robot' section" % robot)
