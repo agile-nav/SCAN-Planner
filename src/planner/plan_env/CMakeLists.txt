@@ -44,6 +44,11 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_depth_projection_utils test/test_depth_projection_utils.cpp)
   target_include_directories(test_depth_projection_utils PRIVATE include)
+
+  # 发布点云降采样的纯函数：stride / 块质心 / 外皮 / 高度过滤
+  ament_add_gtest(test_publish_downsample_utils test/test_publish_downsample_utils.cpp)
+  target_include_directories(test_publish_downsample_utils PRIVATE include)
+  target_link_libraries(test_publish_downsample_utils Eigen3::Eigen)
 endif()
 
 install(TARGETS plan_env EXPORT export_plan_env

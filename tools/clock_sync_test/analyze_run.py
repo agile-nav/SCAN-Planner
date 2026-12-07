@@ -244,7 +244,10 @@ def read_bag(bag_dir, odom_topics):
                 except Exception:
                     n, p, dur = 0, 0, float("nan")
                 out["traj"].append((t, int(msg.traj_id), dur, n))
-            elif topic == "/planning/go2_execution_frozen":
+            # 旧 bag（2026-12 之前）里这个话题带 go2_ 前缀；两个名字都认，
+            # 否则历史数据回放时 frozen 列会整列为空。
+            elif topic in ("/planning/execution_frozen",
+                           "/planning/go2_execution_frozen"):
                 out["frozen"].append((t, bool(msg.data)))
             elif topic == "/motion_enabled":
                 out["enabled"].append((t, bool(msg.data)))

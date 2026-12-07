@@ -282,7 +282,7 @@ scan_planner_node:
     # 只发外皮：六个邻居都被占的内部格不输出。显示轮廓不变，点数更少。
     grid_map.publish_surface_only: true
     # 新话题的发布频率；原话题的 bbox/TF/点云仍保持 20Hz。
-    grid_map.publish_rate: 10.0
+    grid_map.publish_rate: 20.0
     # 前端订阅新话题时，把点大小设为 0.10m，才能和降采样块大小匹配；
     # 想在新话题上恢复 5cm 全量点云，把上面两项改成 0.0 / false。
 
