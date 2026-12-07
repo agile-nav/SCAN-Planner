@@ -227,6 +227,14 @@ namespace scan_planner
         load_parameter<int>(node_, "fsm.terrain_speed_key_debounce_ms", 200);
     if (terrain_key_debounce_ms_ < 0)
       throw std::runtime_error("fsm.terrain_speed_key_debounce_ms must be >= 0");
+    // 关闭地形限速时使用的原始速度/加速度；与地形档分开，避免把
+    // manager.max_vel 降到 0.75 后地形档 1.0 被 setRuntimeLimits() 钳回。
+    terrain_speed_off_ = load_parameter<double>(node_, "fsm.speed_off", 0.75);
+    terrain_acc_off_ = load_parameter<double>(node_, "fsm.acc_off", 1.0);
+    if (!std::isfinite(terrain_speed_off_) || terrain_speed_off_ <= 0.0)
+      throw std::runtime_error("fsm.speed_off must be a positive finite number (m/s)");
+    if (!std::isfinite(terrain_acc_off_) || terrain_acc_off_ <= 0.0)
+      throw std::runtime_error("fsm.acc_off must be a positive finite number (m/s^2)");
     terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
     terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
     terrain_acc_flat_ = load_parameter<double>(node_, "fsm.acc_flat", 0.0);
@@ -422,6 +430,9 @@ namespace scan_planner
     // 地形限速：控制器/运动学仿真订阅；transient_local 让晚启动的节点也能拿到最新值。
     speed_limit_pub_ = node_->create_publisher<std_msgs::msg::Float64>(
         "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local());
+    // 地形限速是否启用：控制器据此决定 vy 是否按 speed_limit 比例缩放。
+    terrain_speed_enabled_pub_ = node_->create_publisher<std_msgs::msg::Bool>(
+        "planning/terrain_speed_enabled", rclcpp::QoS(1).reliable().transient_local());
     // 地形模式状态：requested/effective/last_source/last_change_time/限值等。
     terrain_state_pub_ = node_->create_publisher<std_msgs::msg::String>(
         "planning/terrain_speed_state", rclcpp::QoS(1).reliable().transient_local());
@@ -471,6 +482,7 @@ namespace scan_planner
     last_speed_limit_pub_ = start_wall_time_;
     publishSpeedLimit();
     publishTerrainState();
+    publishTerrainSpeedEnabled();
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -5952,6 +5964,15 @@ namespace scan_planner
     msg.data = current_speed_limit_ > 0.0 ? current_speed_limit_ : 0.0;
     speed_limit_pub_->publish(msg);
     last_speed_limit_pub_ = node_->now();
+  }
+
+  void SCANReplanFSM::publishTerrainSpeedEnabled()
+  {
+    if (!terrain_speed_enabled_pub_)
+      return;
+    std_msgs::msg::Bool msg;
+    msg.data = terrain_speed_enable_;
+    terrain_speed_enabled_pub_->publish(msg);
   }
 
   void SCANReplanFSM::applySpeedLimit(double v_max, double a_max, const char *source,

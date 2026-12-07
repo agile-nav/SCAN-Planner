@@ -183,6 +183,9 @@ scan_planner_node:
     # 显式配置本参数时优先。
     fsm.terrain_speed_mode: 0
     fsm.terrain_speed_enable: true
+    # 关闭地形限速时的原始速度/加速度；与平地/楼梯地形档分开。
+    fsm.speed_off: 0.75
+    fsm.acc_off: 1.0
     # 任务结束后是否恢复 AUTO；false = 保持用户当前选择
     fsm.terrain_speed_reset_on_task_end: false
     # 遥控器 Bool 按键去抖（ms）；0 = 关闭

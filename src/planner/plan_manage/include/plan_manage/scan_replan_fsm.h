@@ -147,7 +147,10 @@ namespace scan_planner
     // 算法与参数依据见 plan_manage/terrain_speed_governor.h：
     //   沿全局参考路径的前方 lookahead 米采样，算坡度/最大高差；
     //   超过阈值并持续 confirm_time 后进入 STAIR，低于退出阈值并持续 exit_time 后回 FLAT。
-    bool terrain_speed_enable_{true};
+    bool terrain_speed_enable_{false};
+    // 关闭地形限速时使用的原始机器人速度/加速度；与地形档分开。
+    double terrain_speed_off_{0.75};
+    double terrain_acc_off_{1.0};
     double terrain_speed_flat_{0.0};   // <=0 = 使用 planner_manager_ 的基准 max_vel
     double terrain_speed_stair_{0.30};
     double terrain_acc_flat_{0.0};     // <=0 = 使用基准 max_acc
@@ -552,6 +555,8 @@ namespace scan_planner
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
     // 地形限速：控制器/运动学仿真订阅，保证执行层与规划层用同一个上限
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr speed_limit_pub_;
+    // 地形限速是否启用：控制器据此决定 vy 是否按 speed_limit 比例缩放。
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr terrain_speed_enabled_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
     // 倾斜双圆柱 + 姿态轴线 + 角度文字（独立话题/命名空间）
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr body_pose_visual_pub_;
@@ -668,6 +673,10 @@ namespace scan_planner
                          bool force_replan = false);
     // 发布当前限速到 planning/speed_limit（控制器和运动学仿真订阅）。
     void publishSpeedLimit();
+
+    // 发布地形限速使能状态（true=地形档，false=原始 off 档）。
+
+    void publishTerrainSpeedEnabled();
     // 没有任务/没有全局轨迹时恢复到基准速度，并复位调节器状态。
     void resetTerrainSpeedLimit(bool force_replan = false);
     // 查询“参考坐标系 → world”的变换；查不到（超时等）时返回 false

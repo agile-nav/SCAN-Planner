@@ -98,6 +98,12 @@ public:
           if (msg && std::isfinite(msg->data) && msg->data > 0.0)
             runtime_speed_limit_ = msg->data;
         });
+    // 地形档是否启用：关闭时 vy 恢复原始绝对上限，不按 vx 比例缩放。
+    terrain_speed_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/terrain_speed_enabled", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          terrain_speed_enabled_ = msg && msg->data;
+        });
     // 任务控制：/mission/control（"pause" 停 / "resume" 继续）；命令类话题，不锁存
     mission_control_sub_ = create_subscription<std_msgs::msg::String>(
         "/mission/control", rclcpp::QoS(10).reliable(),
@@ -436,7 +442,9 @@ private:
     const double vx_limit =
         runtime_speed_limit_ > 0.0 ? std::min(max_vx_, runtime_speed_limit_) : max_vx_;
     const double vy_limit =
-        max_vx_ > 1e-6 ? max_vy_ * (vx_limit / max_vx_) : max_vy_;
+        terrain_speed_enabled_ && max_vx_ > 1e-6
+            ? max_vy_ * (vx_limit / max_vx_)
+            : max_vy_;
 
     // 期望世界系速度 = 前馈速度 + 位置误差的比例修正
     const Eigen::Vector2d vel_world = clampNorm(
@@ -544,6 +552,9 @@ private:
   // 地形限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。
   double runtime_speed_limit_{0.0};
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
+  // 默认 false：即使状态话题晚到，也先按关闭档的绝对 vy 上限处理。
+  bool terrain_speed_enabled_{false};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr terrain_speed_enabled_sub_;
   double time_lead_{0.2};
   double traj_timeout_extra_{3.0};
   rclcpp::Time traj_recv_time_{0, 0, RCL_ROS_TIME};
