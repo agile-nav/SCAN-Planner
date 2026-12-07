@@ -58,16 +58,16 @@ GPU 渲染使用 **OpenGL 3.3 core**（内置 shader 也是 `#version 330 core`�
 
 ```bash
 source install/setup.bash
-ros2 launch scan_planner run.launch.py \
-  is_real_world:=false navi_mode:=1 sensor_type:=lidar \
+ros2 launch scan_planner run_sim.launch.py \
+  navi_mode:=1 sensor_type:=lidar \
   controller_mode:=closed_loop use_gpu:=false
 ```
 
 
 ```bash
 source install/setup.bash
-ros2 launch scan_planner run.launch.py \
-  is_real_world:=false navi_mode:=1 sensor_type:=lidar \
+ros2 launch scan_planner run_sim.launch.py \
+  navi_mode:=1 sensor_type:=lidar \
   controller_mode:=closed_loop use_gpu:=false \
   use_pcd_map:=true pcd_map_file:=/home/xiaoqi_wen/Desktop/scan/SCAN-Planner/map.pcd
 ```
@@ -92,20 +92,20 @@ RViz2 配置已适配 ROS 2 Humble：Go2 的 RobotModel 使用现有的 `meshes/
 
 `navi_mode:=3` 的参考路径可以带自己的坐标系（例如 `map`）：规划器会通过 TF 把它换算到建图坐标系（`grid_map.frame_id`，默认 `world`）。换算所需的 TF 长时间缺失、或参考系发生明显跳变（定位修正）时，规划器会安全停机并触发重规划，相关阈值见 `fsm.reference_tf_*` 参数。该模式下规划器还会把当前局部轨迹发布到 `/local_path` 话题，便于观察或录制。
 
-控制器模式分为 `open_loop`（开环）和 `closed_loop`（闭环）两种。本次移植保留的核心启动参数包括：`is_real_world`、`navi_mode`、`sensor_type`、`controller_mode`、`use_gpu`、`use_pcd_map`、`pcd_map_file`、`reference_path_file`、`auto_enable`（仿真默认自动放开 `/motion_enabled`；真机忽略该参数，始终等外部使能）和 `obstacle_number`（随机地图障碍数量，默认 500；自检用 0 得到确定性空地图）。
+控制器模式分为 `open_loop`（开环）和 `closed_loop`（闭环）两种。仿真入口 `run_sim.launch.py` 的核心启动参数包括：`navi_mode`、`sensor_type`、`controller_mode`、`use_gpu`、`use_pcd_map`、`pcd_map_file`、`reference_path_file`、`auto_enable`（默认自动放开 `/motion_enabled`）和 `obstacle_number`（随机地图障碍数量，默认 500；自检用 0 得到确定性空地图）。
 
 当 `use_pcd_map:=true` 时，必须提供已有的 PCD 点云地图文件：
 
 ```bash
-ros2 launch scan_planner run.launch.py \
+ros2 launch scan_planner run_sim.launch.py \
   use_pcd_map:=true pcd_map_file:=/absolute/path/to/map.pcd
 ```
 
 `navi_mode:=3` 可以用自带的示例发布器快速试跑（航点写在 `config/reference_path.map.yaml`，坐标系为 `world`）。传入 `reference_path_file` 后，启动文件会额外拉起 `reference_path_publisher`，等里程计就绪后把这条路径发到全局路径话题上：
 
 ```bash
-ros2 launch scan_planner run.launch.py \
-  is_real_world:=false navi_mode:=3 \
+ros2 launch scan_planner run_sim.launch.py \
+  navi_mode:=3 \
   reference_path_file:=$(ros2 pkg prefix scan_planner)/share/scan_planner/config/reference_path.map.yaml
 ```
 
@@ -197,7 +197,7 @@ ros2 launch scan_planner run.launch.py robot:=go2
 ros2 launch scan_planner run.launch.py robot:=go2w
 
 # 不叠加任何档案，纯用通用默认（仿真常用）
-ros2 launch scan_planner run.launch.py robot:=none is_real_world:=false navi_mode:=1
+ros2 launch scan_planner run_sim.launch.py robot:=none navi_mode:=1
 ```
 
 当前仓库自带三份档案。Go2 / Go2-W 的碰撞几何按**两圆并集 == 站立投影矩形**换算
@@ -216,7 +216,7 @@ ros2 launch scan_planner run.launch.py robot:=none is_real_world:=false navi_mod
 > `go2 / go2w` 的 `z_up / z_down` 需要「实测传感器离地高度 h_c + 官方台阶指标」才能定，
 > 在拿到之前沿用通用默认（0.1 / 0.4）。
 
-不显式指定 `robot:=` 时的规则：**真机（`is_real_world:=true`）默认用 `a2` 档案，仿真不叠加任何档案**。
+不显式指定 `robot:=` 时的规则：**默认用 `a2` 档案；`robot:=none` 表示不叠加任何档案**。
 
 ### 机型 × 需要配什么
 
@@ -259,12 +259,12 @@ tools/sim_check.sh go2        # 只跑一个
 > ⚠️ **仿真默认不叠加任何档案**，跑的是通用默认参数（radius 0.25 / offset 0.18 / z 0.1 / 0.4）。
 > 要在仿真里验证某机型的碰撞模型，必须显式带上档案：
 > ```bash
-> ros2 launch scan_planner run.launch.py is_real_world:=false navi_mode:=1 robot:=a2
+> ros2 launch scan_planner run_sim.launch.py navi_mode:=1 robot:=a2
 > ```
 > 注意：改变膨胀半径/偏移后需**重启节点**才生效（膨胀偏移表在 `initMap()` 里构建）。
 
 > **关于 `/motion_enabled`**：规划器和控制器默认要求外部使能（真机=遥控器 START / 按 B）。
-> 仿真没有这个遥控器，`run.launch.py` 的 `auto_enable:=true`（默认）会在仿真下自动放开；
+> 仿真没有这个遥控器，`run_sim.launch.py` 的 `auto_enable:=true`（默认）会在仿真下自动放开；
 > 真机始终需要外部发布 `/motion_enabled=true` 才会规划、才会发 `/cmd_vel`。
 > 需要手动控制时：
 > ```bash

@@ -130,7 +130,7 @@ The generated file is a ROS 2 parameter file containing the flat
 
 ## sim_check.sh —— 三机型主仿真闭环自检
 
-逐个机型拉起 `run.launch.py is_real_world:=false navi_mode:=3 robot:=<机型>`，
+逐个机型拉起 `run_sim.launch.py navi_mode:=3 robot:=<机型>`，
 再用 `sim_check_probe.py` 做闭环检查。
 
 ```bash

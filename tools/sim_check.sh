@@ -2,7 +2,7 @@
 # ============================================================================
 # 文件：tools/sim_check.sh —— 三机型仿真自检
 #
-# 逐个机型拉起“参考路径”仿真栈（is_real_world:=false navi_mode:=3 robot:=<机型>），
+# 逐个机型拉起“参考路径”仿真栈（run_sim.launch.py navi_mode:=3 robot:=<机型>），
 # 然后用 tools/sim_check_probe.py 做闭环自检：
 #   ① 模型身份（12 腿；Go2-W 另含 4 轮）   ② TF world->base
 #   ③ 规划闭环（轨迹 + running + 位移 + 到终点距离 + 障碍间隙）
@@ -134,7 +134,7 @@ echo "场景: ${SCENARIO_NAME} (path=${PATH_FILE}, goal=(${GOAL_X}, ${GOAL_Y}), 
 # 旧 daemon 可能返回过期话题列表，导致“就绪”判断误判。
 ros2 daemon stop >/dev/null 2>&1 || true
 
-LAUNCH_PAT="[r]os2 launch scan_planner run.launch.py"
+LAUNCH_PAT="[r]os2 launch scan_planner run_sim.launch.py"
 LAUNCH_PID=""
 stop_stack() {
   # 用进程组 Kill：ros2 launch 被 SIGKILL 后，子节点会变成孤儿进程，
@@ -175,7 +175,6 @@ for robot in "${ROBOTS[@]}"; do
     continue
   fi
   LAUNCH_ARGS=(
-    is_real_world:=false
     navi_mode:="${NAVI_MODE}"
     robot:="${robot}"
     use_gpu:="${USE_GPU}"
@@ -188,7 +187,7 @@ for robot in "${ROBOTS[@]}"; do
   [ -n "${MAP_SIZE_Y}" ] && LAUNCH_ARGS+=("map_size_y:=${MAP_SIZE_Y}")
   [ -n "${MAP_SIZE_Z}" ] && LAUNCH_ARGS+=("map_size_z:=${MAP_SIZE_Z}")
 
-  setsid ros2 launch scan_planner run.launch.py "${LAUNCH_ARGS[@]}" >"${LOG}" 2>&1 &
+  setsid ros2 launch scan_planner run_sim.launch.py "${LAUNCH_ARGS[@]}" >"${LOG}" 2>&1 &
   LAUNCH_PID=$!
 
   ready=0

@@ -13,7 +13,7 @@
   ./tools/mission_status_check.py --check pause_resume --mode 1
   ./tools/mission_status_check.py --check failed
 
-前置：仿真栈已拉起（run.launch.py is_real_world:=false ...），且本脚本
+前置：仿真栈已拉起（run_sim.launch.py ...），且本脚本
       与栈在同一个 ROS_DOMAIN_ID 下。
 """
 
