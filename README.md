@@ -8,10 +8,10 @@
 
 SCAN-Planner 是一款面向四足机器人导航的空间碰撞感知局部规划器。本分支是原生 ROS 2 自移植版本，适配 Ubuntu 22.04、ROS 2 Humble、C++17 和 `colcon` 构建系统。
 
-> **本分支只保留真机规划/控制/诊断代码。**
-> 仿真栈（Gazebo、传感器仿真、假机器人、步态动画、机型模型）已迁移到独立分支
-> `sim`，并在 `sim-full-2026-12-01` tag 中保留完整快照。
-> 需要仿真时，在 `../SCAN-Planner-sim` worktree 中构建/运行，不影响本目录。
+> **本分支（deploy-ros2）只保留真机规划/控制/诊断代码。**
+> 共享规划器位于 `common-ros2`；仿真栈位于 `sim-ros2`。
+> 真机部署从本分支构建；仿真验证在 `sim-ros2` 上使用 `run_sim.launch.py`。
+> 旧 `sim` 分支和 `sim-full-2026-12-01` tag 仅作历史快照保留。
 
 本仓库是 [wuyi2121/SCAN-Planner](https://github.com/wuyi2121/SCAN-Planner) 的衍生 ROS 2 移植版。核心算法、项目设计与原始研究工作归功于 Han Zheng、Zhe Chen、Yiwen Fu、Ming Yang 和 Tong Qin；ROS 2 适配由本仓库维护者完成，不代表原作者的官方发布或认可。
 
@@ -23,7 +23,8 @@ SCAN-Planner 是一款面向四足机器人导航的空间碰撞感知局部规�
 sudo apt update
 rosdep update
 rosdep install --from-paths src --ignore-src -r -y
-colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --symlink-install --packages-up-to scan_planner \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ```
 
@@ -137,20 +138,19 @@ colcon test-result --verbose
 
 规划器测试覆盖参考路径/参考坐标系、重试退避、轨迹复用、任务状态、目标降级、局部目标、地形限速、机型档案几何等。
 
-## 仿真（独立分支）
+## 仿真验证（sim-ros2）
 
-仿真代码不在此分支。需要时：
+仿真代码不在此分支。需要仿真验证时：
 
 ```bash
-git switch sim
-# 或
-cd ../SCAN-Planner-sim
+git switch sim-ros2
 colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-ros2 launch scan_planner run.launch.py is_real_world:=false navi_mode:=3 ...
+ros2 launch scan_planner run_sim.launch.py navi_mode:=3 ...
 ```
 
-`sim` 分支保留完整的 `src/simulator`、机型描述、`robot_view`、`map.pcd` 与仿真自检工具。
+`sim-ros2` 保留完整的 `src/simulator`、机型描述、`robot_view`、`map.pcd` 与仿真自检工具；
+`common-ros2` 只保留共享规划器代码。
 
 ## 致谢
 
