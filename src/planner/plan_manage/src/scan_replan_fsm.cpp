@@ -205,7 +205,15 @@ namespace scan_planner
     // ---------- 地形速度（平地/楼梯两档） ----------
     // 沿全局轨迹前方采样，超过坡度/高差阈值就降到 stair 速度。
     // 具体算法与参数含义见 plan_manage/terrain_speed_governor.h。
-    terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", true);
+    terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", false);
+    // 关闭地形限速时恢复的原始机器人速度/加速度；与地形档分开，避免把
+    // manager.max_vel 降到 0.75 后地形档 1.0 被 setRuntimeLimits() 钳回。
+    terrain_speed_off_ = load_parameter<double>(node_, "fsm.speed_off", 0.75);
+    terrain_acc_off_ = load_parameter<double>(node_, "fsm.acc_off", 1.0);
+    if (!std::isfinite(terrain_speed_off_) || terrain_speed_off_ <= 0.0)
+      throw std::runtime_error("fsm.speed_off must be a positive finite number (m/s)");
+    if (!std::isfinite(terrain_acc_off_) || terrain_acc_off_ <= 0.0)
+      throw std::runtime_error("fsm.acc_off must be a positive finite number (m/s^2)");
     terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
     terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
     terrain_acc_flat_ = load_parameter<double>(node_, "fsm.acc_flat", 0.0);
@@ -371,12 +379,26 @@ namespace scan_planner
         cfg.acc_stair = cfg.acc_flat;
       }
       terrain_governor_.configure(cfg);
-      current_speed_limit_ = planner_manager_->currentMaxVel();
-      current_acc_limit_ = planner_manager_->currentMaxAcc();
+      if (!terrain_speed_enable_)
+      {
+        // 默认关闭：使用原始 off 值，而不是基准 max_vel/max_acc。
+        const double off_v = std::min(terrain_speed_off_, planner_manager_->baseMaxVel());
+        const double off_a = std::min(terrain_acc_off_, planner_manager_->baseMaxAcc());
+        current_speed_limit_ = off_v;
+        current_acc_limit_ = off_a;
+        planner_manager_->setRuntimeLimits(off_v, off_a);
+      }
+      else
+      {
+        current_speed_limit_ = planner_manager_->currentMaxVel();
+        current_acc_limit_ = planner_manager_->currentMaxAcc();
+      }
       RCLCPP_INFO(node_->get_logger(),
-                  "[terrain] enable=%d flat=%.2fm/s stair=%.2fm/s "
-                  "acc_flat=%.2f acc_stair=%.2f enter_slope=%.3f lookahead=%.2fm",
-                  static_cast<int>(terrain_speed_enable_), cfg.speed_flat, cfg.speed_stair,
+                  "[terrain] enable=%d off=%.2fm/s off_acc=%.2f "
+                  "flat=%.2fm/s stair=%.2fm/s acc_flat=%.2f acc_stair=%.2f "
+                  "enter_slope=%.3f lookahead=%.2fm",
+                  static_cast<int>(terrain_speed_enable_), terrain_speed_off_,
+                  terrain_acc_off_, cfg.speed_flat, cfg.speed_stair,
                   cfg.acc_flat, cfg.acc_stair, cfg.stair_enter_slope,
                   terrain_stair_lookahead_);
     }
@@ -425,6 +447,8 @@ namespace scan_planner
     // 地形限速：控制器/运动学仿真订阅；transient_local 让晚启动的节点也能拿到最新值。
     speed_limit_pub_ = node_->create_publisher<std_msgs::msg::Float64>(
         "planning/speed_limit", rclcpp::QoS(1).reliable().transient_local());
+    terrain_speed_enabled_pub_ = node_->create_publisher<std_msgs::msg::Bool>(
+        "planning/terrain_speed_enabled", rclcpp::QoS(1).reliable().transient_local());
     // 发布调试数据（给 RViz 显示）
     self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
         // 发布机器人外形（前后两个圆柱的 Marker）
@@ -455,6 +479,7 @@ namespace scan_planner
     // 先把当前（基准）限速发一次，控制器/仿真不必等第一次地形检测。
     last_speed_limit_pub_ = start_wall_time_;
     publishSpeedLimit();
+    publishTerrainSpeedEnabled();
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -5575,6 +5600,15 @@ namespace scan_planner
     last_speed_limit_pub_ = node_->now();
   }
 
+  void SCANReplanFSM::publishTerrainSpeedEnabled()
+  {
+    if (!terrain_speed_enabled_pub_)
+      return;
+    std_msgs::msg::Bool msg;
+    msg.data = terrain_speed_enable_;
+    terrain_speed_enabled_pub_->publish(msg);
+  }
+
   void SCANReplanFSM::applySpeedLimit(double v_max, double a_max, const char *source)
   {
     if (!planner_manager_)
@@ -5654,7 +5688,7 @@ namespace scan_planner
   {
     if (!terrain_speed_enable_)
     {
-      resetTerrainSpeedLimit();
+      applySpeedLimit(terrain_speed_off_, terrain_acc_off_, "terrain_off");
       return;
     }
 

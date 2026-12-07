@@ -178,7 +178,11 @@ scan_planner_node:
     #   算法的唯一权威说明在 plan_manage/terrain_speed_governor.h（含 gtest），
     #   本段注释只解释参数含义。
     # ==========================================================================
-    fsm.terrain_speed_enable: true
+    # 默认关闭地形限速：使用 fsm.speed_off / fsm.acc_off（原始机器人参数）。
+    fsm.terrain_speed_enable: false
+    # 关闭地形限速时的原始速度/加速度；与平地/楼梯地形档分开。
+    fsm.speed_off: 0.75
+    fsm.acc_off: 1.0
     # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
     fsm.speed_flat: 1.0
     # 楼梯/台阶速度（m/s）；平地 1.0 的一半

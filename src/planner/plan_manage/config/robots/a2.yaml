@@ -34,6 +34,7 @@ scan_planner_node:
     # 实测：A* 失败全是 SEARCH_ERR(ret=2)、失败段长中位 1.56 m/最大 3.35 m，
     # 端点都在 100 的池子内，但绕行通路可能被池子卡住 ⇒ 本轮实验放大到 160
     manager.a_star_pool_size: 160
+    # 硬上限：给地形档的平地 1.0 留空间；关闭档由 fsm.speed_off=0.75 控制。
     manager.max_vel: 1.0
     optimization.max_vel: 1.0
     manager.max_acc: 1.5
@@ -68,10 +69,12 @@ scan_planner_node:
 closed_loop_controller:
   ros__parameters:
     # 闭环控制器的前进速度上限(米/秒)
+    # 硬上限 1.0；关闭地形限速时由 speed_limit=0.75 收窄。
     max_vx: 1.0
-    max_vy: 0.35
-    # 转向角速度上限(弧度/秒)
-    max_vyaw: 1.0
+    # 关闭档 vy 使用绝对上限；地形档按 vx_limit/max_vx 缩放。
+    max_vy: 0.30
+    # 转向角速度上限(弧度/秒)：不随地形速度缩放
+    max_vyaw: 0.80
 
 # 以下不是节点参数，由 run.launch.py 读取使用
 robot_topics:
