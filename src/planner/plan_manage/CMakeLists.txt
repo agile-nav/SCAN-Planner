@@ -7,12 +7,10 @@
 #     2. 要生成哪些可执行程序（add_executable）
 #     3. 哪些文件要安装到 share 目录（install）
 #
-# 【本包会生成 5 个可执行程序】
+# 【本包会生成 3 个可执行程序】
 #   scan_planner_node     规划器主程序（最重要）
 #   closed_loop_controller 闭环控制器
-#   open_loop_controller   开环控制器
-#   quadruped_kinematic_sim      假机器人
-#   quadruped_gait_publisher     步态动画
+#   open_loop_controller   开环控制器（理想执行 / dry-run）
 # ============================================================================
 cmake_minimum_required(VERSION 3.8)
 # 注意：包名叫 scan_planner，但目录名是 plan_manage（两者不一致是历史原因）。
@@ -26,9 +24,6 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 find_package(ament_cmake REQUIRED)
 
-# 仿真烟测默认不跑：它要起完整仿真栈，耗时长且依赖 DDS/运行时环境。
-# 需要时用 -DENABLE_SIM_TESTS=ON 构建，再 colcon test --ctest-args -L sim。
-option(ENABLE_SIM_TESTS "Enable simulation smoke tests in CTest" OFF)
 find_package(ament_index_cpp REQUIRED)
 find_package(bspline_opt REQUIRED)
 find_package(Eigen3 REQUIRED)
@@ -59,8 +54,8 @@ target_include_directories(scan_planner_node PRIVATE include)
 ament_target_dependencies(scan_planner_node ${scan_planner_dependencies})
 target_link_libraries(scan_planner_node Eigen3::Eigen)
 
-# 下面用一个循环批量生成 4 个较小的可执行程序，它们的依赖是一样的。
-foreach(target open_loop_controller closed_loop_controller quadruped_kinematic_sim quadruped_gait_publisher)
+# 下面用一个循环批量生成 2 个较小的可执行程序，它们的依赖是一样的。
+foreach(target open_loop_controller closed_loop_controller)
   add_executable(${target} src/${target}.cpp)
   target_include_directories(${target} PRIVATE include)
   ament_target_dependencies(${target}
@@ -73,7 +68,6 @@ endforeach()
 # launch/config 装到 share/scan_planner（运行时靠它找参数文件和启动脚本）。
 install(TARGETS
   scan_planner_node open_loop_controller closed_loop_controller
-  quadruped_kinematic_sim quadruped_gait_publisher
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)
@@ -152,11 +146,6 @@ if(BUILD_TESTING)
     test/test_fsm_config.py
     PYTHON_EXECUTABLE /usr/bin/python3
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
-  ament_add_pytest_test(
-    test_launch_config
-    test/test_launch_config.py
-    PYTHON_EXECUTABLE /usr/bin/python3
-    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "${_pytest_disable_plugin_autoload}")
 
   # 启动测试：把发布器 / 规划器真正起起来，验证动态 TF / 急停超时下的行为
@@ -166,15 +155,6 @@ if(BUILD_TESTING)
   add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
 
-  # 可选：把 empty_3m 仿真烟测挂进 CTest（默认关闭，避免拖慢日常 colcon test）。
-  if(ENABLE_SIM_TESTS)
-    add_test(NAME sim_check_empty_3m
-             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/sim_check.sh
-                     --scenario empty_3m)
-    set_tests_properties(sim_check_empty_3m PROPERTIES
-                         LABELS sim
-                         TIMEOUT 600)
-  endif()
 endif()
 
 ament_package()
