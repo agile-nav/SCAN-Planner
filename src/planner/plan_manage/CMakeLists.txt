@@ -116,6 +116,10 @@ if(BUILD_TESTING)
   target_include_directories(test_goal_degrade_utils PRIVATE include)
   target_link_libraries(test_goal_degrade_utils Eigen3::Eigen)
 
+  # 全局引导空间采样：点太少减小步长，点太多增大步长，ts 不变
+  ament_add_gtest(test_guide_sampling_utils test/test_guide_sampling_utils.cpp)
+  target_include_directories(test_guide_sampling_utils PRIVATE include)
+
   # 局部目标纯函数：前视夹紧、路径投影、前视点被占/兜底点选择
   ament_add_gtest(test_local_target_utils test/test_local_target_utils.cpp)
   target_include_directories(test_local_target_utils PRIVATE include)

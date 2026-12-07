@@ -234,6 +234,15 @@ namespace scan_planner
     double vel_tolerance_, acc_tolerance_;
     // 相邻两个 B 样条控制点之间的距离（决定轨迹的“精细程度”）
     double ctrl_pt_dist;                  // distance between adjacient B-spline control points
+    // 全局引导空间采样自适应参数：只改空间步长，ts 不变。
+    int guide_min_points_{8};
+    int guide_max_points_{40};
+    double guide_min_step_{0.05};
+    double guide_max_step_{0.50};
+    // mode3 局部初始路径策略
+    bool reuse_previous_traj_{true};
+    bool local_poly_fallback_{true};
+    std::string mode3_initial_priority_{"external_poly_local"};
     double feasibility_tolerance_;        // permitted ratio of vel/acc exceeding limits
     double planning_horizon_;
     // 时间重分配上限：ratio 超过它说明几何路径本身不可执行，直接拒绝而不是无限拉长时间

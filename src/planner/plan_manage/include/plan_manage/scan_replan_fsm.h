@@ -93,6 +93,21 @@ namespace scan_planner
       EMERGENCY_STOP
     };
     // 三种“目标来源”模式。= 1/2/3 与参数 fsm.navi_mode 对应。
+    enum class GlobalWaitKind
+    {
+      None,
+      TaskFailure,
+      Degrade,
+    };
+    enum class DegradePhase
+    {
+      None,
+      RequestOriginal,
+      RequestDegraded,
+      LocalRebuild,
+      Truncate,
+    };
+
     enum NAVI_MODE
     {
       MANUAL_TARGET = 1,
@@ -120,6 +135,8 @@ namespace scan_planner
     double body_height_;
     std::string self_inflation_frame_id_;
     std::string reference_frame_id_;
+    // mode3 重新生成局部初始路径的优先级
+    std::string mode3_initial_priority_{"external_poly_local"};
     double reference_tf_max_age_{0.3}, reference_tf_grace_{0.5};
     double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
 
@@ -349,6 +366,23 @@ namespace scan_planner
     // 降级搜索半径上限（米）：<=0 关闭降级，退回"沿轨迹截断"的旧行为。
     //   1.0 m 覆盖"目标落在最大障碍块中心"的最坏情况（膨胀后需外移约 0.65 m）。
     double goal_degrade_radius_{1.0};
+    // 降级时先请求外部全局路径
+    bool degrade_external_enable_{true};
+    int degrade_external_max_attempts_{3};
+    int degrade_original_attempts_{2};
+    double degrade_external_timeout_{1.0};
+    double degrade_endpoint_tolerance_{0.5};
+    bool degrade_request_original_first_{true};
+    bool degrade_external_pending_{false};
+    bool degrade_external_skip_{false};
+    bool degrade_external_exhausted_{false};
+    bool degrade_original_tried_{false};
+    int degrade_external_attempts_{0};
+    rclcpp::Time degrade_external_deadline_{0, 0, RCL_ROS_TIME};
+    GlobalWaitKind wait_kind_{GlobalWaitKind::None};
+    DegradePhase degrade_phase_{DegradePhase::None};
+    Eigen::Vector3d degrade_external_goal_{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d degrade_external_candidate_{Eigen::Vector3d::Zero()};
     // 目标格空闲（occ==0）时，连续失败多少次才升级为「圆盘 + A*」完整验证。
     //   0 = 每次都验证（最严格，但对正常目标有白花开销）；
     //   默认 5：先按普通路径重试几次，仍失败才怀疑「站得住但去不了」。
@@ -560,6 +594,8 @@ namespace scan_planner
     // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
     bool resumeAsArrivalIfAtGoal();
     bool tryDegradeTarget(const Eigen::Vector3d &goal_pt);
+    bool publishGoalRequest(const Eigen::Vector3d &goal, const char *reason);
+    void handleDegradeExternalWait();
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
 
