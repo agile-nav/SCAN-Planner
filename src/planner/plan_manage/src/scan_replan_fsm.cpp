@@ -85,7 +85,7 @@ namespace scan_planner
     // 是否已从首帧里程计记录下目标高度
     rviz_height_ready_ = false;
     // 底盘是否正在原地转向（会暂停轨迹时钟）
-    go2_execution_frozen_ = false;
+    execution_frozen_ = false;
     // 自动恢复开关 / 是否需要悬停停下 / 是否正在从急停恢复
     flag_escape_emergency_ = true;
     need_hover_stop_ = false;
@@ -369,15 +369,19 @@ namespace scan_planner
     safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                              // 50ms 定时器 → 碰撞安全检查 checkCollisionCallback
                                              std::bind(&SCANReplanFSM::checkCollisionCallback, this));
+    // 启动自检：确认冻结信号的发布端（控制器）接上了（见 checkExecutionFrozenLink）
+    startup_link_timer_ = node_->create_wall_timer(
+        std::chrono::seconds(5),
+        std::bind(&SCANReplanFSM::checkExecutionFrozenLink, this));
     // ---------- 第6步：订阅话题 ----------
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         // 订阅里程计：机器人真实位置/速度/姿态
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&SCANReplanFSM::odometryCallback, this, std::placeholders::_1));
     // 订阅“底盘是否冻结”：原地转向时让规划器暂停轨迹时钟
-    go2_execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
-        "planning/go2_execution_frozen", 10,
-        std::bind(&SCANReplanFSM::go2ExecutionFrozenCallback, this, std::placeholders::_1));
+    execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "planning/execution_frozen", 10,
+        std::bind(&SCANReplanFSM::executionFrozenCallback, this, std::placeholders::_1));
     // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续）；命令类话题，不锁存
     // 外部使能：/motion_enabled（遥控器 START/B）；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     //   注意：VOLATILE ⇒ 节点重启后拿不到“上一次的锁存值”，必须等发布端再次发 true。
@@ -1467,10 +1471,39 @@ namespace scan_planner
   }
 
   // 回调：底盘告诉规划器“我正在原地转向，先别推进轨迹”（消息是 true/false）。
-  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
+  void SCANReplanFSM::executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
   {
     // 记录底盘是否“冻结”（正在原地转向）
-    go2_execution_frozen_ = msg->data;
+    execution_frozen_ = msg->data;
+  }
+
+  // 启动自检：冻结信号的发布者数量。
+  //   规划器是订阅端，控制器是唯一发布端。若控制器跑的是旧版本（发布旧话题名）
+  //   或压根没起，这里会一直是 0 —— 两端都不会报错，行为却退化成"原地转向时
+  //   轨迹时钟照走"。每 5 s 查一次，连续 3 次为 0 才告警，避免启动时序误报。
+  void SCANReplanFSM::checkExecutionFrozenLink()
+  {
+    const size_t publishers =
+        execution_frozen_sub_ ? execution_frozen_sub_->get_publisher_count() : 0;
+    ++link_check_attempts_;
+    if (publishers > 0)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=%zu",
+                  publishers);
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+      return;
+    }
+    if (link_check_attempts_ >= 3)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=0 "
+                  "action=warn hint=\"controller not running, or planner/controller build "
+                  "mismatch (both nodes must come from the same build)\"");
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+    }
   }
 
   // 处理上面的“冻结”信号：
@@ -1552,7 +1585,7 @@ namespace scan_planner
     }
 
     // 原有逻辑：底盘原地转向 / 外部未使能期间 → 冻结轨迹时钟
-    if (go2_execution_frozen_ || !motion_enabled_)
+    if (execution_frozen_ || !motion_enabled_)
     {
       info->start_time_ += rclcpp::Duration::from_seconds(dt);
       // 【同一把尺子】hard_cap 用的是"墙钟自提交以来的秒数"，冻结期间也不该计入：
@@ -1790,7 +1823,7 @@ namespace scan_planner
 
     exec_no_progress_ = (now - exec_progress_time_).seconds() >= stuck_window_ &&
                         odom_vel_.norm() < status_speed_tol_ &&
-                        !go2_execution_frozen_;
+                        !execution_frozen_;
   }
 
   // 沿实际走过路径回退 distance 米，返回该点（保证是机器人真实走过的位置）

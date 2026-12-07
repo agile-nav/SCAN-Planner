@@ -235,7 +235,7 @@ namespace scan_planner
     bool trigger_{false}, have_target_{false}, have_odom_{false}, have_new_target_{false};
     bool preset_started_{false};
     bool rviz_height_ready_{false};
-    bool go2_execution_frozen_{false};
+    bool execution_frozen_{false};
     // 外部使能（/motion_enabled，遥控器 START/B）：false 时冻结轨迹不规划不下发
     bool motion_enabled_{false};
     // 无外部使能时的初始值：真机默认 false（必须等 START）；仿真由 launch 置 true 才能跑起来
@@ -467,10 +467,13 @@ namespace scan_planner
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
     // 两个定时器：exec_timer_ 每 10ms 驱动状态机；safety_timer_ 每 50ms 查碰撞
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_, self_inflation_timer_;
+    // 启动自检：确认冻结信号（/planning/execution_frozen）有发布端
+    rclcpp::TimerBase::SharedPtr startup_link_timer_;
+    int link_check_attempts_{0};
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
-    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motion_enabled_sub_;
     // 任务控制：/mission/control（pause 停 / resume 继续）
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mission_control_sub_;
@@ -669,7 +672,9 @@ namespace scan_planner
     //   同一条路径被周期性重发时必须保持幂等，暂停期间换了目标则必须重置。
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
-    void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    void executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    // 启动自检：冻结信号（/planning/execution_frozen）的发布者数量
+    void checkExecutionFrozenLink();
 
     bool checkCollision();
 
