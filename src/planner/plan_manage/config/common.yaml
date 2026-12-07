@@ -167,7 +167,9 @@ scan_planner_node:
     # 地形速度（平地/楼梯两档）
     #   沿全局参考轨迹前方 stair_lookahead 米采样，算 |dz|/ds 与相邻高差；
     #   超过进入阈值并持续 confirm_time 后切到楼梯速度，低于退出阈值并持续
-    #   exit_time 后回平地速度。设计说明见 docs/地形自适应速度方案.md。
+    #   exit_time 后回平地速度。
+    #   算法的唯一权威说明在 plan_manage/terrain_speed_governor.h（含 gtest），
+    #   本段注释只解释参数含义。
     # ==========================================================================
     fsm.terrain_speed_enable: true
     # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
