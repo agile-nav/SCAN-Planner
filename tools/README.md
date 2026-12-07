@@ -1,5 +1,19 @@
 # Tools
 
+## 仿真测试分层
+
+按功能范围运行测试，避免每次跑全部仿真；安全不变量在所有场景都必须通过：
+
+```bash
+tools/run_sim_tests.sh safety        # TF/急停/门控/完全封闭走廊
+tools/run_sim_tests.sh global_path   # 全局路径策略
+tools/run_sim_tests.sh terrain       # 地形速度模式
+tools/run_sim_tests.sh z             # z 场景 / 3D A*
+tools/run_sim_tests.sh all           # 全部规划器测试
+```
+
+脚本只运行单元/启动/仿真测试，不控制真机。
+
 ## 日志查询与审计
 
 ```bash
