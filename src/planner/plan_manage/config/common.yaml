@@ -257,6 +257,20 @@ scan_planner_node:
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
+    # ---- 地图可视化点云降采样（只影响新话题，不影响规划/原话题） ----
+    # 原 /grid_map/occupancy 与 /grid_map/occupancy_inflate 保持 5cm、20Hz 不变；
+    # 新话题 /grid_map/occupancy_inflate_downsampled 只发降采样后的膨胀点云。
+    # 规划器直接读内存中的 5cm 膨胀层做碰撞检测，不订阅这些话题。
+    # publish_voxel_size：0=新话题也发全分辨率；0.10=每 10cm 大块只发一个质心点。
+    #   块内只要有一个被占的 5cm 格子，就发一个点；不会漏掉薄墙。
+    grid_map.publish_voxel_size: 0.10
+    # 只发外皮：六个邻居都被占的内部格不输出。显示轮廓不变，点数更少。
+    grid_map.publish_surface_only: true
+    # 新话题的发布频率；原话题的 bbox/TF/点云仍保持 20Hz。
+    grid_map.publish_rate: 20.0
+    # 前端订阅新话题时，把点大小设为 0.10m，才能和降采样块大小匹配；
+    # 想在新话题上恢复 5cm 全量点云，把上面两项改成 0.0 / false。
+
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
     manager.max_vel: 1.0
     # 物理限制：最大加速度(米/秒²)
