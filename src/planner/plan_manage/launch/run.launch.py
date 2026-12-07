@@ -1,19 +1,22 @@
 # ============================================================================
-# 文件：launch/run.launch.py —— 真机规划器主启动入口
+# 文件：launch/run.launch.py —— 最常用的启动入口
 #
 # 【怎么用】
-#   ros2 launch scan_planner run.launch.py navi_mode:=3 robot:=a2
+#   ros2 launch scan_planner run.launch.py is_real_world:=false navi_mode:=1 \
+#     sensor_type:=lidar controller_mode:=closed_loop use_gpu:=false
 #
 # 【这个文件做的事情】
-#   1. 叠加 common.yaml → 机型档案 → 命令行参数
+#   1. 根据 is_real_world 决定连“真机”还是“仿真”的话题
 #   2. 启动规划器 scan_planner_node
-#   3. 启动控制器（open_loop / closed_loop）
-#   4. 可选：启动 reference_path_publisher（navi_mode=3 的示例/测试路径）
+#   3. 启动机器人模型显示 robot_state_publisher
+#   4. 启动控制器（开环或闭环），仿真时再加上假机器人和步态动画
+#   5. 仿真时顺便把 simulator.launch.py（造地图+传感器）也拉起来
 #
-# 【说明】仿真栈（Gazebo、传感器仿真、假机器人、步态动画、机型模型显示）
-#   已迁移到独立分支 sim；本文件只保留真机路径。
+# 【重要概念】remappings = 话题改名。
+#   规划器内部写的是 body_pose，但真机上真实话题叫 /lio/robo/odom，
+#   这里就把两者“接”起来。仿真时则接到 /quad_0/body_pose。
 # ============================================================================
-"""Main ROS 2 launch entry point for the real-robot planner."""
+"""Main ROS 2 launch entry point for simulation and real-robot remapping."""
 
 import os
 import sys
@@ -22,20 +25,31 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
-from launch.substitutions import LaunchConfiguration
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    LogInfo,
+    OpaqueFunction,
+)
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 
+# 机型档案/model 相关逻辑统一在 robot_profile.py，避免多个 launch 各维护一份。
 from robot_profile import (
     as_bool as _as_bool,
     load_robot_profile as _load_robot_profile,
     profile_params as _profile_params,
+    robot_description_command as _robot_description_command,
 )
 
 
+# 真正干活的函数：在这里根据参数决定启动哪些节点、做哪些话题重映射。
+# 用 OpaqueFunction 包裹，是为了能在“运行时”拿到参数值再决定。
 def _setup(context):
     scan_share = get_package_share_directory("scan_planner")
     common_yaml = os.path.join(scan_share, "config", "common.yaml")
+    is_real = _as_bool(LaunchConfiguration("is_real_world").perform(context))
     use_sim_time = _as_bool(LaunchConfiguration("use_sim_time").perform(context))
     log_level = LaunchConfiguration("log_level").perform(context).strip().lower()
     if log_level not in ("debug", "info", "warn", "error", "fatal"):
@@ -55,6 +69,8 @@ def _setup(context):
         raise RuntimeError(
             "navi_mode=2 requires keypoints_file to reference a ROS 2 parameter YAML"
         )
+    # reference_path_file：可选参数，指定后额外拉起自带的参考路径发布器，
+    # 用参数文件里的示例航点驱动 navi_mode=3（只在 mode 3 下才有意义）。
     if reference_path_file and navi_mode != 3:
         raise RuntimeError("reference_path_file is only valid when navi_mode=3")
     if reference_path_file and not os.path.isfile(reference_path_file):
@@ -62,13 +78,29 @@ def _setup(context):
             "reference_path_file must reference an existing ROS 2 parameter YAML"
         )
 
-    # 机型档案：默认 a2；robot:=none 表示不叠加档案（只用 common.yaml）。
-    robot = LaunchConfiguration("robot").perform(context).strip() or "a2"
+    # ---- 机型档案（robot profile）----
+    # 机型相关的东西（机器人尺寸、速度上限、地图尺寸、真机话题名、初始位置）放在
+    # config/robots/<机型>.yaml 里，换机型只要加一个档案、启动时换名字，不必改代码：
+    #   robot:=a2    叠加 config/robots/a2.yaml
+    #   robot:=none  不叠加，纯用 common.yaml / common.yaml 的通用默认（仿真常用）
+    # 不显式指定时：真机默认用 a2 档案，仿真不叠加。
+    robot = LaunchConfiguration("robot").perform(context).strip()
+    if not robot:
+        robot = "a2" if is_real else "none"
+    if is_real and robot == "none":
+        raise RuntimeError(
+            "is_real_world:=true requires a robot profile; use robot:=a2|go2|go2w")
     profile = {} if robot == "none" else _load_robot_profile(scan_share, robot)
+    robot_meta = profile.get("robot")
+    if robot != "none" and not robot_meta:
+        raise RuntimeError(
+            "robot profile '%s' is missing the 'robot' metadata section" % robot)
     profile_topics = profile.get("robot_topics", {}) or {}
+    profile_path = "" if robot == "none" else os.path.join(
+        scan_share, "config", "robots", robot + ".yaml")
 
-    # 初始位置：命令行 > 档案 robot_topics.init > 按导航模式的默认值。
-    # 只有 open_loop_controller 使用它；真机位姿由 LIO/驱动提供。
+    # 初始位置优先级：命令行 init_x/init_y/init_z > 档案例 robot_topics.init
+    # > 按导航模式给的默认值（navi_mode=1 与其余模式的起点不同）。
     mode_default_init = (-19.0, 1.0, 0.25) if navi_mode == 1 else (-5.5, 5.5, 0.5)
     profile_init = profile_topics.get("init")
     if profile_init is not None and len(profile_init) != 3:
@@ -80,36 +112,61 @@ def _setup(context):
         initial_position.append(default if value == "" else float(value))
     init_x, init_y, init_z = initial_position
 
-    # 真机话题名：机型档案 robot_topics 优先，否则使用 A2/LIO 的默认约定。
-    body_pose = profile_topics.get("body_pose", "/lio/robo/odom")
-    sensor_pose = profile_topics.get("sensor_pose", "/lio/imu/odom")
-    cloud = profile_topics.get("cloud", "/lio/cloud_world")
-    depth = profile_topics.get("depth", "/camera/aligned_depth_to_color/image_raw")
-    cmd_vel = profile_topics.get("cmd_vel", "/cmd_vel")
-    motion_enabled = profile_topics.get("motion_enabled", "/motion_enabled")
-    cloud_is_world = bool(profile_topics.get("cloud_is_world", True))
-    need_extrinsic = bool(profile_topics.get("need_extrinsic", True))
+    # 下面这段是“二选一”：
+    #   if 分支 = 真机：话题接 LIO 里程计/激光；相机内参由机型档案提供；
+    #   else 分支 = 仿真：话题接 /quad_0/*，点云已经是世界系、不需要外参。
+    # 真机话题名优先取机型档案里的 robot_topics；档案没写就用下面这组默认
+    # （当前按 A2 上实际运行的 LIO/super_lio 配置，点云已在世界系下）。
+    if is_real:
+        body_pose = profile_topics.get("body_pose", "/lio/robo/odom")
+        sensor_pose = profile_topics.get("sensor_pose", "/lio/imu/odom")
+        cloud = profile_topics.get("cloud", "/lio/cloud_world")
+        depth = profile_topics.get("depth", "/camera/aligned_depth_to_color/image_raw")
+        cmd_vel = profile_topics.get("cmd_vel", "/cmd_vel")
+        motion_enabled = profile_topics.get("motion_enabled", "/motion_enabled")
+        cloud_is_world = bool(profile_topics.get("cloud_is_world", True))
+        need_extrinsic = bool(profile_topics.get("need_extrinsic", True))
+    else:
+        body_pose = "/quad_0/body_pose"
+        sensor_pose = "/quad_0/camera_pose" if sensor_type == "depth" else "/quad_0/lidar_pose"
+        cloud = "/quad_0/cloud"
+        depth = "/quad_0/depth"
+        cmd_vel = "/quad_0/cmd_vel"
+        motion_enabled = "/motion_enabled"
+        cloud_is_world = True
+        need_extrinsic = False
 
     common = {"use_sim_time": use_sim_time}
 
     def log_args(node_name):
         return ["--ros-args", "--log-level", f"{node_name}:={log_level}"]
 
+    # 外部使能 /motion_enabled 的初始值：
+    #   真机必须等遥控器 START（默认 false）；仿真没有遥控器，默认放开，
+    #   否则规划器和控制器会一直等使能信号、机器人不动。
+    auto_enable = _as_bool(LaunchConfiguration("auto_enable").perform(context))
+    motion_default = (not is_real) if auto_enable else False
+    # 机型档案里与各节点对应的参数段（没有就是空 dict，等于不覆盖）
+    planner_profile_params = _profile_params(profile, "scan_planner_node")
+    controller_profile_params = _profile_params(profile, "closed_loop_controller")
+    sim_profile_params = _profile_params(profile, "quadruped_kinematic_sim")
+    gait_profile_params = _profile_params(profile, "quadruped_gait_publisher")
     planner_overrides = {
         **common,
         "fsm.navi_mode": navi_mode,
-        # 真机始终等待外部 /motion_enabled=true（遥控器 START / 按 B）。
-        "fsm.motion_enabled_default": False,
+        "fsm.motion_enabled_default": motion_default,
         "grid_map.sensor_type": sensor_type,
         "grid_map.cloud_is_world": cloud_is_world,
         "grid_map.need_extrinsic": need_extrinsic,
     }
-
+    # ---- 节点 1：规划器本体（最重要）----
+    # parameters 按顺序叠加：先 common.yaml，再机型档案，再（可选）航点文件，最后覆盖项。
     actions = [
         LogInfo(msg=(
             f"[scan_planner] startup robot={robot} navi_mode={navi_mode} "
-            f"sensor={sensor_type} controller={controller_mode} "
-            f"log_level={log_level} init=({init_x:.2f},{init_y:.2f},{init_z:.2f})"
+            f"sensor={sensor_type} controller={controller_mode} real={str(is_real).lower()} "
+            f"motion_enabled={str(motion_default).lower()} log_level={log_level} "
+            f"init=({init_x:.2f},{init_y:.2f},{init_z:.2f})"
         )),
         Node(
             package="scan_planner",
@@ -117,7 +174,7 @@ def _setup(context):
             name="scan_planner_node",
             output="screen",
             arguments=log_args("scan_planner_node"),
-            parameters=[common_yaml, _profile_params(profile, "scan_planner_node")]
+            parameters=[common_yaml, planner_profile_params]
             + ([keypoints_file] if keypoints_file else [])
             + [planner_overrides],
             remappings=[
@@ -127,18 +184,39 @@ def _setup(context):
                 ("depth", depth),
                 ("motion_enabled", motion_enabled),
                 ("move_base_simple/goal", "/move_base_simple/goal"),
-                # navi_mode=3 的输入：外部全局规划器发布的路径。
+                # navi_mode=3 的输入：外部给的全局路径（真机上是 global_planner 发出的）
                 ("initial_path", "/global_path"),
-                # 规划器额外把当前局部轨迹发出来，方便观察/录制。
+                # 规划器额外把当前局部轨迹发出来，方便观察/录制
                 ("local_path", "/local_path"),
             ],
-        ),
+        )
     ]
+    # ---- 节点 2：机器人模型显示（仅仿真）----
+    # 用 xacro 生成 robot_description，让 RViz 能画出当前机型的机器人外形
+    # （模型由机型档案的 robot 段决定）。
+    # 真机上机器人模型与 TF 由宇树自身的驱动栈提供，重复发布反而会冲突，
+    # 所以只在仿真（is_real_world:=false）时启动这个节点。
+    if not is_real:
+        actions.append(
+            Node(
+                package="robot_state_publisher",
+                executable="robot_state_publisher",
+                name="robot_state_publisher",
+                output="screen",
+                arguments=log_args("robot_state_publisher"),
+                parameters=[
+                    common,
+                    {"robot_description": Command(_robot_description_command(robot_meta))},
+                ],
+            )
+        )
 
     if controller_mode == "open_loop":
         actions.append(
             Node(
                 package="scan_planner",
+    # ---- 控制器（方案 A）：开环 ----
+    # 直接把轨迹当成里程计，不做控制。适合单独看规划效果。
                 executable="open_loop_controller",
                 name="open_loop_controller",
                 output="screen",
@@ -158,16 +236,14 @@ def _setup(context):
         actions.append(
             Node(
                 package="scan_planner",
+    # ---- 控制器（方案 B）：闭环（默认）----
+    # 真正算速度指令 cmd_vel。真机发到 /cmd_vel，仿真发到 /quad_0/cmd_vel。
                 executable="closed_loop_controller",
                 name="closed_loop_controller",
                 output="screen",
                 arguments=log_args("closed_loop_controller"),
-                parameters=[
-                    common_yaml,
-                    _profile_params(profile, "closed_loop_controller"),
-                    common,
-                    {"motion_enabled_default": False},
-                ],
+                parameters=[common_yaml, controller_profile_params, common,
+                            {"motion_enabled_default": motion_default}],
                 remappings=[
                     ("body_pose", body_pose),
                     ("cmd_vel", cmd_vel),
@@ -175,8 +251,37 @@ def _setup(context):
                 ],
             )
         )
+        if not is_real:
+            actions.append(
+                Node(
+                    package="scan_planner",
+    # ---- 假机器人（仅仿真）----
+    # 接收 cmd_vel 算出位置，再发 body_pose，和控制器组成闭环。
+                    executable="quadruped_kinematic_sim",
+                    name="quadruped_kinematic_sim",
+                    output="screen",
+                    arguments=log_args("quadruped_kinematic_sim"),
+                    parameters=[
+                        common_yaml,
+                        sim_profile_params,
+                        common,
+                        {
+                            "init_x": init_x,
+                            "init_y": init_y,
+                            "init_z": init_z,
+                            "publish_tf": False,
+                        },
+                    ],
+                    remappings=[
+                        ("body_pose", "/quad_0/body_pose"),
+                        ("cmd_vel", "/quad_0/cmd_vel"),
+                    ],
+                )
+            )
 
-    # 可选：自带的参考路径发布器（navi_mode=3 的示例/测试路径）。
+    # ---- 节点 4：自带的参考路径发布器（可选，仅 navi_mode=3）----
+    # 只用来跑示例：从参数文件读一条航点表，等里程计就绪后发到参考路径话题上。
+    # 真机上通常不需要它——外部 global_planner 会自己发全局路径。
     if reference_path_file:
         actions.append(
             Node(
@@ -188,28 +293,88 @@ def _setup(context):
                 parameters=[reference_path_file, common],
                 remappings=[
                     ("body_pose", body_pose),
+                    # 必须发到规划器实际订阅的全局路径话题上，否则这条示例
+                    # 路径没人接收（规划器侧映射的是 /global_path）。
                     ("initial_path", "/global_path"),
                 ],
             )
         )
 
+    if not is_real:
+        actions.extend(
+            [
+                Node(
+                    package="scan_planner",
+    # ---- 步态动画（仅仿真）----
+    # 纯视觉效果：让 RViz 里的 Go2 腿动起来。
+                    executable="quadruped_gait_publisher",
+                    name="quadruped_gait_publisher",
+                    output="screen",
+                    arguments=log_args("quadruped_gait_publisher"),
+                    parameters=[common_yaml, gait_profile_params, common],
+                    remappings=[("body_pose", body_pose)],
+                ),
+    # ---- 拉起仿真环境 ----
+    # 包含 simulator.launch.py：造地图 + 模拟传感器 + 里程计可视化。
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(
+                        os.path.join(scan_share, "launch", "simulator.launch.py")
+                    ),
+                    launch_arguments={
+                        **{
+                            name: LaunchConfiguration(name)
+                            for name in (
+                                "is_real_world",
+                                "sensor_type",
+                                "use_gpu",
+                                "use_pcd_map",
+                                "pcd_map_file",
+                                "map_size_x",
+                                "map_size_y",
+                                "map_size_z",
+                                "obstacle_number",
+                                "use_sim_time",
+                                "log_level",
+                            )
+                        },
+                        # 机型档案：simulator.launch.py 用它的 mockamap_node /
+                        # pcl_render_node / odom_visualization 段覆盖公共默认值
+                        "profile_yaml": profile_path,
+                    }.items(),
+                ),
+            ]
+        )
     return actions
 
 
+# 声明所有可在命令行覆盖的参数（--ros-args 之外的 launch 参数），
+# 默认值与 README 里写的一致；最后用 OpaqueFunction 调用上面的 _setup。
 def generate_launch_description():
     return LaunchDescription(
         [
+            DeclareLaunchArgument("is_real_world", default_value="true"),
             DeclareLaunchArgument("navi_mode", default_value="3"),
             DeclareLaunchArgument("sensor_type", default_value="lidar"),
             DeclareLaunchArgument("controller_mode", default_value="closed_loop"),
             DeclareLaunchArgument("keypoints_file", default_value=""),
             DeclareLaunchArgument("reference_path_file", default_value=""),
-            DeclareLaunchArgument("robot", default_value="a2"),
+            DeclareLaunchArgument("robot", default_value=""),
+            DeclareLaunchArgument("use_gpu", default_value="false"),
+            DeclareLaunchArgument("use_pcd_map", default_value="false"),
+            DeclareLaunchArgument("pcd_map_file", default_value=""),
+            DeclareLaunchArgument("map_size_x", default_value="40.0"),
+            DeclareLaunchArgument("map_size_y", default_value="40.0"),
+            DeclareLaunchArgument("map_size_z", default_value="5.0"),
+            # 随机地图障碍数量；自检脚本可置 0 得到确定性空地图
+            DeclareLaunchArgument("obstacle_number", default_value="500"),
             DeclareLaunchArgument("init_x", default_value=""),
             DeclareLaunchArgument("init_y", default_value=""),
             DeclareLaunchArgument("init_z", default_value=""),
             DeclareLaunchArgument("use_sim_time", default_value="false"),
+            # 日志级别：debug/info/warn/error/fatal（同时下发给所有子节点）
             DeclareLaunchArgument("log_level", default_value="info"),
+            # 仿真是否自动放开 /motion_enabled（真机忽略：始终等遥控器 START）
+            DeclareLaunchArgument("auto_enable", default_value="true"),
             OpaqueFunction(function=_setup),
         ]
     )

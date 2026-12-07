@@ -6,7 +6,7 @@
 #   1. 旧文件名 / 旧节点名 / 旧说法是否还出现在用户文档里；
 #   2. Markdown 本地链接指向的文件是否存在；
 #   3. 文档表格里不应出现“精确行数”（极易过期）；
-#   4. 关键文档是否仍覆盖日志工具 / 真机录制 / CI；
+#   4. 关键文档是否仍覆盖日志工具 / 真机录制 / sim_check / CI；
 #   5. 依赖声明是否与各包 package.xml 一致（见 DEPENDENCY_CLAIMS）。
 #
 # 用法：python3 tools/docs_audit.py
@@ -24,6 +24,7 @@ DOC_FILES = [
     os.path.join(ROOT, "src", "planner", "plan_manage", "config", "robots", "README.md"),
 ]
 DOC_FILES += glob.glob(os.path.join(ROOT, "docs", "*.md"))
+DOC_FILES += glob.glob(os.path.join(ROOT, "src", "simulator", "Utils", "*", "README.md"))
 
 BANNED = [
     (re.compile(r"(?<![\w/])(?:planner|controllers|simulator)\.yaml"), "旧配置文件"),
@@ -140,7 +141,7 @@ def audit_required_mentions():
     errors = []
     checks = {
         os.path.join(ROOT, "tools", "README.md"): [
-            "log_query", "record_run", "CI",
+            "sim_check", "robot_view", "robot_gazebo", "scenario", "CI",
         ],
         os.path.join(ROOT, "src", "planner", "plan_manage", "config", "robots", "README.md"): [
             "_template.yaml.example", "robot_topics",

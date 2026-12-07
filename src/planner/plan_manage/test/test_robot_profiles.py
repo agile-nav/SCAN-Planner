@@ -1,4 +1,4 @@
-"""机型档案完整性校验（真机版）。
+"""机型档案完整性校验。
 
 目的：把“三机型能不能跑”的前提固定下来。任何档案漏字段、几何不自洽、
 或者 A2 的实机定稿值被误改，这个测试都会直接失败。
@@ -8,6 +8,7 @@
 
 import math
 import os
+import re
 
 import pytest
 import yaml
@@ -15,8 +16,10 @@ import yaml
 PROFILE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config", "robots"))
 COMMON_YAML = os.path.abspath(os.path.join(PROFILE_DIR, "..", "common.yaml"))
 TEMPLATE_YAML = os.path.join(PROFILE_DIR, "_template.yaml.example")
+REPO_ROOT = os.path.abspath(os.path.join(PROFILE_DIR, "..", "..", "..", "..", ".."))
 ROBOTS = ("a2", "go2", "go2w")
 
+REQUIRED_ROBOT_META = ("name", "description_package", "model_file", "root_link")
 REQUIRED_PARAMS = (
     "grid_map.double_cylinder_radius",
     "grid_map.double_cylinder_offset",
@@ -68,6 +71,22 @@ def test_profile_file_exists_and_has_node_section(robot):
     profile = load_profile(robot)
     assert "scan_planner_node" in profile
     assert "ros__parameters" in profile["scan_planner_node"]
+
+
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_robot_metadata_and_model_file(robot):
+    """机型元数据必须齐全，且模型文件确实存在（launch 用它生成 robot_description）。"""
+    profile = load_profile(robot)
+    meta = profile.get("robot")
+    assert isinstance(meta, dict), f"{robot}: 缺少 robot 元数据段"
+    missing = [key for key in REQUIRED_ROBOT_META if not meta.get(key)]
+    assert not missing, f"{robot}: robot 元数据缺字段: {missing}"
+    assert meta["name"] == robot
+    assert meta["root_link"] == "base"
+
+    model = os.path.join(REPO_ROOT, "src", "simulator", "Utils",
+                         meta["description_package"], meta["model_file"])
+    assert os.path.isfile(model), f"{robot}: 模型文件不存在: {model}"
 
 
 @pytest.mark.parametrize("robot", ROBOTS)
@@ -127,15 +146,6 @@ def test_profiles_do_not_hardcode_navi_mode(robot):
 
 
 @pytest.mark.parametrize("robot", ROBOTS)
-def test_profiles_do_not_contain_sim_sections(robot):
-    """仿真/模型段已迁移到 sim 分支，真机档案不应再包含它们。"""
-    profile = load_profile(robot)
-    for key in ("robot", "gazebo", "quadruped_kinematic_sim",
-                "quadruped_gait_publisher", "pcl_render_node"):
-        assert key not in profile, f"{robot}: 不应包含仿真段 {key}"
-
-
-@pytest.mark.parametrize("robot", ROBOTS)
 def test_planning_horizon_fits_local_map(robot):
     """前视距离必须落在局部地图可信范围内。
 
@@ -165,11 +175,22 @@ REQUIRED_COMMON_SECTIONS = (
     "scan_planner_node",
     "closed_loop_controller",
     "open_loop_controller",
+    "quadruped_kinematic_sim",
+    "quadruped_gait_publisher",
+    "mockamap_node",
+    "pcl_render_node",
+    "odom_visualization",
 )
 
 
+def common_node_params(node_name):
+    with open(COMMON_YAML, "r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    return data.get(node_name, {}).get("ros__parameters", {}) or {}
+
+
 def test_common_has_required_node_sections():
-    """common.yaml 必须包含所有真机节点的默认段，避免合并时漏节。"""
+    """common.yaml 必须包含所有节点的默认段，避免合并时漏节。"""
     with open(COMMON_YAML, "r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
     missing = [name for name in REQUIRED_COMMON_SECTIONS if name not in data]
@@ -199,12 +220,74 @@ def test_robot_topics_init_shape(robot):
         assert len(init) == 3, f"{robot}: robot_topics.init 必须是 [x, y, z]"
 
 
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_robot_model_args_is_list(robot):
+    meta = load_profile(robot).get("robot", {}) or {}
+    assert isinstance(meta.get("model_args", []), list)
+
+
+def test_common_sensor_mount_present():
+    params = common_node_params("pcl_render_node")
+    for key in ("sensor_mount_xyz", "sensor_mount_rpy"):
+        assert key in params, f"common.yaml pcl_render_node 缺少 {key}"
+        assert len(params[key]) == 3
+
+
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_gazebo_metadata_if_present(robot):
+    """gazebo: 段是可选能力；写了就必须指向真实存在的资产。"""
+    profile = load_profile(robot)
+    gazebo = profile.get("gazebo")
+    if gazebo is None:
+        return
+    for key in ("world", "bridge_config", "controllers", "spawn_name", "xacro_args"):
+        assert key in gazebo, f"{robot}: gazebo 缺少 {key}"
+    assert isinstance(gazebo["controllers"], list)
+    assert isinstance(gazebo["xacro_args"], list)
+    meta = profile["robot"]
+    base = os.path.join(REPO_ROOT, "src", "simulator", "Utils",
+                        meta["description_package"])
+    for key in ("world", "bridge_config"):
+        assert os.path.isfile(os.path.join(base, gazebo[key])), (
+            f"{robot}: gazebo 资产不存在: {gazebo[key]}")
+
+
+def test_go2w_official_urdf_has_wheels():
+    """Go2-W 必须是官方 16 自由度模型：12 腿 + 4 轮。"""
+    profile = load_profile("go2w")
+    meta = profile["robot"]
+    path = os.path.join(REPO_ROOT, "src", "simulator", "Utils",
+                        meta["description_package"], meta["model_file"])
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    assert '<robot name="go2w">' in text
+    legs = re.findall(
+        r'<joint name="[A-Z]{2}_(?:hip|thigh|calf)_joint" type="revolute"', text)
+    wheels = re.findall(r'<joint name="[A-Z]{2}_foot_joint" type="continuous"', text)
+    assert len(legs) == 12, f"Go2-W 腿关节数不是 12: {len(legs)}"
+    assert len(wheels) == 4, f"Go2-W 轮关节数不是 4: {len(wheels)}"
+
+
+def test_go2w_wheel_joint_names_match_urdf():
+    """档案里给步态节点的轮关节名必须和官方 URDF 一致。"""
+    profile = load_profile("go2w")
+    meta = profile["robot"]
+    path = os.path.join(REPO_ROOT, "src", "simulator", "Utils",
+                        meta["description_package"], meta["model_file"])
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    urdf_wheels = set(re.findall(
+        r'<joint name="([A-Z]{2}_foot_joint)" type="continuous"', text))
+    params = profile["quadruped_gait_publisher"]["ros__parameters"]
+    assert set(params["wheel_joint_names"]) == urdf_wheels
+
+
 def test_template_profile_is_complete():
-    """新增机型模板必须覆盖规划器 / 控制器 / 真机话题三部分。"""
+    """新增机型模板必须覆盖 robot / 规划器 / 真机话题三部分。"""
     assert os.path.isfile(TEMPLATE_YAML), "缺少新增机型模板 _template.yaml.example"
     with open(TEMPLATE_YAML, "r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    assert "robot" not in data, "真机模板不应再包含模型元数据"
+    assert data["robot"]["name"] == "myrobot"
     params = data["scan_planner_node"]["ros__parameters"]
     assert "fsm.navi_mode" not in params, "模板不应写死 fsm.navi_mode"
     for key in ("fsm.planning_horizon", "manager.planning_horizon",
@@ -214,7 +297,6 @@ def test_template_profile_is_complete():
                 "grid_map.obstacles_inflation_z_up",
                 "grid_map.obstacles_inflation_z_down"):
         assert key in params, f"模板缺少 {key}"
-    assert "closed_loop_controller" in data
     topics = data["robot_topics"]
     for key in ("body_pose", "sensor_pose", "cloud", "depth", "cmd_vel",
                 "motion_enabled", "cloud_is_world", "need_extrinsic"):

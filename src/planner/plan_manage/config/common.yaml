@@ -12,7 +12,7 @@
 #
 # 【怎么选机型】
 #   ros2 launch scan_planner run.launch.py robot:=a2|go2|go2w
-#   本分支只保留真机路径；仿真入口在 sim 分支。
+#   仿真时再加 is_real_world:=false。
 #
 # 【文件分节】
 #   本文件按节点分节：scan_planner_node / closed_loop_controller / ...
@@ -303,14 +303,14 @@ scan_planner_node:
 
 
 # ============================================================================
-# 二、控制器
+# 二、控制器 / 运动学仿真 / 步态
 # ============================================================================
 # ============================================================================
-# 文件：config/common.yaml —— 控制器参数（原 controllers.yaml）
+# 文件：config/common.yaml —— 控制器 / 运动学仿真 / 步态（原 controllers.yaml）
 #
 # 【这个文件是干什么的】
-#   给 closed_loop_controller / open_loop_controller 两个节点用的参数。
-#   仿真器与步态节点的参数已随仿真栈迁移到 sim 分支。
+#   给“控制器”和“仿真器/步态”这几个节点用的参数。
+#   四个小节分别对应四个可执行程序。
 # ============================================================================
 #
 # ---- 闭环控制器 closed_loop_controller ----
@@ -341,7 +341,8 @@ closed_loop_controller:
     stuck_time: 1.0
     # 原地转向冻结的最长时间(秒)：超时后解除冻结，让 FSM 的无进展看门狗生效
     freeze_timeout: 2.0
-    # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
+    # /motion_enabled 的初始值：真机等遥控器 START(默认 false)；
+    # 仿真由 run.launch.py 的 auto_enable=true 置 true，否则不发 /cmd_vel。
     motion_enabled_default: false
 
 # ---- 开环控制器 open_loop_controller ----
@@ -361,6 +362,142 @@ open_loop_controller:
     init_z: 0.3
     init_yaw: 0.0
 
-# 仿真器（quadruped_kinematic_sim）、步态（quadruped_gait_publisher）、
-# 地图/传感器仿真（mockamap_node / pcl_render_node / odom_visualization）
-# 的参数已随仿真栈迁移到 sim 分支，本文件只保留真机节点参数。
+# ---- 运动学仿真器 quadruped_kinematic_sim ----
+# 接收 cmd_vel，用简单积分算出机器人位置，再发里程计，形成闭环。
+quadruped_kinematic_sim:
+  ros__parameters:
+    use_sim_time: false
+    init_x: -19.0
+    init_y: 1.0
+    init_z: 0.3
+    init_yaw: 0.0
+    max_vx: 1.0
+    max_vy: 0.35
+    max_vyaw: 1.0
+    # 超过这个时间(秒)没收到新速度指令，就把速度清零（失联停车）。
+    cmd_timeout: 0.3
+    sim_rate: 100.0
+    # 是否广播 world→base 的坐标变换（RViz 显示需要）
+    publish_tf: true
+    frame_id: world
+    child_frame_id: base
+
+# ---- 步态发布器 quadruped_gait_publisher ----
+# 纯动画：让 RViz 里的 Go2 腿按速度摆起来，不影响规划。
+quadruped_gait_publisher:
+  ros__parameters:
+    use_sim_time: false
+    rate: 60.0
+    # 步频(每秒迈几步)
+    gait_frequency: 2.2
+    min_walk_speed: 0.05
+    max_walk_speed: 1.5
+    # true = 不管速度多慢都一直小跑；false = 停下来时保持站立
+    always_trot: false
+    hip_swing: 0.08
+    thigh_swing: 0.32
+    calf_swing: 0.42
+
+
+# ============================================================================
+# 三、仿真环境（地图 / 传感器 / 可视化）
+# ============================================================================
+# ============================================================================
+# 文件：config/common.yaml —— 仿真环境参数（原 simulator.yaml）
+#
+# 【这个文件是干什么的】
+#   只在“仿真模式”(is_real_world:=false) 下用到，用来造一个假世界：
+#   1) mockamap_node      —— 程序化生成随机地图
+#   2) pcl_render_node    —— 假装成激光/相机，从地图里“看”出点云或深度图
+#   3) odom_visualization —— 在 RViz 里画出机器人、路径
+# ============================================================================
+#
+# ---- 随机地图生成器 mockamap_node ----
+mockamap_node:
+  ros__parameters:
+    use_sim_time: false
+    seed: 127
+    update_freq: 0.5
+    # 地图体素分辨率(米)
+    resolution: 0.1
+    x_length: 40
+    y_length: 40
+    z_length: 5
+    # 生成哪种地图：1=柏林噪声, 2=随机方块(本项目默认), 3=2D 迷宫, 4=3D 迷宫
+    type: 2
+    complexity: 0.05
+    fill: 0.12
+    fractal: 1
+    attenuation: 0.1
+    width_min: 0.2
+    width_max: 0.8
+    height_min: 2.0
+    height_max: 2.0
+    # 随机地图里放多少个障碍方块（只在 type=2 时有用）
+    obstacle_number: 500
+    surface_resolution: 0.05
+
+# ---- 传感器仿真器 pcl_render_node ----
+# 它从全局地图里“渲染”出传感器数据，模仿真实激光/相机。
+pcl_render_node:
+  ros__parameters:
+    use_sim_time: false
+    quadrotor_name: quad_0
+    # 仿真哪种传感器：lidar(点云) 或 depth(深度图)。要和 run.launch.py 里一致。
+    sensor_type: lidar
+    body_pose_topic: body_pose
+    map.resolution: 0.1
+    map.x_size: 40.0
+    map.y_size: 40.0
+    map.z_size: 5.0
+    # 传感器能看多远(米)
+    sensing_horizon: 40.0
+    sensing_rate: 10.0
+    estimation_rate: 10.0
+    polar_resolution: 0.2
+    yaw_fov: 360.0
+    vertical_fov: 90.0
+    min_raylength: 1.0
+    downsample_res: 0.1
+    # 激光的俯仰安装角(度)：让激光斜向下打，能看到地面附近
+    lidar_pitch: 45.0
+    # 传感器安装位姿（相对机体）：xyz(米) + rpy(弧度)。
+    # 默认值等于原先硬编码的光学系安装；机型档案的 pcl_render_node 段可覆盖。
+    sensor_mount_xyz: [0.0, 0.0, 0.0]
+    sensor_mount_rpy: [-1.570796, 0.0, -1.570796]
+    # 1 = 360 度全景激光；0 = 只有前方一个扇区
+    is_360lidar: 1
+    use_minicf_pattern: 1
+    use_avia_pattern: 0
+    use_vlp32_pattern: 0
+    use_os64_pattern: 0
+    use_os128_pattern: 0
+    cam_width: 640
+    cam_height: 480
+    cam_fx: 387.229248046875
+    cam_fy: 387.229248046875
+    cam_cx: 321.04638671875
+    cam_cy: 243.44969177246094
+    dynamic.enable: 0
+    dynamic.object_size: 0.0
+    dynamic.object_count: 0
+    dynamic.mode: 0
+    dynamic.velocity: 0.0
+    collision_check.enable: 0
+    collision_check.range: 0.3
+    use_global_map_topic: true
+    pcd_map_file: ''
+
+# ---- 里程计可视化 odom_visualization ----
+# 把机器人的位置/轨迹/速度画成 RViz 里的图形。
+odom_visualization:
+  ros__parameters:
+    use_sim_time: false
+    frame_id: world
+    child_frame_id: base
+    publish_tf: true
+    robot_scale: 1.0
+    color.r: 0.0
+    color.g: 0.0
+    color.b: 0.0
+    color.a: 1.0
