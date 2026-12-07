@@ -28,6 +28,10 @@ def test_max_replan_fail_count_default_is_valid():
     assert int(planner_params()["fsm.max_replan_fail_count"]) >= 1
 
 
+def test_global_replan_wait_timeout_default_is_positive():
+    assert float(planner_params()["fsm.global_replan_wait_timeout"]) > 0.0
+
+
 def test_gated_goal_resets_previous_mission_overrides():
     """门控期间缓存新目标时必须清掉旧任务的降级/截断标记。
 
