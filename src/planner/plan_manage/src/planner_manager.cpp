@@ -20,7 +20,9 @@
 // 依赖：本包的头文件（声明）+ std::chrono（计时，用来统计各阶段耗时）
 #include <plan_manage/planner_manager.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <geometry_msgs/msg/point.hpp>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -96,6 +98,9 @@ namespace scan_planner
       if (!node->has_parameter(name)) node->declare_parameter<double>(name, default_value);
       return node->get_parameter(name).as_double();
     };
+    if (!node->has_parameter("optimization.failure_debug"))
+      node->declare_parameter<bool>("optimization.failure_debug", false);
+    failure_debug_enable_ = node->get_parameter("optimization.failure_debug").as_bool();
     // 依次读取全部参数。名字对应 common.yaml 里的 manager.* 和 optimization.*
     pp_.max_vel_ = get_double("manager.max_vel", -1.0);
     pp_.max_acc_ = get_double("manager.max_acc", -1.0);
@@ -146,6 +151,12 @@ namespace scan_planner
     bspline_optimizer_rebound_->setLogger(node->get_logger());
     bspline_optimizer_rebound_->setParam(node_);
     bspline_optimizer_rebound_->setEnvironment(grid_map_);
+    bspline_optimizer_rebound_->setFailureDebugEnable(failure_debug_enable_);
+    failure_debug_pub_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
+        "/planning/failure_debug", rclcpp::QoS(1).transient_local());
+    if (failure_debug_enable_)
+      RCLCPP_INFO(node_->get_logger(),
+                  "[opt] failure_debug enabled, publish on /planning/failure_debug");
     bspline_optimizer_rebound_->a_star_.reset(new AStar);
     bspline_optimizer_rebound_->a_star_->setLogger(node->get_logger());
     // A* 搜索池按 XY 边长 + Z 深度参数化，默认保持本分支原来的 160×160×100。
@@ -191,6 +202,115 @@ namespace scan_planner
 
     if (bspline_optimizer_rebound_)
       bspline_optimizer_rebound_->setRuntimeLimits(pp_.max_vel_, pp_.max_acc_);
+  }
+  // 发布失败调试 MarkerArray：
+  //   青色 = 失败初始 B 样条；灰色 = 最终 B 样条；
+  //   红色/橙色 = 沿曲线采样、真正被膨胀层判碰撞的点；
+  //   品红/深灰 = 初始/最终控制点。
+  void SCANPlannerManager::publishFailureDebug(const FailureDebug &debug)
+  {
+    if (!failure_debug_pub_ || !debug.valid)
+      return;
+
+    visualization_msgs::msg::MarkerArray arr;
+    const auto stamp = node_->now();
+    int next_id = 0;
+
+    // 清掉上一轮失败调试标记，避免不同失败案例的旧点叠加
+    {
+      visualization_msgs::msg::Marker clear;
+      clear.header.frame_id = "world";
+      clear.header.stamp = stamp;
+      clear.action = visualization_msgs::msg::Marker::DELETEALL;
+      arr.markers.push_back(clear);
+    }
+
+    auto point_msg = [](const Eigen::Vector3d &p) {
+      geometry_msgs::msg::Point q;
+      q.x = p.x(); q.y = p.y(); q.z = p.z();
+      return q;
+    };
+
+    auto add_line = [&](const std::string &ns,
+                        const std::vector<Eigen::Vector3d> &pts,
+                        const std::array<float, 4> &rgba,
+                        float width) {
+      if (pts.size() < 2)
+        return;
+      visualization_msgs::msg::Marker m;
+      m.header.frame_id = "world";
+      m.header.stamp = stamp;
+      m.ns = ns;
+      m.id = next_id++;
+      m.type = visualization_msgs::msg::Marker::LINE_STRIP;
+      m.action = visualization_msgs::msg::Marker::ADD;
+      m.pose.orientation.w = 1.0;
+      m.scale.x = width;
+      m.color.r = rgba[0];
+      m.color.g = rgba[1];
+      m.color.b = rgba[2];
+      m.color.a = rgba[3];
+      for (const auto &p : pts)
+        m.points.push_back(point_msg(p));
+      arr.markers.push_back(m);
+    };
+
+    auto add_spheres = [&](const std::string &ns,
+                           const std::vector<Eigen::Vector3d> &pts,
+                           const std::array<float, 4> &rgba,
+                           float size) {
+      if (pts.empty())
+        return;
+      visualization_msgs::msg::Marker m;
+      m.header.frame_id = "world";
+      m.header.stamp = stamp;
+      m.ns = ns;
+      m.id = next_id++;
+      m.type = visualization_msgs::msg::Marker::SPHERE_LIST;
+      m.action = visualization_msgs::msg::Marker::ADD;
+      m.pose.orientation.w = 1.0;
+      m.scale.x = m.scale.y = m.scale.z = size;
+      m.color.r = rgba[0];
+      m.color.g = rgba[1];
+      m.color.b = rgba[2];
+      m.color.a = rgba[3];
+      for (const auto &p : pts)
+        m.points.push_back(point_msg(p));
+      arr.markers.push_back(m);
+    };
+
+    // 失败初始猜测
+    add_line("failure_debug_initial_curve", debug.initial_curve,
+             {0.0f, 1.0f, 1.0f, 1.0f}, 0.035f);
+    add_spheres("failure_debug_initial_hits", debug.initial_collision_samples,
+                {1.0f, 0.0f, 0.0f, 1.0f}, 0.10f);
+
+    // 失败时最终结果
+    add_line("failure_debug_final_curve", debug.final_curve,
+             {0.6f, 0.6f, 0.6f, 0.9f}, 0.025f);
+    add_spheres("failure_debug_final_hits", debug.final_collision_samples,
+                {1.0f, 0.5f, 0.0f, 0.9f}, 0.07f);
+
+    // 控制点
+    std::vector<Eigen::Vector3d> initial_cps;
+    for (int i = 0; i < debug.initial_cps.cols(); ++i)
+      initial_cps.push_back(debug.initial_cps.col(i));
+    add_spheres("failure_debug_initial_cps", initial_cps,
+                {1.0f, 0.0f, 1.0f, 0.85f}, 0.11f);
+
+    std::vector<Eigen::Vector3d> final_cps;
+    for (int i = 0; i < debug.final_cps.cols(); ++i)
+      final_cps.push_back(debug.final_cps.col(i));
+    add_spheres("failure_debug_final_cps", final_cps,
+                {0.45f, 0.45f, 0.45f, 0.7f}, 0.07f);
+
+    failure_debug_pub_->publish(arr);
+    RCLCPP_INFO(node_->get_logger(),
+                "[opt] event=failure_debug rid=%llu initial_pts=%zu initial_hits=%zu final_hits=%zu",
+                static_cast<unsigned long long>(debug.rid),
+                debug.initial_curve.size(),
+                debug.initial_collision_samples.size(),
+                debug.final_collision_samples.size());
   }
 
   // !SECTION
@@ -600,6 +720,8 @@ namespace scan_planner
       last_failure_ = bspline_optimizer_rebound_->lastFailureReason();
       if (last_failure_ == ReplanFailure::NONE)
         last_failure_ = ReplanFailure::OPTIMIZE_FAILED;
+      if (failure_debug_enable_)
+        publishFailureDebug(bspline_optimizer_rebound_->lastFailureDebug());
       return false;
     }
     //visualization_->displayOptimalList( ctrl_pts, vis_id );

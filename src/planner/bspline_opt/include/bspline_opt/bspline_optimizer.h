@@ -23,6 +23,7 @@
 #define _BSPLINE_OPTIMIZER_H_
 
 #include <Eigen/Eigen>
+#include <cstdint>
 #include <path_searching/dyn_a_star.h>
 #include <bspline_opt/uniform_bspline.h>
 #include <plan_env/grid_map.h>
@@ -66,6 +67,23 @@ namespace scan_planner
       flag_temp.resize(size);
       // occupancy.resize(size);
     }
+  };
+
+  // 失败调试数据：只在 rebound_optimize() 失败且开关打开时填充。
+  //   initial_* 是优化前的初始猜测；final_* 是重启耗尽时的最终结果。
+  //   *_collision_samples 是沿 B 样条采样、真正被 getInflateOccupancy 判为碰撞的点。
+  struct FailureDebug
+  {
+    bool valid{false};
+    uint64_t rid{0};
+    double ts{0.1};
+    int order{3};
+    Eigen::MatrixXd initial_cps;
+    Eigen::MatrixXd final_cps;
+    std::vector<Eigen::Vector3d> initial_curve;
+    std::vector<Eigen::Vector3d> final_curve;
+    std::vector<Eigen::Vector3d> initial_collision_samples;
+    std::vector<Eigen::Vector3d> final_collision_samples;
   };
 
 // 优化器本体。
@@ -176,6 +194,10 @@ namespace scan_planner
     double min_cost_;               //
 
     ControlPoints cps_;
+    FailureDebug failure_debug_;
+    bool failure_debug_enable_{false};
+    // 保存初始控制点，并在失败时采样初始/最终曲线与碰撞点
+    void captureFailureDebug(const Eigen::MatrixXd &initial_cps);
 
     // 最近一次失败的原因（供上层读取）
     ReplanFailure last_failure_{ReplanFailure::NONE};
@@ -224,6 +246,8 @@ namespace scan_planner
   public:  // __public_marker_for_getter__
     // 最近一次失败的原因（read-only）
     ReplanFailure lastFailureReason() const { return last_failure_; }
+    const FailureDebug &lastFailureDebug() const { return failure_debug_; }
+    void setFailureDebugEnable(bool enable) { failure_debug_enable_ = enable; }
     void setDiagContext(uint64_t rid, bool verbose) { diag_rid_ = rid; diag_verbose_ = verbose; }
     void setLogger(const rclcpp::Logger &logger) { logger_ = logger; }
     void clearLastFailure() { last_failure_ = ReplanFailure::NONE; }
