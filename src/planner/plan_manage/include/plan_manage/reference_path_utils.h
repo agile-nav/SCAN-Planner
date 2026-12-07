@@ -129,7 +129,9 @@ inline bool prepareReferenceWaypoints(
       return false;
     }
 
-    // 抬高 body_height，把“地面高度”变成机器人该走的高度
+    // 外部 /global_path 的 z 约定为地面高度；
+    // 这里加 body_height 转成机器人中心高度。
+    // 如果外部规划器改为直接给机体中心高度，必须去掉这个偏移。
     Eigen::Vector3d waypoint(position.x, position.y, position.z + body_height);
     final_waypoint = waypoint;
     // 第一个点，或者与上一个采纳点距离够远 → 采纳

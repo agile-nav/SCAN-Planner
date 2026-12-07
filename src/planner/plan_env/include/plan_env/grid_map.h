@@ -53,6 +53,7 @@
 #include <message_filters/time_synchronizer.h>
 
 #include <plan_env/raycast.h>
+#include <plan_env/publish_downsample_utils.h>
 
 // logit 是概率 ↔ log-odds 的换算。用 log-odds 的好处是：
 // “多次观测累加”可以直接做加法，比直接乘概率更稳、更不容易溢出。
@@ -151,6 +152,17 @@ struct MappingParameters {
   double vis_height_, ground_height_;
   // 是否打印地图融合耗时
   bool show_occ_time_;
+
+  /* ---------- 发布给 RViz / 外部前端的显示降采样 ---------- */
+  // 只影响新话题 /grid_map/occupancy_inflate_downsampled；
+  // 原 /grid_map/occupancy 与 /grid_map/occupancy_inflate 保持全分辨率。
+  // 不影响地图分辨率、膨胀层、A* 与碰撞检测。
+  // publish_voxel_size: 0=关闭降采样；>0 时每个该边长的大块只发一个质心点。
+  double publish_voxel_size_{0.0};
+  // true=只发外皮（跳过 6 邻居都被占的内部格），显示轮廓不变但点数更少。
+  bool publish_surface_only_{false};
+  // 地图点云发布频率(Hz)；<=0/非法时回退 20Hz。
+  double publish_rate_{20.0};
 
   /* mapping sensor input */
   /* ---------- 传感器输入方式 ---------- */
@@ -331,7 +343,7 @@ public:
   void publishPointCloud(const vector<Eigen::Vector3d> &points,
                          const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pub);
 
-  // 把占据格 / 膨胀格导出成点云发给 RViz（都在 visCallback 里定时调用）
+  // 把占据格 / 膨胀格导出成点云发给 RViz（visCallback 里定时调用，保持原分辨率）
   void publishMap();
   void publishMapInflate(bool all_info = false);
 
@@ -386,8 +398,10 @@ private:
 // 每 50ms 执行一次：把新收到的传感器数据融合进地图（核心更新）。
   // 地图更新入口：若无新数据直接返回；否则 projectDepthImage()/raycastProcess()
   void updateOccupancyCallback();
-  // 每 50ms 把地图内容发布给 RViz（无人订阅则内部跳过）
+  // 每 50ms 把地图内容发布给 RViz（原有全分辨率行为）
   void visCallback();
+  // 只把膨胀层降采样后发布到新话题；原 /grid_map/occupancy_inflate 不受影响。
+  void publishInflateDownsampled();
 
   // main update process
 // 深度相机模式：把深度图里每个像素反投影成 3D 点（世界坐标）
@@ -462,12 +476,17 @@ private:
   // 发布器：占据点云 / 膨胀点云 / 滑动地图盒子 / 未知区域 / 深度投影 / 加外参后的传感器位姿
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_inf_pub_;
+  // 降采样膨胀点云（新话题）；原 map_inf_pub_ 继续发全分辨率。
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_inf_downsampled_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr sliding_map_bbox_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr unknown_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr depth_cloud_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr extrinsic_pose_pub_;
-  // occ_timer_: 50ms 融合地图；vis_timer_: 50ms 发布可视化
-  rclcpp::TimerBase::SharedPtr occ_timer_, vis_timer_;
+  // occ_timer_: 50ms 融合地图；vis_timer_: 50ms 发布 bbox/TF；
+  // cloud_timer_: 按 publish_rate 发布降采样后的膨胀点云（新话题）。
+  rclcpp::TimerBase::SharedPtr occ_timer_, vis_timer_, cloud_timer_;
+  // 复用显示块累加器，避免每次发布都分配大数组。
+  scan_planner::PublishBlockGrid publish_block_grid_;
 
   //
   // 噪声发生器（本项目当前未使用，保留接口）

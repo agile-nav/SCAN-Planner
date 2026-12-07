@@ -140,7 +140,7 @@ add_topic() {
 }
 for t in /tf /tf_static "$ODOM_TOPIC" /loc/robo/odom /loc/status \
          /global_path /planning/bspline /local_path /cmd_vel \
-         /motion_enabled /planning/go2_execution_frozen \
+         /motion_enabled /planning/execution_frozen \
          /local_planner/status /local_planner/diagnostics /self_inflation; do
   add_topic "$t"
 done

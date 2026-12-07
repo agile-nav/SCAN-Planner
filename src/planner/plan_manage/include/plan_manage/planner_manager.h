@@ -52,7 +52,8 @@ namespace scan_planner
     // 输入：起点位置/速度/加速度、局部目标位置/速度，外加两个开关标志。
     // 返回：true 表示成功（随后会把这条轨迹发出去），false 表示失败。
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
-                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj);
+                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj,
+                       bool prefer_local_global_on_guide_fail = false);
     // 紧急停止：把轨迹收缩成一个“停在原地”的点（原地刹住）。
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     // 【P22】低速后撤：直接生成一条固定时长的直线 B 样条，不走普通优化/可行性检查。
@@ -63,6 +64,8 @@ namespace scan_planner
     // 同上，但中间要依次经过若干“途经点(waypoints)”。
     bool planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
+    // 全局参考来自外部 /global_path（true）还是本地 planGlobalTraj（false）。
+    void setGlobalReferenceFromExternal(bool value) { global_reference_from_external_ = value; }
 
     // 初始化：读参数、建地图、创建优化器。由状态机在程序启动时调用一次。
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
@@ -126,6 +129,7 @@ namespace scan_planner
     // 启动时读到的物理限制基准值；运行时的地形限速只在它下面做“往小调”。
     double base_max_vel_{-1.0};
     double base_max_acc_{-1.0};
+    bool global_reference_from_external_{false};
 
     // 最近一次 reboundReplan 失败的原因（供状态话题使用）
     ReplanFailure last_failure_{ReplanFailure::NONE};

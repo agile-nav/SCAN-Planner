@@ -10,7 +10,7 @@
 //   订阅 planning/bspline  —— 规划器给的轨迹
 //   订阅 body_pose         —— 我现在真实的位置（用于纠偏）
 //   发布 cmd_vel           —— 速度指令（前进/横移/转向）
-//   发布 planning/go2_execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
+//   发布 planning/execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
 // ============================================================================
 #include <algorithm>
 #include <limits>
@@ -83,7 +83,7 @@ public:
     // 发布速度指令给底盘
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     // 发布“冻结”信号：告诉规划器先别推进轨迹
-    execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
+    execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/execution_frozen", 10);
     // 外部使能：/motion_enabled；false 时不下发 /cmd_vel；默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     motion_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
         "motion_enabled", rclcpp::QoS(10),
@@ -110,6 +110,11 @@ public:
     // 每 10ms 执行一次控制计算
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
+    // 启动自检：确认冻结信号（/planning/execution_frozen）的另一端接上了。
+    //   话题名不一致/混合版本时两端都不会报错，只能靠这里发现（见 checkExecutionLink）。
+    startup_link_timer_ = create_wall_timer(
+        std::chrono::seconds(5),
+        std::bind(&ClosedLoopController::checkExecutionLink, this));
     last_update_time_ = now();
     // 打印一行日志表示启动完成
     RCLCPP_INFO(get_logger(), "Closed-loop controller ready");
@@ -204,6 +209,35 @@ private:
     execution_frozen_state_ = frozen;
     // 发布
     execution_frozen_pub_->publish(msg);
+  }
+
+  // 启动自检：冻结信号的订阅者数量。
+  //   控制器是发布端，规划器是唯一订阅端。若规划器跑的是旧版本（订阅旧话题名）
+  //   或压根没起，这里会一直是 0 —— 两端都不会报错，行为却退化成"原地转向时
+  //   轨迹时钟照走"。每 5 s 查一次，连续 3 次为 0 才告警，避免启动时序误报。
+  void checkExecutionLink()
+  {
+    const size_t subscribers =
+        execution_frozen_pub_ ? execution_frozen_pub_->get_subscription_count() : 0;
+    ++link_check_attempts_;
+    if (subscribers > 0)
+    {
+      RCLCPP_INFO(get_logger(),
+                  "[ctrl] event=link_check topic=planning/execution_frozen subscribers=%zu",
+                  subscribers);
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+      return;
+    }
+    if (link_check_attempts_ >= 3)
+    {
+      RCLCPP_WARN(get_logger(),
+                  "[ctrl] event=link_check topic=planning/execution_frozen subscribers=0 "
+                  "action=warn hint=\"planner not running, or planner/controller build "
+                  "mismatch (both nodes must come from the same build)\"");
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+    }
   }
 
   // 回调：收到规划器发来的新轨迹后，把它解析成 B 样条并保存，
@@ -381,7 +415,7 @@ private:
     // 【V4】冻结信号的最终状态必须由"本拍的最后结论"决定：
     //   原来在这里无条件 publishExecutionFrozen(false)，而下面的卡住分支又发 true，
     //   两者以 ~100 Hz 交替，导致 FSM 的轨迹时钟被"半冻结"、
-    //   exec_no_progress_（要求 !go2_execution_frozen_）时真时假。
+    //   exec_no_progress_（要求 !execution_frozen_）时真时假。
     freeze_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     freeze_released_ = false;
     bool frozen_this_cycle = false;
@@ -435,7 +469,7 @@ private:
     // ---- 卡住检测：指令想动但实测几乎不动，持续超过 stuck_time → 判卡住 ----
     //   处理：刹停 + 发 freeze=true，让规划器把轨迹时钟一并暂停；不再满速顶
     //   【V4】这一分支同样要有超时释放：否则一旦判卡住就永远冻结，
-    //     而 FSM 的无进展看门狗要求 !go2_execution_frozen_，会一起失效。
+    //     而 FSM 的无进展看门狗要求 !execution_frozen_，会一起失效。
     const bool intend_move = std::abs(command.linear.x) > stuck_cmd_eps_ ||
                              std::abs(command.linear.y) > stuck_cmd_eps_;
     const bool moving = odom_speed_ > stuck_speed_eps_;
@@ -489,6 +523,9 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mission_control_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
+  // 启动自检（冻结信号的订阅者数量）
+  rclcpp::TimerBase::SharedPtr startup_link_timer_;
+  int link_check_attempts_{0};
   bool receive_traj_{false};
   bool motion_enabled_{false};
   bool motion_enabled_default_{false};

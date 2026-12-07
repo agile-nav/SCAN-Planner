@@ -3,7 +3,7 @@
 【这个测试在考什么】
   真正把 scan_planner_node 以 navi_mode=3 起起来，然后由测试端扮演“外部”：
   持续发里程计、发一条 map 系下的参考路径、并按需广播 map→world 的 TF，
-  检查规划器在各种 TF 状况下的行为是否安全：
+  检查规划器在 TF 缺失/恢复/短时丢失下的行为：
     1. TF 缺失/过旧 → 机器人必须停下（发布一条原地不动的轨迹），
        且期间不能被误判为“已到达”（状态话题不能变 goal_reached/idle）；
     2. TF 恢复新鲜 → 应该恢复规划；
@@ -96,7 +96,7 @@ class TestDynamicReferenceTf(unittest.TestCase):
     def tearDownClass(cls):
         cls.context.shutdown()
 
-    def test_timeout_recovery_and_jump(self, proc_info, planner):
+    def test_timeout_recovery_and_dropout(self, proc_info, planner):
         proc_info.assertWaitForStartup(process=planner, timeout=10)
         node = rclpy.create_node("dynamic_reference_tf_test", context=self.context)
         executor = SingleThreadedExecutor(context=self.context)
@@ -188,10 +188,13 @@ class TestDynamicReferenceTf(unittest.TestCase):
                              "planner reported goal_reached before any reference TF was available")
 
             # 场景 2：TF 出现且新鲜 → 应恢复规划（出现非原地轨迹）
+            #   必须等"恢复之后新产生"的运动轨迹，不能拿超时前的旧轨迹当恢复证据。
+            recovery_start = len(received)
             self.assertTrue(
-                pump_until(lambda: any(not stationary(m) for m in received), 5.0, tf_y=0.0),
+                pump_until(lambda: any(not stationary(m) for m in received[recovery_start:]),
+                           8.0, tf_y=0.0),
                 "fresh TF did not resume local planning")
-            moving = [msg for msg in received if not stationary(msg)]
+            moving = [msg for msg in received[recovery_start:] if not stationary(msg)]
             before_jump = max(msg.traj_id for msg in moving)
 
             # 场景 3：短时间丢失 TF（未超宽限）→ 不应废弃仍有效的世界系轨迹
@@ -201,44 +204,6 @@ class TestDynamicReferenceTf(unittest.TestCase):
             pump(0.2, tf_y=0.0)
             before_jump = max(msg.traj_id for msg in received if not stationary(msg))
 
-            # 场景 4：参考系平移跳变 0.3 米
-            #   新策略：先停车，等全局规划器发新路径；新路径到达且停稳后才恢复。
-            self.assertTrue(
-                pump_until(
-                    lambda: any(stationary(m) and m.traj_id > before_jump
-                                for m in received),
-                    4.0, tf_y=0.3),
-                "map -> world jump did not stop the robot")
-            after_stop = max(msg.traj_id for msg in received)
-
-            def following_after_new_path():
-                after = [m for m in received if m.traj_id > after_stop]
-                return any(not stationary(m) for m in after)
-
-            self.assertTrue(
-                pump_until(following_after_new_path, 6.0, tf_y=0.3, send_path=True),
-                "new /global_path after TF jump did not resume local planning")
-            after_jump = [msg for msg in received if msg.traj_id > after_stop]
-            self.assertTrue(after_jump, "new path after TF jump did not trigger a trajectory")
-
-            # 场景 5：运动中 TF 超时 → 先短暂保留，再停下；恢复后能继续
-            before_timeout = max(msg.traj_id for msg in received)
-            self.assertTrue(
-                pump_until(lambda: any(stationary(m) and m.traj_id > before_timeout
-                                       for m in received), 4.0),
-                "active-trajectory TF timeout did not stop")
-            self.assertTrue(
-                pump_until(lambda: any(not stationary(m) and m.traj_id > before_timeout
-                                       for m in received), 5.0, tf_y=0.3),
-                "TF recovery after timeout did not resume planning")
-
-            # 场景 6：把 map 路径整体挪到局部栅格之外 → 跳变后的重规划必须失败即停，
-            # 不能继续沿用旧轨迹
-            before_failure = max(msg.traj_id for msg in received)
-            self.assertTrue(
-                pump_until(lambda: any(stationary(m) and m.traj_id > before_failure
-                                       for m in received), 4.0, tf_y=10.0),
-                "failed jump replan continued to execute the old trajectory")
         finally:
             executor.remove_node(node)
             executor.shutdown()
