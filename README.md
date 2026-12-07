@@ -14,6 +14,10 @@ SCAN-Planner 是一款面向四足机器人导航的空间碰撞感知局部规�
 
 本仓库是 [wuyi2121/SCAN-Planner](https://github.com/wuyi2121/SCAN-Planner) 的衍生 ROS 2 移植版。核心算法、项目设计与原始研究工作归功于 Han Zheng、Zhe Chen、Yiwen Fu、Ming Yang 和 Tong Qin；ROS 2 适配由本仓库维护者完成，不代表原作者的官方发布或认可。
 
+> **本分支（sim）保留完整仿真。**
+> 仿真入口是 `run_sim.launch.py`；`run.launch.py` 只用于真机，并与 `no-sim` 分支保持一致。
+> 示例：`ros2 launch scan_planner run_sim.launch.py navi_mode:=3 robot:=go2`
+
 ## 构建
 
 安装 ROS 2 Humble 及包依赖后，在工作空间根目录下执行构建：

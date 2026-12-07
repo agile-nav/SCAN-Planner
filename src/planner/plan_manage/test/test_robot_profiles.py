@@ -15,6 +15,7 @@ import yaml
 
 PROFILE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config", "robots"))
 COMMON_YAML = os.path.abspath(os.path.join(PROFILE_DIR, "..", "common.yaml"))
+SIM_COMMON_YAML = os.path.abspath(os.path.join(PROFILE_DIR, "..", "sim_common.yaml"))
 TEMPLATE_YAML = os.path.join(PROFILE_DIR, "_template.yaml.example")
 REPO_ROOT = os.path.abspath(os.path.join(PROFILE_DIR, "..", "..", "..", "..", ".."))
 ROBOTS = ("a2", "go2", "go2w")
@@ -175,6 +176,8 @@ REQUIRED_COMMON_SECTIONS = (
     "scan_planner_node",
     "closed_loop_controller",
     "open_loop_controller",
+)
+REQUIRED_SIM_SECTIONS = (
     "quadruped_kinematic_sim",
     "quadruped_gait_publisher",
     "mockamap_node",
@@ -184,17 +187,24 @@ REQUIRED_COMMON_SECTIONS = (
 
 
 def common_node_params(node_name):
-    with open(COMMON_YAML, "r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    return data.get(node_name, {}).get("ros__parameters", {}) or {}
+    for path in (COMMON_YAML, SIM_COMMON_YAML):
+        with open(path, "r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle) or {}
+        if node_name in data:
+            return data.get(node_name, {}).get("ros__parameters", {}) or {}
+    return {}
 
 
 def test_common_has_required_node_sections():
-    """common.yaml 必须包含所有节点的默认段，避免合并时漏节。"""
+    """common.yaml 与 sim_common.yaml 必须覆盖各自节点的默认段。"""
     with open(COMMON_YAML, "r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    missing = [name for name in REQUIRED_COMMON_SECTIONS if name not in data]
+        common = yaml.safe_load(handle) or {}
+    with open(SIM_COMMON_YAML, "r", encoding="utf-8") as handle:
+        sim = yaml.safe_load(handle) or {}
+    missing = [name for name in REQUIRED_COMMON_SECTIONS if name not in common]
     assert not missing, f"common.yaml 缺少节点段: {missing}"
+    missing = [name for name in REQUIRED_SIM_SECTIONS if name not in sim]
+    assert not missing, f"sim_common.yaml 缺少节点段: {missing}"
 
 
 @pytest.mark.parametrize("robot", ROBOTS)
