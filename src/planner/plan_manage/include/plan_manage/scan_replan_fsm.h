@@ -93,6 +93,21 @@ namespace scan_planner
       EMERGENCY_STOP
     };
     // 三种“目标来源”模式。= 1/2/3 与参数 fsm.navi_mode 对应。
+    enum class GlobalWaitKind
+    {
+      None,
+      TaskFailure,
+      Degrade,
+    };
+    enum class DegradePhase
+    {
+      None,
+      RequestOriginal,
+      RequestDegraded,
+      LocalRebuild,
+      Truncate,
+    };
+
     enum NAVI_MODE
     {
       MANUAL_TARGET = 1,
@@ -120,11 +135,13 @@ namespace scan_planner
     double body_height_;
     std::string self_inflation_frame_id_;
     std::string reference_frame_id_;
+    // mode3 重新生成局部初始路径的优先级
+    std::string mode3_initial_priority_{"external_poly_local"};
     double reference_tf_max_age_{0.3}, reference_tf_grace_{0.5};
     double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
 
     // ---------- 地形速度（平地/楼梯两档） ----------
-    // 设计见 docs/地形自适应速度方案.md：
+    // 算法与参数依据见 plan_manage/terrain_speed_governor.h：
     //   沿全局参考路径的前方 lookahead 米采样，算坡度/最大高差；
     //   超过阈值并持续 confirm_time 后进入 STAIR，低于退出阈值并持续 exit_time 后回 FLAT。
     bool terrain_speed_enable_{true};
@@ -235,7 +252,7 @@ namespace scan_planner
     bool trigger_{false}, have_target_{false}, have_odom_{false}, have_new_target_{false};
     bool preset_started_{false};
     bool rviz_height_ready_{false};
-    bool go2_execution_frozen_{false};
+    bool execution_frozen_{false};
     // 外部使能（/motion_enabled，遥控器 START/B）：false 时冻结轨迹不规划不下发
     bool motion_enabled_{false};
     // 无外部使能时的初始值：真机默认 false（必须等 START）；仿真由 launch 置 true 才能跑起来
@@ -349,6 +366,23 @@ namespace scan_planner
     // 降级搜索半径上限（米）：<=0 关闭降级，退回"沿轨迹截断"的旧行为。
     //   1.0 m 覆盖"目标落在最大障碍块中心"的最坏情况（膨胀后需外移约 0.65 m）。
     double goal_degrade_radius_{1.0};
+    // 降级时先请求外部全局路径
+    bool degrade_external_enable_{true};
+    int degrade_external_max_attempts_{3};
+    int degrade_original_attempts_{2};
+    double degrade_external_timeout_{1.0};
+    double degrade_endpoint_tolerance_{0.5};
+    bool degrade_request_original_first_{true};
+    bool degrade_external_pending_{false};
+    bool degrade_external_skip_{false};
+    bool degrade_external_exhausted_{false};
+    bool degrade_original_tried_{false};
+    int degrade_external_attempts_{0};
+    rclcpp::Time degrade_external_deadline_{0, 0, RCL_ROS_TIME};
+    GlobalWaitKind wait_kind_{GlobalWaitKind::None};
+    DegradePhase degrade_phase_{DegradePhase::None};
+    Eigen::Vector3d degrade_external_goal_{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d degrade_external_candidate_{Eigen::Vector3d::Zero()};
     // 目标格空闲（occ==0）时，连续失败多少次才升级为「圆盘 + A*」完整验证。
     //   0 = 每次都验证（最严格，但对正常目标有白花开销）；
     //   默认 5：先按普通路径重试几次，仍失败才怀疑「站得住但去不了」。
@@ -467,10 +501,13 @@ namespace scan_planner
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
     // 两个定时器：exec_timer_ 每 10ms 驱动状态机；safety_timer_ 每 50ms 查碰撞
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_, self_inflation_timer_;
+    // 启动自检：确认冻结信号（/planning/execution_frozen）有发布端
+    rclcpp::TimerBase::SharedPtr startup_link_timer_;
+    int link_check_attempts_{0};
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
-    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motion_enabled_sub_;
     // 任务控制：/mission/control（pause 停 / resume 继续）
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mission_control_sub_;
@@ -557,6 +594,8 @@ namespace scan_planner
     // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
     bool resumeAsArrivalIfAtGoal();
     bool tryDegradeTarget(const Eigen::Vector3d &goal_pt);
+    bool publishGoalRequest(const Eigen::Vector3d &goal, const char *reason);
+    void handleDegradeExternalWait();
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
 
@@ -669,7 +708,9 @@ namespace scan_planner
     //   同一条路径被周期性重发时必须保持幂等，暂停期间换了目标则必须重置。
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
-    void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    void executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    // 启动自检：冻结信号（/planning/execution_frozen）的发布者数量
+    void checkExecutionFrozenLink();
 
     bool checkCollision();
 

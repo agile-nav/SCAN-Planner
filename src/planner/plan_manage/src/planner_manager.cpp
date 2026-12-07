@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <thread>
 #include <plan_manage/goal_degrade_utils.h>
+#include <plan_manage/guide_sampling_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 
 namespace scan_planner
@@ -109,6 +110,24 @@ namespace scan_planner
     pp_.acc_tolerance_ = get_double("optimization.acc_tolerance", 1.0);
     pp_.feasibility_tolerance_ = get_double("manager.feasibility_tolerance", 0.0);
     pp_.ctrl_pt_dist = get_double("manager.control_points_distance", -1.0);
+    auto get_int = [&](const std::string &name, int default_value) {
+      if (!node->has_parameter(name)) node->declare_parameter<int>(name, default_value);
+      return node->get_parameter(name).as_int();
+    };
+    pp_.guide_min_points_ = get_int("manager.guide_min_points", 8);
+    pp_.guide_max_points_ = get_int("manager.guide_max_points", 40);
+    pp_.guide_min_step_ = get_double("manager.guide_min_step", 0.05);
+    pp_.guide_max_step_ = get_double("manager.guide_max_step", 0.50);
+    auto get_bool = [&](const std::string &name, bool default_value) {
+      if (!node->has_parameter(name)) node->declare_parameter<bool>(name, default_value);
+      return node->get_parameter(name).as_bool();
+    };
+    pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
+    pp_.local_poly_fallback_ = get_bool("fsm.local_poly_fallback", true);
+    if (!node->has_parameter("fsm.mode3_initial_priority"))
+      node->declare_parameter<std::string>("fsm.mode3_initial_priority", "external_poly_local");
+    pp_.mode3_initial_priority_ =
+        node->get_parameter("fsm.mode3_initial_priority").as_string();
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
@@ -358,28 +377,41 @@ namespace scan_planner
     // 按空间等距重采样：不能按时间步长 ts 采样。
     //   地形限速会把 ts 变大；若再用 ts 采样全局轨迹，
     //   控制点会被拉得很稀，再拟出高速轨迹。
-    const double spatial_step = std::max(0.05, pp_.ctrl_pt_dist);
-    points.push_back(start);
-    double accumulated = 0.0;
-    Eigen::Vector3d prev_pt = start;
-    for (double gt = t_start + project_step; gt < t_target; gt += project_step)
-    {
-      const Eigen::Vector3d cur_pt = to_world(global_data_.global_traj_.evaluate(gt));
-      accumulated += (cur_pt - prev_pt).head<2>().norm();
-      prev_pt = cur_pt;
-      if (accumulated >= spatial_step)
+    const double min_step = pp_.guide_min_step_;
+    const double max_step = pp_.guide_max_step_;
+    const double base_step = std::clamp(std::max(min_step, pp_.ctrl_pt_dist), min_step, max_step);
+    auto collect_with_step = [&](double step, std::vector<Eigen::Vector3d> &out) {
+      out.clear();
+      out.push_back(start);
+      double accumulated = 0.0;
+      Eigen::Vector3d prev_pt = start;
+      for (double gt = t_start + project_step; gt < t_target; gt += project_step)
       {
-        points.push_back(cur_pt);
-        accumulated = 0.0;
+        const Eigen::Vector3d cur_pt = to_world(global_data_.global_traj_.evaluate(gt));
+        accumulated += (cur_pt - prev_pt).head<2>().norm();
+        prev_pt = cur_pt;
+        if (accumulated >= step)
+        {
+          out.push_back(cur_pt);
+          accumulated = 0.0;
+        }
       }
-    }
-    points.push_back(to_world(global_data_.global_traj_.evaluate(t_target)));
+      out.push_back(to_world(global_data_.global_traj_.evaluate(t_target)));
+    };
+
+    collect_with_step(base_step, points);
+    const double adjusted_step = guideAdjustedSpatialStep(
+        base_step, static_cast<int>(points.size()), pp_.guide_min_points_,
+        pp_.guide_max_points_, min_step, max_step);
+    if (std::abs(adjusted_step - base_step) > 1e-6)
+      collect_with_step(adjusted_step, points);
     return points.size() >= 7;
   }
 
   bool SCANPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj,
+                                        bool prefer_local_global_on_guide_fail)
   {
 
     // 下面几行只是调试打印：每次调用打一条分隔线并显示起终点
@@ -417,6 +449,7 @@ namespace scan_planner
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     // flag_first_call：是否第一次规划；flag_force_polynomial：是否强制改用多项式
     static bool flag_first_call = true, flag_force_polynomial = false;
+    bool force_initial_from_global = false;
     bool flag_regenerate = false;
     // 用 do-while 包住：万一初始路径不合理，就设 flag_regenerate 重来一次
     do
@@ -427,23 +460,34 @@ namespace scan_planner
       flag_regenerate = false;
 
       // 【情况 A】用多项式造初始路径：第一次规划 / 目标变了 / 被强制要求
-      if (flag_first_call || flag_polyInit || flag_force_polynomial /*|| ( start_pt - local_target_pt ).norm() < 1.0*/) // Initial path generated from a min-snap traj by order.
+      if (flag_first_call || flag_polyInit || flag_force_polynomial || force_initial_from_global) // Initial path generated from a min-snap traj by order.
       {
         const bool force_poly = flag_force_polynomial;
         flag_first_call = false;
         flag_force_polynomial = false;
+        force_initial_from_global = false;
 
         std::vector<Eigen::Vector3d> guide_points;
         if (!flag_randomPolyTraj && !force_poly &&
             sampleGlobalGuidePath(start_pt, ts, guide_points))
         {
           // 主初始路径直接沿全局参考轨迹采样，不再从起点拉直线到目标。
+          RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=global_guide rid=%llu",
+                      static_cast<unsigned long long>(diag_rid_));
           point_set = std::move(guide_points);
           start_end_derivatives = {start_vel, local_target_vel, start_acc,
                                    Eigen::Vector3d::Zero()};
         }
         else
         {
+        if (prefer_local_global_on_guide_fail || !pp_.local_poly_fallback_)
+        {
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+          return false;
+        }
+        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=polynomial rid=%llu",
+                    static_cast<unsigned long long>(diag_rid_));
         // gl_traj 是一条多项式轨迹，作为后续优化的“初始猜测”
         PolynomialTraj gl_traj;
 
@@ -523,8 +567,16 @@ namespace scan_planner
         }
       }
       // 【情况 B】沿用上一条轨迹：保留已走过的部分，只把尾部接到新目标上
+      else if (!pp_.reuse_previous_traj_)
+      {
+        force_initial_from_global = true;
+        flag_regenerate = true;
+        continue;
+      }
       else // Initial path generated from previous trajectory.
       {
+        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=reuse rid=%llu",
+                    static_cast<unsigned long long>(diag_rid_));
 
         double t;
         // 上一条轨迹已经执行了多少秒
@@ -536,10 +588,10 @@ namespace scan_planner
         {
           RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                                "[rebo replan] event=previous_traj_exhausted t_cur=%.3f duration=%.3f; "
-                               "regenerate from polynomial rid=%llu",
+                               "regenerate from global guide rid=%llu",
                                raw_t_cur, local_data_.duration_,
                                static_cast<unsigned long long>(diag_rid_));
-          flag_force_polynomial = true;
+          force_initial_from_global = true;
           flag_regenerate = true;
           continue;
         }
@@ -667,8 +719,11 @@ namespace scan_planner
         // 若初始路径异常长（超过规划视野 3 倍），说明接头失败了
         if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3) // The initial path is abnormally too long!
         {
-          // 强制改用多项式重新生成一次
-          flag_force_polynomial = true;
+          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                               "[rebo replan] event=initial_path_too_long points=%zu rid=%llu; regenerate from global guide",
+                               point_set.size(), static_cast<unsigned long long>(diag_rid_));
+          // 重新生成时优先全局引导，不强制多项式
+          force_initial_from_global = true;
           flag_regenerate = true;
         }
       }

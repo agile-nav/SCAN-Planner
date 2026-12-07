@@ -135,6 +135,13 @@ scan_planner_node:
     # 注意开销随半径平方增长（候选点 ≈ 4R²/res²）：1.0 m 约 1.7k 点，
     #   2.0 m 约 6.6k 点。更大的结构（墙、连片障碍）由沿轨迹截断兜底。
     fsm.goal_degrade_radius: 1.0
+    # 降级时先请求外部全局路径
+    fsm.degrade_external_enable: true
+    fsm.degrade_external_max_attempts: 3
+    fsm.degrade_original_attempts: 2
+    fsm.degrade_external_timeout: 1.0
+    fsm.degrade_endpoint_tolerance: 0.5
+    fsm.degrade_request_original_first: true
     # 目标格空闲(occ==0)时，连续失败多少次才升级为「圆盘+A*」完整验证。
     # 0=每次都验证；默认 5：先按普通路径重试几次，仍失败才怀疑「站得住但去不了」。
     fsm.degrade_verify_after_fails: 5
@@ -167,7 +174,9 @@ scan_planner_node:
     # 地形速度（平地/楼梯两档）
     #   沿全局参考轨迹前方 stair_lookahead 米采样，算 |dz|/ds 与相邻高差；
     #   超过进入阈值并持续 confirm_time 后切到楼梯速度，低于退出阈值并持续
-    #   exit_time 后回平地速度。设计说明见 docs/地形自适应速度方案.md。
+    #   exit_time 后回平地速度。
+    #   算法的唯一权威说明在 plan_manage/terrain_speed_governor.h（含 gtest），
+    #   本段注释只解释参数含义。
     # ==========================================================================
     fsm.terrain_speed_enable: true
     # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
@@ -255,6 +264,20 @@ scan_planner_node:
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
+    # ---- 地图可视化点云降采样（只影响新话题，不影响规划/原话题） ----
+    # 原 /grid_map/occupancy 与 /grid_map/occupancy_inflate 保持 5cm、20Hz 不变；
+    # 新话题 /grid_map/occupancy_inflate_downsampled 只发降采样后的膨胀点云。
+    # 规划器直接读内存中的 5cm 膨胀层做碰撞检测，不订阅这些话题。
+    # publish_voxel_size：0=新话题也发全分辨率；0.10=每 10cm 大块只发一个质心点。
+    #   块内只要有一个被占的 5cm 格子，就发一个点；不会漏掉薄墙。
+    grid_map.publish_voxel_size: 0.10
+    # 只发外皮：六个邻居都被占的内部格不输出。显示轮廓不变，点数更少。
+    grid_map.publish_surface_only: true
+    # 新话题的发布频率；原话题的 bbox/TF/点云仍保持 20Hz。
+    grid_map.publish_rate: 10.0
+    # 前端订阅新话题时，把点大小设为 0.10m，才能和降采样块大小匹配；
+    # 想在新话题上恢复 5cm 全量点云，把上面两项改成 0.0 / false。
+
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
     manager.max_vel: 1.0
     # 物理限制：最大加速度(米/秒²)
@@ -262,6 +285,15 @@ scan_planner_node:
     manager.max_jerk: 4.0
     # B 样条相邻控制点的间距(米)：越小轨迹越灵活，但计算量越大
     manager.control_points_distance: 0.2
+    # 全局引导空间采样自适应：点太少减小步长，点太多增大步长；ts 不变
+    manager.guide_min_points: 8
+    manager.guide_max_points: 40
+    manager.guide_min_step: 0.05
+    manager.guide_max_step: 0.50
+    # mode3 局部初始路径策略
+    fsm.reuse_previous_traj: true
+    fsm.local_poly_fallback: true
+    fsm.mode3_initial_priority: external_poly_local
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。

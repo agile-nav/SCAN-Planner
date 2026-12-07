@@ -85,7 +85,7 @@ namespace scan_planner
     // 是否已从首帧里程计记录下目标高度
     rviz_height_ready_ = false;
     // 底盘是否正在原地转向（会暂停轨迹时钟）
-    go2_execution_frozen_ = false;
+    execution_frozen_ = false;
     // 自动恢复开关 / 是否需要悬停停下 / 是否正在从急停恢复
     flag_escape_emergency_ = true;
     need_hover_stop_ = false;
@@ -153,6 +153,20 @@ namespace scan_planner
       max_escape_total_ = 0;
     // 目标不可达时的降级搜索半径：0=关闭（退回"沿轨迹截断"的旧行为）
     goal_degrade_radius_ = load_parameter<double>(node_, "fsm.goal_degrade_radius", 1.0);
+    degrade_external_enable_ =
+        load_parameter<bool>(node_, "fsm.degrade_external_enable", true);
+    degrade_external_max_attempts_ =
+        load_parameter<int>(node_, "fsm.degrade_external_max_attempts", 3);
+    degrade_original_attempts_ =
+        load_parameter<int>(node_, "fsm.degrade_original_attempts", 2);
+    degrade_external_timeout_ =
+        load_parameter<double>(node_, "fsm.degrade_external_timeout", 1.0);
+    degrade_endpoint_tolerance_ =
+        load_parameter<double>(node_, "fsm.degrade_endpoint_tolerance", 0.5);
+    degrade_request_original_first_ =
+        load_parameter<bool>(node_, "fsm.degrade_request_original_first", true);
+    if (degrade_external_max_attempts_ < 1) degrade_external_max_attempts_ = 1;
+    if (degrade_original_attempts_ < 1) degrade_original_attempts_ = 1;
     degrade_verify_after_fails_ =
         load_parameter<int>(node_, "fsm.degrade_verify_after_fails", 5);
     if (degrade_verify_after_fails_ < 0)
@@ -190,7 +204,7 @@ namespace scan_planner
 
     // ---------- 地形速度（平地/楼梯两档） ----------
     // 沿全局轨迹前方采样，超过坡度/高差阈值就降到 stair 速度。
-    // 具体算法与参数含义见 docs/地形自适应速度方案.md。
+    // 具体算法与参数含义见 plan_manage/terrain_speed_governor.h。
     terrain_speed_enable_ = load_parameter<bool>(node_, "fsm.terrain_speed_enable", true);
     terrain_speed_flat_ = load_parameter<double>(node_, "fsm.speed_flat", 0.0);
     terrain_speed_stair_ = load_parameter<double>(node_, "fsm.speed_stair", 0.30);
@@ -263,6 +277,12 @@ namespace scan_planner
     if (global_replan_min_interval_ < 0.0) global_replan_min_interval_ = 0.0;
     if (global_replan_wait_timeout_ <= 0.0) global_replan_wait_timeout_ = 5.0;
     if (global_goal_frame_.empty()) global_goal_frame_ = "world";
+    mode3_initial_priority_ =
+        load_parameter<std::string>(node_, "fsm.mode3_initial_priority", "external_poly_local");
+    if (mode3_initial_priority_ != "external_poly_local" &&
+        mode3_initial_priority_ != "external_local_poly")
+      throw std::runtime_error(
+          "fsm.mode3_initial_priority must be external_poly_local or external_local_poly");
     // 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     traj_clock_max_lead_ = load_parameter<double>(node_, "fsm.traj_clock_max_lead", 0.3);
     // 重规划重试节流：连续失败后按 min×2^n 退避，封顶 max（enable=false 关闭）
@@ -369,15 +389,19 @@ namespace scan_planner
     safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                              // 50ms 定时器 → 碰撞安全检查 checkCollisionCallback
                                              std::bind(&SCANReplanFSM::checkCollisionCallback, this));
+    // 启动自检：确认冻结信号的发布端（控制器）接上了（见 checkExecutionFrozenLink）
+    startup_link_timer_ = node_->create_wall_timer(
+        std::chrono::seconds(5),
+        std::bind(&SCANReplanFSM::checkExecutionFrozenLink, this));
     // ---------- 第6步：订阅话题 ----------
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         // 订阅里程计：机器人真实位置/速度/姿态
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&SCANReplanFSM::odometryCallback, this, std::placeholders::_1));
     // 订阅“底盘是否冻结”：原地转向时让规划器暂停轨迹时钟
-    go2_execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
-        "planning/go2_execution_frozen", 10,
-        std::bind(&SCANReplanFSM::go2ExecutionFrozenCallback, this, std::placeholders::_1));
+    execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "planning/execution_frozen", 10,
+        std::bind(&SCANReplanFSM::executionFrozenCallback, this, std::placeholders::_1));
     // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续）；命令类话题，不锁存
     // 外部使能：/motion_enabled（遥控器 START/B）；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     //   注意：VOLATILE ⇒ 节点重启后拿不到“上一次的锁存值”，必须等发布端再次发 true。
@@ -920,10 +944,103 @@ namespace scan_planner
     status_goal_valid_ = false;
   }
 
+  bool SCANReplanFSM::publishGoalRequest(const Eigen::Vector3d &goal, const char *reason)
+  {
+    if (!goal_request_pub_)
+      return false;
+    try
+    {
+      geometry_msgs::msg::PoseStamped msg;
+      msg.header.stamp = node_->now();
+      msg.header.frame_id = global_goal_frame_;
+      msg.pose.position.x = goal.x();
+      msg.pose.position.y = goal.y();
+      msg.pose.position.z = odom_pos_.z();
+      msg.pose.orientation.w = 1.0;
+      goal_request_pub_->publish(msg);
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=degrade_goal_request reason=%s goal=(%.2f,%.2f,%.2f) attempt=%d/%d",
+                  reason, goal.x(), goal.y(), goal.z(),
+                  degrade_external_attempts_, degrade_external_max_attempts_);
+      return true;
+    }
+    catch (const std::bad_alloc &)
+    {
+      return false;
+    }
+  }
+
+  void SCANReplanFSM::handleDegradeExternalWait()
+  {
+    if (!degrade_external_pending_)
+      return;
+    const rclcpp::Time now = node_->now();
+    if (degrade_external_deadline_.nanoseconds() != 0 &&
+        (now - degrade_external_deadline_).seconds() < 0.0)
+      return;
+
+    if (degrade_phase_ == DegradePhase::RequestOriginal &&
+        degrade_external_attempts_ >= degrade_original_attempts_)
+    {
+      degrade_phase_ = DegradePhase::RequestDegraded;
+      degrade_original_tried_ = true;
+      degrade_external_goal_ = degrade_external_candidate_;
+      degrade_external_attempts_ = 1;
+      degrade_external_deadline_ = now + rclcpp::Duration::from_seconds(degrade_external_timeout_);
+      if (publishGoalRequest(degrade_external_goal_, "degrade_retry_degraded"))
+        return;
+    }
+
+    if (degrade_external_attempts_ < degrade_external_max_attempts_)
+    {
+      ++degrade_external_attempts_;
+      degrade_external_deadline_ = now + rclcpp::Duration::from_seconds(degrade_external_timeout_);
+      if (publishGoalRequest(degrade_external_goal_, "degrade_retry"))
+        return;
+    }
+
+    degrade_phase_ = DegradePhase::LocalRebuild;
+    degrade_external_pending_ = false;
+    degrade_external_skip_ = true;
+    degrade_external_exhausted_ = true;
+    wait_kind_ = GlobalWaitKind::None;
+    if (degrade_external_candidate_.head<2>().squaredNorm() > 1e-6)
+    {
+      const Eigen::Vector3d candidate = degrade_external_candidate_;
+      mission_goal_degraded_ = true;
+      mission_goal_truncated_ = false;
+      mission_goal_pt_ = candidate;
+      truncated_reachable_pt_ = candidate;
+      have_truncated_reachable_pt_ = true;
+      end_pt_ = candidate;
+      reference_end_pt_ = candidate;
+      if (degrade_count_ == 0) ++degrade_count_;
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=goal_degraded rid=%llu to=(%.2f,%.2f,%.2f) reason=local_fallback",
+                  static_cast<unsigned long long>(replan_rid_), candidate.x(), candidate.y(),
+                  candidate.z());
+      resetArrivalCandidate();
+      planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_,
+                                       Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+      global_frame_is_world_ = true;
+      planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
+      if (have_odom_) callEmergencyStop(odom_pos_);
+      changeFSMExecState(GEN_NEW_TRAJ, "DEGRADE_LOCAL");
+    }
+    else
+    {
+      degrade_phase_ = DegradePhase::Truncate;
+      changeFSMExecState(GEN_NEW_TRAJ, "DEGRADE_TRUNCATE");
+    }
+  }
+
   bool SCANReplanFSM::tryDegradeTarget(const Eigen::Vector3d &goal_pt)
   {
     auto map = planner_manager_ ? planner_manager_->grid_map_ : nullptr;
     if (!map || goal_degrade_radius_ <= 0.0)
+      return false;
+    // 已在等外部降级路径：不要重复发起新一轮请求。
+    if (degrade_external_pending_)
       return false;
 
     // 已降级过就直接复用，否则每轮都会把目标再往外挪一点
@@ -976,11 +1093,48 @@ namespace scan_planner
       return true;
     }
 
-    RCLCPP_INFO(node_->get_logger(),
+    const bool external_request_phase =
+        degrade_external_enable_ && !degrade_external_skip_ &&
+        !degrade_external_exhausted_ && goal_request_pub_ &&
+        goal_request_pub_->get_subscription_count() > 0;
+    if (!external_request_phase)
+      RCLCPP_INFO(node_->get_logger(),
                 "[fsm] event=goal_degraded rid=%llu from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f) shift=%.2fm",
                 static_cast<unsigned long long>(replan_rid_),
                 goal_pt(0), goal_pt(1), goal_pt(2),
                 degraded(0), degraded(1), degraded(2), shift);
+
+    if (degrade_external_enable_ && !degrade_external_skip_ &&
+        !degrade_external_exhausted_ && goal_request_pub_ &&
+        goal_request_pub_->get_subscription_count() > 0)
+    {
+      degrade_external_candidate_ = degraded;
+      if (degrade_request_original_first_ && !degrade_original_tried_)
+      {
+        degrade_phase_ = DegradePhase::RequestOriginal;
+        degrade_external_goal_ = goal_pt;
+      }
+      else
+      {
+        degrade_phase_ = DegradePhase::RequestDegraded;
+        degrade_external_goal_ = degraded;
+      }
+      wait_kind_ = GlobalWaitKind::Degrade;
+      degrade_external_pending_ = true;
+      degrade_external_attempts_ = 1;
+      degrade_external_deadline_ =
+          node_->now() + rclcpp::Duration::from_seconds(degrade_external_timeout_);
+      const char *why = (degrade_phase_ == DegradePhase::RequestOriginal)
+                            ? "degrade_original" : "degrade";
+      if (publishGoalRequest(degrade_external_goal_, why))
+      {
+        if (have_odom_) callEmergencyStop(odom_pos_);
+        return false;
+      }
+      degrade_external_pending_ = false;
+      wait_kind_ = GlobalWaitKind::None;
+      degrade_phase_ = DegradePhase::None;
+    }
 
     // 降级点成为新目标：规划、到达判定都以它为准。
     //   先保存旧任务目标状态：下面任一重建步骤失败时必须整体回滚，
@@ -1211,6 +1365,34 @@ namespace scan_planner
     }
     // 走到这里说明这条路径马上要被正式消费，之前挂起的 pending 到此结束
     pending_path_ = false;
+    // 降级请求的响应：不能当成新任务，只校验终点/坐标系。
+    const bool is_degrade_response = degrade_external_pending_;
+    const bool degrade_response_original =
+        (degrade_phase_ == DegradePhase::RequestOriginal);
+    if (is_degrade_response)
+    {
+      if (msg->header.frame_id != global_goal_frame_)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[fsm] event=degrade_path_rejected reason=frame frame=%s expect=%s",
+                    msg->header.frame_id.c_str(), global_goal_frame_.c_str());
+        return;
+      }
+      const double endpoint_err = (waypoints.back() - degrade_external_goal_).norm();
+      if (endpoint_err > degrade_endpoint_tolerance_)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[fsm] event=degrade_path_rejected reason=endpoint err=%.2fm tol=%.2fm",
+                    endpoint_err, degrade_endpoint_tolerance_);
+        return;
+      }
+      status_goal_ref_ = waypoints.back();
+      status_goal_valid_ = true;
+      degrade_external_pending_ = false;
+      degrade_phase_ = DegradePhase::None;
+      wait_kind_ = GlobalWaitKind::None;
+    }
+
     // 运行状态：目标变了、重复路径、或"已到达(idle)"后又来路径 → 都算新目标事件。
     //   goal_changed 单独记：它是"任务级目标状态（截断/降级标记）要不要重置"的唯一依据。
     const bool goal_moved =
@@ -1311,6 +1493,30 @@ namespace scan_planner
         // 任务的真实最终目标（world 系），到达判定只看它
         mission_goal_pt_ = end_pt_;
         status_target_valid_ = true;
+        if (is_degrade_response && !degrade_response_original)
+        {
+          const bool first_degrade = !mission_goal_degraded_;
+          mission_goal_degraded_ = true;
+          mission_goal_truncated_ = false;
+          truncated_reachable_pt_ = end_pt_;
+          have_truncated_reachable_pt_ = true;
+          degrade_external_attempts_ = 0;
+          degrade_external_skip_ = false;
+          degrade_external_exhausted_ = false;
+          if (first_degrade) ++degrade_count_;
+          RCLCPP_INFO(node_->get_logger(),
+                      "[fsm] event=goal_degraded rid=%llu to=(%.2f,%.2f,%.2f) reason=external_applied",
+                      static_cast<unsigned long long>(replan_rid_), end_pt_.x(), end_pt_.y(),
+                      end_pt_.z());
+          resetArrivalCandidate();
+        }
+        else if (is_degrade_response && degrade_response_original)
+        {
+          degrade_original_tried_ = true;
+          degrade_external_attempts_ = 0;
+          degrade_external_skip_ = false;
+          degrade_external_exhausted_ = false;
+        }
       }
       else
       {
@@ -1467,10 +1673,39 @@ namespace scan_planner
   }
 
   // 回调：底盘告诉规划器“我正在原地转向，先别推进轨迹”（消息是 true/false）。
-  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
+  void SCANReplanFSM::executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
   {
     // 记录底盘是否“冻结”（正在原地转向）
-    go2_execution_frozen_ = msg->data;
+    execution_frozen_ = msg->data;
+  }
+
+  // 启动自检：冻结信号的发布者数量。
+  //   规划器是订阅端，控制器是唯一发布端。若控制器跑的是旧版本（发布旧话题名）
+  //   或压根没起，这里会一直是 0 —— 两端都不会报错，行为却退化成"原地转向时
+  //   轨迹时钟照走"。每 5 s 查一次，连续 3 次为 0 才告警，避免启动时序误报。
+  void SCANReplanFSM::checkExecutionFrozenLink()
+  {
+    const size_t publishers =
+        execution_frozen_sub_ ? execution_frozen_sub_->get_publisher_count() : 0;
+    ++link_check_attempts_;
+    if (publishers > 0)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=%zu",
+                  publishers);
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+      return;
+    }
+    if (link_check_attempts_ >= 3)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=link_check topic=planning/execution_frozen publishers=0 "
+                  "action=warn hint=\"controller not running, or planner/controller build "
+                  "mismatch (both nodes must come from the same build)\"");
+      if (startup_link_timer_)
+        startup_link_timer_->cancel();
+    }
   }
 
   // 处理上面的“冻结”信号：
@@ -1552,7 +1787,7 @@ namespace scan_planner
     }
 
     // 原有逻辑：底盘原地转向 / 外部未使能期间 → 冻结轨迹时钟
-    if (go2_execution_frozen_ || !motion_enabled_)
+    if (execution_frozen_ || !motion_enabled_)
     {
       info->start_time_ += rclcpp::Duration::from_seconds(dt);
       // 【同一把尺子】hard_cap 用的是"墙钟自提交以来的秒数"，冻结期间也不该计入：
@@ -1790,7 +2025,7 @@ namespace scan_planner
 
     exec_no_progress_ = (now - exec_progress_time_).seconds() >= stuck_window_ &&
                         odom_vel_.norm() < status_speed_tol_ &&
-                        !go2_execution_frozen_;
+                        !execution_frozen_;
   }
 
   // 沿实际走过路径回退 distance 米，返回该点（保证是机器人真实走过的位置）
@@ -3477,6 +3712,12 @@ namespace scan_planner
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
 
+    if (degrade_external_pending_)
+    {
+      handleDegradeExternalWait();
+      return;
+    }
+
     // 【到达统一收口】goal_reached 一旦发出（status_is_stop_），就结束本段任务。
     //   不能只在 EXEC_TRAJ 里消费：到达时 FSM 可能停在 GEN_NEW_TRAJ / REPLAN_TRAJ
     //   （例如到点后重规划一直失败），那样状态话题已经是 goal_reached → idle，
@@ -4365,7 +4606,12 @@ namespace scan_planner
     // 这样参考系变动时不会因为里程计跳变而抖
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
+      // xy 仍用旧轨迹的预测位置，保持换段平滑；z 不能用预测值：
+      //   控制器只闭环 xy，z 没有反馈，旧轨迹 z 会一轮轮累积抬高。
+      //   起点 z 对齐实测 odom；速度/加速度仍沿用旧轨迹。
       start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
+      if (have_odom_)
+        start_pt_.z() = odom_pos_.z();
       start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
       start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
@@ -4798,8 +5044,31 @@ namespace scan_planner
     pushStartPtOutOfInflation();
 
     // 第二步：让规划总管真正规划一条局部轨迹
+    const bool prefer_local_global =
+        navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
+        mode3_initial_priority_ == "external_local_poly";
     bool plan_success =
-        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
+                                        (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj,
+                                        prefer_local_global);
+    if (!plan_success && navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
+        planner_manager_->lastFailureReason() != ReplanFailure::CLOSE_TO_GOAL &&
+        planner_manager_->lastFailureReason() != ReplanFailure::TF_UNAVAILABLE)
+    {
+      // 第三级：本地 planGlobalTraj 生成全局参考，再沿它引导一次。
+      if (planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_,
+                                           Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()))
+      {
+        global_frame_is_world_ = true;
+        reference_end_pt_ = end_pt_;
+        planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
+        plan_success = planner_manager_->reboundReplan(
+            start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, true, false, false);
+        RCLCPP_INFO(node_->get_logger(),
+                    "[fsm] event=local_global_fallback rid=%llu ok=%d",
+                    static_cast<unsigned long long>(replan_rid_), static_cast<int>(plan_success));
+      }
+    }
     if (!plan_success)
     {
       const ReplanFailure reason = planner_manager_->lastFailureReason();
@@ -5219,7 +5488,8 @@ namespace scan_planner
   //   · planning/speed_limit（控制器、运动学仿真）。
   //
   // 注意：这不是“台阶语义识别”，只是坡度/高差触发；后续的局部高度图
-  //   （docs/地形自适应速度方案.md 的 S2）可以在此基础上替换/补充 evidence。
+  //   （见 terrain_speed_governor.h 顶部"它不做什么"里提到的后续 TerrainAnalyzer）
+  //   可以在此基础上替换/补充 evidence。
   // ==========================================================================
   bool SCANReplanFSM::buildTerrainPathSamples(std::vector<Eigen::Vector3d> &points)
   {
