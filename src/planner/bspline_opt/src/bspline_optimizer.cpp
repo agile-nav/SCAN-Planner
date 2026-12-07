@@ -115,34 +115,112 @@ namespace scan_planner
   {
     const double step = grid_map_->getResolution();
     const int k_max = std::max(1, static_cast<int>(std::ceil(0.8 / step)));
-    const double k_ang[8] = {0, 45, 90, 135, 180, 225, 270, 315};
+    // 26 方向：6 轴向 + 12 棱方向 + 8 体对角线
+    std::vector<Eigen::Vector3d> dirs;
+    for (int dx = -1; dx <= 1; ++dx)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dz = -1; dz <= 1; ++dz)
+        {
+          if (dx == 0 && dy == 0 && dz == 0) continue;
+          dirs.emplace_back(Eigen::Vector3d(dx, dy, dz).normalized());
+        }
     int filled = 0;
     for (int j = seg.first; j <= seg.second; ++j)
     {
       if (j <= 0 || j >= static_cast<int>(cps_.points.cols()))
         continue;
       const double yaw_j = estimateControlPointYaw(cps_.points, j);
+      // 局部 z 趋势：用前后控制点判断当前是上楼、下楼还是平地。
+      const double z_trend = (j + 1 < static_cast<int>(cps_.points.cols()))
+                                 ? cps_.points(2, j + 1) - cps_.points(2, j - 1)
+                                 : 0.0;
+      const bool want_up = z_trend > 0.02;
+      const bool want_down = z_trend < -0.02;
+      // 已有 A* 方向的点：如果缺少与趋势一致的 z 方向，补一个。
+      if (!cps_.direction[j].empty())
+      {
+        bool has_up = false, has_down = false;
+        for (const auto &d : cps_.direction[j])
+        {
+          if (d.z() > 0.5) has_up = true;
+          if (d.z() < -0.5) has_down = true;
+        }
+        const double vz = want_up ? 1.0 : (want_down ? -1.0 : 0.0);
+        if (std::abs(vz) < 1e-6 || (vz > 0 && has_up) || (vz < 0 && has_down))
+          continue;
+        int first_free_k = -1;
+        for (int k = 1; k <= k_max; ++k)
+        {
+          const Eigen::Vector3d cand = cps_.points.col(j) + Eigen::Vector3d(0, 0, vz * step * k);
+          if (grid_map_->getInflateOccupancy(cand, yaw_j) == 0)
+          {
+            if (first_free_k < 0) first_free_k = k;
+            if (step * (k - (first_free_k - 1)) + 1e-9 < cps_.clearance + 0.10)
+              continue;
+            cps_.base_point[j].push_back(cps_.points.col(j) + Eigen::Vector3d(0, 0, vz * step * (first_free_k - 1)));
+            cps_.direction[j].push_back(Eigen::Vector3d(0, 0, vz));
+            cps_.flag_temp[j] = true;
+            ++filled;
+            RCLCPP_WARN(logger_,
+                        "[opt] event=rebound_fallback_vert rid=%llu cp=%d dir=%s free_dist=%.2fm trend=%.2f",
+                        static_cast<unsigned long long>(diag_rid_), j, vz > 0 ? "up" : "down", step * k, z_trend);
+            break;
+          }
+        }
+        continue;
+      }
       if (grid_map_->getInflateOccupancy(cps_.points.col(j), yaw_j) == 0)
         continue;
       Eigen::Vector3d best_dir = Eigen::Vector3d::Zero(), best_base = cps_.points.col(j);
+      Eigen::Vector3d best_vert_dir = Eigen::Vector3d::Zero(), best_vert_base = cps_.points.col(j);
       int best_k = k_max + 1;
-      for (int a = 0; a < 8; ++a)
+      double best_score = std::numeric_limits<double>::infinity();
+      double best_vert_dist = std::numeric_limits<double>::infinity();
+      for (const auto &d : dirs)
       {
-        const double th = k_ang[a] * M_PI / 180.0;
-        const Eigen::Vector3d d(std::cos(th), std::sin(th), 0.0);
+        const double h = d.head<2>().norm();
+        const double yaw = h > 1e-6 ? std::atan2(d.y(), d.x()) : yaw_j;
+        int first_free_k = -1;
         for (int k = 1; k <= k_max; ++k)
         {
-          if (grid_map_->getInflateOccupancy(cps_.points.col(j) + d * (step * k), yaw_j) == 0)
+          if (grid_map_->getInflateOccupancy(cps_.points.col(j) + d * (step * k), yaw) == 0)
           {
-            if (k < best_k)
+            if (first_free_k < 0) first_free_k = k;
+            // 不能只找第一个自由点：要留出 cps_.clearance 的净空，
+            //   否则优化器推出一格后又立刻碰撞，形成死循环。
+            const int base_k = first_free_k - 1;
+            const double out_dist = step * (k - base_k);
+            if (out_dist + 1e-9 < cps_.clearance + 0.10)
+              continue;
+            const double dz = std::abs(d.z()) * out_dist;
+            const double score = out_dist + 0.30 * dz + (std::abs(d.z()) > 0.9 ? 0.05 : 0.0);
+            if (score < best_score)
             {
+              best_score = score;
               best_k = k;
               best_dir = d;
-              best_base = cps_.points.col(j) + d * (step * (k - 1));
+              best_base = cps_.points.col(j) + d * (step * base_k);
+            }
+            // 只记录与局部 z 趋势一致的垂直候选。
+            const bool vert_ok = (want_up && d.z() > 0.3) || (want_down && d.z() < -0.3);
+            if (vert_ok && out_dist < best_vert_dist)
+            {
+              best_vert_dist = out_dist;
+              best_vert_dir = d;
+              best_vert_base = cps_.points.col(j) + d * (step * base_k);
             }
             break;
           }
         }
+      }
+      // 水平推出会把控制点留在台阶侧面；与趋势一致的垂直候选
+      // 如果距离不差太多，优先用它。
+      if (best_vert_dir.squaredNorm() > 1e-12 &&
+          best_vert_dist <= step * best_k + 0.50 &&
+          std::abs(best_dir.z()) < 0.3)
+      {
+        best_dir = best_vert_dir;
+        best_base = best_vert_base;
       }
       if (best_dir.squaredNorm() < 1e-12)
       {
@@ -657,6 +735,9 @@ namespace scan_planner
         // Just ignore, it does not matter ^_^.
         // ROS_ERROR("Failed to generate direction! segment_id=%d", i);
       }
+      // A* 路径存在但部分控制点仍没有方向时，用三维障碍面外法线兜底。
+      if (rebound_fallback_enable_)
+        synthesizeReboundFromObstacle(segment_ids[i]);
     }
 
     return a_star_paths;
@@ -1086,15 +1167,6 @@ namespace scan_planner
 
     // 只检查到倒数第 order_ 个控制点
     int end_idx = cps_.size - order_;
-    // 每次重新检测碰撞前清空旧方向：本函数会重新计算全部碰撞段，
-    //   不清空会让同一控制点的 base/direction 逐轮累积，有效避障权重被放大。
-    for (int j = 0; j < cps_.size; ++j)
-    {
-      cps_.flag_temp[j] = false;
-      cps_.base_point[j].clear();
-      cps_.direction[j].clear();
-    }
-
     /*** Check and segment the initial trajectory according to obstacles ***/
     // in_id / out_id：本次碰撞段的起点与终点下标
     int in_id, out_id;
@@ -1179,6 +1251,13 @@ namespace scan_planner
     // 确实发现了新碰撞 → 对每段重新跑 A*，重新算脱困方向
     if (flag_new_obs_valid)
     {
+      // 发现新碰撞后才清空旧方向；否则保留上一轮方向给优化器继续用。
+      for (int j = 0; j < cps_.size; ++j)
+      {
+        cps_.flag_temp[j] = false;
+        cps_.base_point[j].clear();
+        cps_.direction[j].clear();
+      }
       vector<vector<Eigen::Vector3d>> a_star_paths;
       // 【P15】改成“二分重试”：A* 失败时不再把这一段和下一段合并（越并越长、跨的障碍越多，
       //   实测两段都失败），而是从中间二分，让每半更短、更容易绕过去；
@@ -1366,6 +1445,8 @@ namespace scan_planner
           RCLCPP_WARN(logger_,
                       "[opt] event=rebound_direction_failed rid=%llu",
                       static_cast<unsigned long long>(diag_rid_));
+        if (rebound_fallback_enable_)
+          synthesizeReboundFromObstacle(segment_ids[i]);
       }
 
       // 告诉 L-BFGS：方向已更新，请中止这一轮、从头重新优化
@@ -1486,6 +1567,53 @@ namespace scan_planner
     bool flag_force_return, flag_occ, success;
     // 避障权重（重启时会翻倍，所以单独用一个变量）
     new_lambda2_ = lambda2_;
+    // 碰撞控制点 z 直接抬升：只改 z，找到同 XY 上方第一个满足净空的自由点。
+    auto liftCollidingControlPoints = [&]() {
+      int lifted = 0;
+      for (int j = 1; j < static_cast<int>(cps_.points.cols()); ++j)
+      {
+        const double yaw = estimateControlPointYaw(cps_.points, j);
+        if (grid_map_->getInflateOccupancy(cps_.points.col(j), yaw) == 0)
+          continue;
+        const double old_z = cps_.points(2, j);
+        const double trend = (j + 1 < static_cast<int>(cps_.points.cols()))
+                                 ? cps_.points(2, j + 1) - cps_.points(2, j - 1)
+                                 : 0.0;
+        auto findVertTarget = [&](double dir, double &target) -> bool {
+          int first_free = -1;
+          for (int k = 1; k <= 40; ++k)
+          {
+            const Eigen::Vector3d cand = cps_.points.col(j) + Eigen::Vector3d(0, 0, dir * k * grid_map_->getResolution());
+            if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
+            {
+              if (first_free < 0) first_free = k;
+              if ((k - (first_free - 1)) * grid_map_->getResolution() + 1e-9 < cps_.clearance + 0.10)
+                continue;
+              target = cand.z() + dir * 0.05;
+              return true;
+            }
+          }
+          return false;
+        };
+        double up_z = old_z, down_z = old_z;
+        const bool up_ok = findVertTarget(1.0, up_z);
+        const bool down_ok = findVertTarget(-1.0, down_z);
+        double target_z = old_z;
+        const char *dir_name = "none";
+        if (trend > 0.02 && up_ok) { target_z = up_z; dir_name = "up"; }
+        else if (trend < -0.02 && down_ok) { target_z = down_z; dir_name = "down"; }
+        else if (up_ok && (!down_ok || std::abs(up_z - old_z) <= std::abs(down_z - old_z))) { target_z = up_z; dir_name = "up"; }
+        else if (down_ok) { target_z = down_z; dir_name = "down"; }
+        if (std::abs(target_z - old_z) > 1e-3 && std::abs(target_z - old_z) < 0.45)
+        {
+          cps_.points(2, j) = target_z;
+          ++lifted;
+          RCLCPP_WARN(logger_, "[opt] event=cp_z_lift rid=%llu cp=%d dir=%s from_z=%.2f to_z=%.2f trend=%.2f",
+                      static_cast<unsigned long long>(diag_rid_), j, dir_name, old_z, target_z, trend);
+        }
+      }
+      return lifted;
+    };
     // 最多重启 3 次
     constexpr int MAX_RESART_NUMS_SET = 3;
     // 外层循环：优化 → 检查 → 必要时重启
@@ -1610,6 +1738,7 @@ namespace scan_planner
         {
           // 还撞 → 重启：重新计算脱困方向，并把避障权重翻倍
           restart_nums++;
+          liftCollidingControlPoints();
           initControlPoints(cps_.points, false);
           // 避障权重翻倍（逼优化器更重视避障）
           new_lambda2_ *= 2;

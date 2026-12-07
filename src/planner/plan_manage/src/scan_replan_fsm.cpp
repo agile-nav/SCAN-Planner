@@ -1425,6 +1425,8 @@ namespace scan_planner
     trigger_ = true;
     // 用这些航点生成全局轨迹
     bool success = planGlobalTrajByWaypoints(waypoints);
+    if (success)
+      planner_manager_->setGlobalReferenceFromExternal(true);
 
     // 成功 → 按当前状态切到“生成新轨迹”或“重新规划”
     if (success)
@@ -5062,8 +5064,17 @@ namespace scan_planner
         global_frame_is_world_ = true;
         reference_end_pt_ = end_pt_;
         planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
-        plan_success = planner_manager_->reboundReplan(
-            start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, true, false, false);
+        // 新全局轨迹生成后必须重新取局部目标：
+        //   planGlobalTraj 会把 last_progress_time_ 重置为 0，
+        //   直接重试会让 sampleGlobalGuidePath 因 t_target=0 失败并退回多项式。
+        const bool got_local = getLocalTarget();
+        if (got_local)
+        {
+          plan_success = planner_manager_->reboundReplan(
+              start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, true, false, false);
+        }
+        else
+          plan_success = false;
         RCLCPP_INFO(node_->get_logger(),
                     "[fsm] event=local_global_fallback rid=%llu ok=%d",
                     static_cast<unsigned long long>(replan_rid_), static_cast<int>(plan_success));

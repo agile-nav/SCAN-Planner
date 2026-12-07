@@ -155,6 +155,7 @@ if(BUILD_TESTING)
   # 启动测试：把发布器 / 规划器真正起起来，验证动态 TF / 急停超时下的行为
   add_launch_test(test/test_reference_path_publisher_launch.py TIMEOUT 30)
   add_launch_test(test/test_dynamic_reference_tf_launch.py TIMEOUT 35)
+  add_launch_test(test/test_dynamic_reference_tf_jump.py TIMEOUT 35)
   add_launch_test(test/test_emergency_stop_timeout.py TIMEOUT 30)
   add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
