@@ -7,6 +7,7 @@
 
 import os
 
+import pytest
 import yaml
 
 CONFIG = os.path.abspath(
@@ -49,3 +50,44 @@ def test_gated_goal_resets_previous_mission_overrides():
     body = source.split("void SCANReplanFSM::cacheGoalWhileGated", 1)[1]
     body = body.split("void SCANReplanFSM::waypointCallback", 1)[0]
     assert "resetMissionGoalState();" in body
+
+
+def test_mode3_initial_priority_defaults_and_values():
+    params = planner_params()
+    if "fsm.mode3_initial_priority" not in params:
+        pytest.skip("global path policy v2 not present on this branch")
+    assert params["fsm.mode3_initial_priority"] in (
+        "external_poly_local", "external_local_poly"
+    )
+    assert params["fsm.reuse_previous_traj"] is True
+    assert params["fsm.local_poly_fallback"] is True
+
+
+def test_degrade_external_defaults():
+    params = planner_params()
+    if "fsm.degrade_external_enable" not in params:
+        pytest.skip("external degrade policy not present on this branch")
+    assert params["fsm.degrade_external_enable"] is True
+    assert int(params["fsm.degrade_external_max_attempts"]) >= 1
+    assert int(params["fsm.degrade_original_attempts"]) >= 1
+    assert float(params["fsm.degrade_external_timeout"]) > 0.0
+    assert float(params["fsm.degrade_endpoint_tolerance"]) > 0.0
+    assert params["fsm.degrade_request_original_first"] is True
+
+
+def test_degrade_wait_uses_explicit_phase():
+    source_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__), "..", "src", "scan_replan_fsm.cpp"
+        )
+    )
+    with open(source_path, "r", encoding="utf-8") as handle:
+        source = handle.read()
+    if "GlobalWaitKind" not in source:
+        pytest.skip("external degrade wait state machine not present on this branch")
+    assert "GlobalWaitKind" in source
+    assert "DegradePhase" in source
+    assert "RequestOriginal" in source
+    assert "RequestDegraded" in source
+    assert "LocalRebuild" in source
+    assert "Truncate" in source

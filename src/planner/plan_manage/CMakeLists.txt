@@ -81,6 +81,7 @@ install(FILES launch/default.rviz DESTINATION share/${PROJECT_NAME}/rviz OPTIONA
 install(PROGRAMS
   scripts/keypoint_recorder.py
   scripts/reference_path_publisher.py
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/mock_global_planner.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 # 如果开启测试（colcon test），就注册两个“启动测试”。
@@ -90,6 +91,7 @@ if(BUILD_TESTING)
   find_package(launch_testing_ament_cmake REQUIRED)
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
+  add_launch_test(test/test_degrade_external_launch.py TIMEOUT 30)
 
   # ---- 参考路径 / 参考坐标系相关的测试 ----
   find_package(ament_cmake_gtest REQUIRED)
