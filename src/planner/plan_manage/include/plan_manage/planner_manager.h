@@ -64,6 +64,8 @@ namespace scan_planner
     // 同上，但中间要依次经过若干“途经点(waypoints)”。
     bool planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
+    // 全局参考来自外部 /global_path（true）还是本地 planGlobalTraj（false）。
+    void setGlobalReferenceFromExternal(bool value) { global_reference_from_external_ = value; }
 
     // 初始化：读参数、建地图、创建优化器。由状态机在程序启动时调用一次。
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
@@ -127,6 +129,7 @@ namespace scan_planner
     // 启动时读到的物理限制基准值；运行时的地形限速只在它下面做“往小调”。
     double base_max_vel_{-1.0};
     double base_max_acc_{-1.0};
+    bool global_reference_from_external_{false};
 
     // 最近一次 reboundReplan 失败的原因（供状态话题使用）
     ReplanFailure last_failure_{ReplanFailure::NONE};

@@ -56,7 +56,7 @@ run_tests() {
 case "$MODE" in
   safety)
     run_tests "安全不变量" \
-      'test_test_dynamic_reference_tf_launch|test_test_emergency_stop_timeout|test_test_controller_disabled_stop|test_astar_node_state'
+      'test_test_dynamic_reference_tf_launch|test_test_dynamic_reference_tf_jump|test_test_emergency_stop_timeout|test_test_controller_disabled_stop|test_astar_node_state'
     ;;
   global_path)
     run_tests "全局路径策略" \

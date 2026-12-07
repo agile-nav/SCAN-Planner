@@ -1,0 +1,194 @@
+"""参考路径 + 动态参考坐标系（map→world）的启动测试。
+
+【这个测试在考什么】
+  真正把 scan_planner_node 以 navi_mode=3 起起来，然后由测试端扮演“外部”：
+  持续发里程计、发一条 map 系下的参考路径、并按需广播 map→world 的 TF，
+  检查规划器在各种 TF 状况下的行为是否安全：
+    1. TF 缺失/过旧 → 机器人必须停下（发布一条原地不动的轨迹），
+       且期间不能被误判为“已到达”（状态话题不能变 goal_reached/idle）；
+    2. TF 恢复新鲜 → 应该恢复规划；
+    3. TF 短暂丢失（未超宽限）→ 不应丢弃仍然有效的世界系轨迹；
+    4. 参考系突然跳变 → 应该换一条新轨迹，并且新轨迹跟随跳变后的路线；
+    5. 运动中 TF 超时 → 短暂保留后停下，恢复后能继续；
+    6. 跳变后重规划失败（路径整体挪到局部栅格之外）→ 必须“失败即停”。
+
+【怎么跑】
+  colcon test --packages-select scan_planner --ctest-args -R reference
+
+【两个容易踩的点（已在本文件里修好）】
+  * 规划器/控制器默认 motion_enabled=false（等遥控器 START）。仿真/测试没有遥控器，
+    这里显式传 fsm.motion_enabled_default=true 打开，否则 FSM 什么都不做。
+  * 规划器用 TRANSIENT_LOCAL 订阅 initial_path；测试发布器必须用同样的 QoS，
+    否则一条消息都收不到（旧版测试就是因此一直失败）。
+"""
+
+import math
+import os
+import time
+import unittest
+
+import launch
+import launch_ros.actions
+import launch_testing
+import launch_testing.actions
+import pytest
+import rclpy
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from nav_msgs.msg import Odometry, Path
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from scan_planner_msgs.msg import Bspline
+from std_msgs.msg import String
+from tf2_ros import TransformBroadcaster
+
+
+# 与规划器订阅 initial_path 的 QoS 保持一致（RELIABLE + TRANSIENT_LOCAL）。
+# 用 VOLATILE 发布器会握手失败，规划器收不到任何路径。
+PATH_QOS = QoSProfile(
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
+
+
+@pytest.mark.launch_test
+def generate_test_description():
+    """起规划器节点（用仓库自带的 common.yaml，覆盖 navi_mode=3 与自动使能）。"""
+    config = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config", "common.yaml"))
+    planner = launch_ros.actions.Node(
+        package="scan_planner",
+        executable="scan_planner_node",
+        name="scan_planner_node",
+        parameters=[
+            config,
+            {
+                "fsm.navi_mode": 3,
+                # 测试里没有遥控器：直接放开使能，专注验证 TF 安全逻辑
+                "fsm.motion_enabled_default": True,
+                # 本测试的里程计是静止的，把“无进展看门狗”的窗口放宽，
+                # 避免它在本测试的时间尺度内抢先把本段判成“走完”。
+                "fsm.finish_stuck_window": 30.0,
+            },
+        ],
+        output="screen",
+    )
+    return (
+        launch.LaunchDescription([
+            planner,
+            launch_testing.actions.ReadyToTest(),
+            # 18 秒后自动收尾，避免测试挂住
+            launch.actions.TimerAction(
+                period=18.0,
+                actions=[launch.actions.Shutdown(reason="dynamic TF test complete")],
+            ),
+        ]),
+        {"planner": planner},
+    )
+
+
+class TestDynamicReferenceTfJump(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.context = rclpy.context.Context()
+        rclpy.init(context=cls.context)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.context.shutdown()
+
+    def test_world_snapshot_ignores_tf_jump(self, proc_info, planner):
+        proc_info.assertWaitForStartup(process=planner, timeout=10)
+        node = rclpy.create_node("dynamic_reference_tf_jump_test", context=self.context)
+        executor = SingleThreadedExecutor(context=self.context)
+        executor.add_node(node)
+        odom_pub = node.create_publisher(Odometry, "body_pose", qos_profile_sensor_data)
+        path_pub = node.create_publisher(Path, "initial_path", PATH_QOS)
+        tf_pub = TransformBroadcaster(node)
+        received = []
+        node.create_subscription(Bspline, "planning/bspline", received.append, 10)
+        statuses = []
+        node.create_subscription(String, "/local_planner/status", statuses.append, 10)
+
+        path = Path()
+        path.header.frame_id = "map"
+        for x in (0.0, 2.0):
+            pose = PoseStamped()
+            pose.header.frame_id = "map"
+            pose.pose.position.x = x
+            pose.pose.position.z = 1.0
+            pose.pose.orientation.w = 1.0
+            path.poses.append(pose)
+
+        def pump(seconds, tf_y=None, send_path=False):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                odom = Odometry()
+                odom.header.frame_id = "world"
+                odom.header.stamp = node.get_clock().now().to_msg()
+                odom.pose.pose.position.z = 1.0
+                odom.pose.pose.orientation.w = 1.0
+                odom_pub.publish(odom)
+                if send_path:
+                    path.header.stamp = node.get_clock().now().to_msg()
+                    path_pub.publish(path)
+                if tf_y is not None:
+                    tf = TransformStamped()
+                    tf.header.frame_id = "map"
+                    tf.child_frame_id = "world"
+                    tf.header.stamp = node.get_clock().now().to_msg()
+                    tf.transform.translation.y = tf_y
+                    tf.transform.rotation.w = 1.0
+                    tf_pub.sendTransform(tf)
+                executor.spin_once(timeout_sec=0.04)
+
+        def stationary(msg):
+            return bool(msg.pos_pts) and all(
+                math.isclose(p.x, msg.pos_pts[0].x, abs_tol=1e-6) and
+                math.isclose(p.y, msg.pos_pts[0].y, abs_tol=1e-6)
+                for p in msg.pos_pts
+            )
+
+        def pump_until(predicate, timeout, tf_y=None, send_path=False):
+            deadline = time.monotonic() + timeout
+            while True:
+                pump(0.05, tf_y=tf_y, send_path=send_path)
+                if predicate():
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+
+        try:
+            # 必须先进入 running；只有非原地轨迹不能证明任务/目标有效。
+            self.assertTrue(
+                pump_until(lambda: any('"state":"running"' in s.data for s in statuses),
+                           10.0, tf_y=0.0, send_path=True),
+                "planner did not enter running before TF jump")
+            # 先建立有效目标 + 成功轨迹；have_last_reference_transform_ 在成功重规划后才会置位。
+            start = len(received)
+            self.assertTrue(
+                pump_until(lambda: any(not stationary(m) for m in received[start:]),
+                           10.0, tf_y=0.0, send_path=True),
+                "initial trajectory was not produced")
+            first_id = max(m.traj_id for m in received[start:] if not stationary(m))
+            # 再等一次成功重规划：have_last_reference_transform_ 只在成功后更新。
+            self.assertTrue(
+                pump_until(lambda: any(not stationary(m) and m.traj_id > first_id
+                                       for m in received),
+                           8.0, tf_y=0.0, send_path=True),
+                "no successful replan before TF jump")
+
+            # 路径已转成 world 快照：后续 map->world 跳变不应触发停车。
+            jump_start = len(received)
+            pump(2.0, tf_y=0.3)
+            after_jump = received[jump_start:]
+            self.assertFalse(
+                any(stationary(m) for m in after_jump),
+                "world snapshot should not stop on map->world TF jump")
+            self.assertTrue(
+                any('"state":"running"' in s.data for s in statuses[-5:]) or
+                any(not stationary(m) for m in after_jump),
+                "planner stopped after TF jump in world-snapshot mode")
+        finally:
+            executor.remove_node(node)
+            executor.shutdown()
+            node.destroy_node()

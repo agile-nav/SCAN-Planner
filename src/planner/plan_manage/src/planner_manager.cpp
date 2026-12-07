@@ -468,12 +468,15 @@ namespace scan_planner
         force_initial_from_global = false;
 
         std::vector<Eigen::Vector3d> guide_points;
-        if (!flag_randomPolyTraj && !force_poly &&
-            sampleGlobalGuidePath(start_pt, ts, guide_points))
+        if (!force_poly && sampleGlobalGuidePath(start_pt, ts, guide_points))
         {
           // 主初始路径直接沿全局参考轨迹采样，不再从起点拉直线到目标。
           RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=global_guide rid=%llu",
                       static_cast<unsigned long long>(diag_rid_));
+          double zmin = 1e9, zmax = -1e9;
+          for (const auto &pt : guide_points) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }
+          RCLCPP_INFO(node_->get_logger(), "[z-source] global z=[%.2f,%.2f] points=%zu rid=%llu",
+                      zmin, zmax, guide_points.size(), static_cast<unsigned long long>(diag_rid_));
           point_set = std::move(guide_points);
           start_end_derivatives = {start_vel, local_target_vel, start_acc,
                                    Eigen::Vector3d::Zero()};
@@ -508,12 +511,28 @@ namespace scan_planner
         {
           // 构造一个水平方向单位向量（垂直于起点→目标方向）
           Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1))).normalized();
-          // 再构造一个竖直方向单位向量
-          Eigen::Vector3d vertical_dir = ((start_pt - local_target_pt).cross(horizon_dir)).normalized();
-          // 在中点附近随机偏一个点：失败次数越多，偏移幅度越小（收敛）
+          // 随机只在水平面内偏移；z 不随机，交给统一 z 先验。
           Eigen::Vector3d random_inserted_pt = (start_pt + local_target_pt) / 2 +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989) +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * vertical_dir * 0.4 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
+                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
+          const Eigen::Vector2d mid_xy = random_inserted_pt.head<2>();
+          const Eigen::Vector2d start_xy = start_pt.head<2>();
+          const Eigen::Vector2d target_xy = local_target_pt.head<2>();
+          const double xy_len2 = (target_xy - start_xy).squaredNorm();
+          const double ratio = xy_len2 > 1e-9
+                                   ? std::clamp((mid_xy - start_xy).dot(target_xy - start_xy) / xy_len2, 0.0, 1.0)
+                                   : 0.5;
+          double random_z = start_pt.z() + ratio * (local_target_pt.z() - start_pt.z());
+          if (global_reference_from_external_ && global_data_.global_duration_ > 1e-3)
+          {
+            double best_d = std::numeric_limits<double>::infinity();
+            for (double t = 0.0; t <= global_data_.global_duration_; t += 0.05)
+            {
+              const Eigen::Vector3d gp = reference_to_world_ * global_data_.global_traj_.evaluate(t);
+              const double d = (gp.head<2>() - mid_xy).squaredNorm();
+              if (d < best_d) { best_d = d; random_z = gp.z(); }
+            }
+          }
+          random_inserted_pt.z() = random_z;
           // 用 [起点, 随机中点, 目标] 三个点做 min-snap 多项式
           Eigen::MatrixXd pos(3, 3);
           pos.col(0) = start_pt;
@@ -564,6 +583,11 @@ namespace scan_planner
         start_end_derivatives.push_back(local_target_vel);
         start_end_derivatives.push_back(gl_traj.evaluateAcc(0));
         start_end_derivatives.push_back(gl_traj.evaluateAcc(t));
+        // 无外部全局引导时，线性 z 只作为初始猜测；
+        //   后续 A* 仍可在 z 方向修正。
+        applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
+        RCLCPP_INFO(node_->get_logger(), "[z-source] linear start=%.2f target=%.2f rid=%llu",
+                    start_pt(2), local_target_pt(2), static_cast<unsigned long long>(diag_rid_));
         }
       }
       // 【情况 B】沿用上一条轨迹：保留已走过的部分，只把尾部接到新目标上
@@ -729,8 +753,9 @@ namespace scan_planner
       }
     } while (flag_regenerate);
 
-    // STEP 2：把初始路径上每个点的高度 z 拉平成一条平缓参考。
-    applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
+    // STEP 2：只有多项式初始路径才使用线性 z 先验；
+    //   全局引导/旧轨迹的 z 必须保留，否则楼梯高度会被抹平。
+
 
     // ctrl_pts：B 样条的控制点。优化器后面就是调整这几个点
     Eigen::MatrixXd ctrl_pts;
@@ -880,6 +905,106 @@ namespace scan_planner
       }
     }
 
+
+    // 【Commit 5】优化后 z 安全校验：连续性、坡度、三维膨胀占据。
+    //   只做局部 z 修正，绝不回退到线性 z。
+    auto validateAndRepairFinalZ = [&]() -> bool {
+      constexpr double kMaxZSlope = 0.70;   // ~35 deg
+      constexpr double kZStepLimit = 0.20;  // 单个采样步长内的 z 跳变上限
+      constexpr double kZRepairStep = 0.05;
+      constexpr int kMaxRepair = 3;
+      const double dt = 0.05;
+      auto yawAt = [&](double t, double tm, double tmp) {
+        const Eigen::Vector3d p0 = pos.evaluateDeBoorT(std::max(tm, t - dt));
+        const Eigen::Vector3d p1 = pos.evaluateDeBoorT(std::min(tmp, t + dt));
+        return std::atan2(p1.y() - p0.y(), p1.x() - p0.x());
+      };
+      for (int attempt = 0; attempt <= kMaxRepair; ++attempt)
+      {
+        double tm = 0.0, tmp = 0.0;
+        pos.getTimeSpan(tm, tmp);
+        std::string reason;
+        int bad_cp = -1;
+        double bad_t = 0.0, metric = 0.0;
+        Eigen::Vector3d bad_pos = Eigen::Vector3d::Zero();
+        double prev_z = pos.evaluateDeBoorT(tm).z();
+        for (double t = tm + dt; t <= tmp; t += dt)
+        {
+          const Eigen::Vector3d p = pos.evaluateDeBoorT(t);
+          const double dz = std::abs(p.z() - prev_z);
+          const double dxy = std::hypot(p.x() - pos.evaluateDeBoorT(std::max(tm, t - dt)).x(),
+                                        p.y() - pos.evaluateDeBoorT(std::max(tm, t - dt)).y());
+          if (dz > kZStepLimit) { reason = "continuity"; metric = dz; bad_t = t; bad_pos = p; break; }
+          // 低速时 dxy 很小，dz/dxy 会被数值噪声放大；只在水平位移足够时检查坡度。
+          if (dxy > 0.05 && dz / dxy > kMaxZSlope)
+          { reason = "slope"; metric = dz / dxy; bad_t = t; bad_pos = p; break; }
+          if (grid_map_->getInflateOccupancy(p, yawAt(t, tm, tmp)))
+          { reason = "occupancy"; bad_t = t; bad_pos = p; break; }
+          prev_z = p.z();
+        }
+        if (reason.empty())
+          return true;
+        // 找最近控制点
+        double best_d = std::numeric_limits<double>::infinity();
+        for (int j = 1; j + 1 < static_cast<int>(ctrl_pts.cols()); ++j)
+        {
+          const double d = (ctrl_pts.col(j) - bad_pos).squaredNorm();
+          if (d < best_d) { best_d = d; bad_cp = j; }
+        }
+        RCLCPP_WARN(node_->get_logger(),
+                    "[z-final] rid=%llu event=unsafe reason=%s t=%.2f metric=%.2f pos=(%.2f,%.2f,%.2f) cp=%d attempt=%d",
+                    static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_t, metric,
+                    bad_pos.x(), bad_pos.y(), bad_pos.z(), bad_cp, attempt);
+        if (bad_cp < 0 || attempt == kMaxRepair)
+          return false;
+        if (reason == "continuity" || reason == "slope")
+        {
+          const double z_avg = 0.5 * (ctrl_pts(2, bad_cp - 1) + ctrl_pts(2, bad_cp + 1));
+          ctrl_pts(2, bad_cp) = z_avg;
+        }
+        else
+        {
+          const double old_z = ctrl_pts(2, bad_cp);
+          const double yaw = yawAt(bad_t, tm, tmp);
+          double target_z = old_z;
+          bool found = false;
+          for (int k = 1; k <= 40 && !found; ++k)
+          {
+            for (double sgn : {1.0, -1.0})
+            {
+              const Eigen::Vector3d cand = ctrl_pts.col(bad_cp) + Eigen::Vector3d(0, 0, sgn * k * grid_map_->getResolution());
+              if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
+              { target_z = cand.z(); found = true; break; }
+            }
+          }
+          if (!found || std::abs(target_z - old_z) > 0.45)
+            return false;
+          ctrl_pts(2, bad_cp) = target_z;
+        }
+        pos = UniformBspline(ctrl_pts, 3, ts);
+        pos.setLogger(node_->get_logger());
+        pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+        RCLCPP_WARN(node_->get_logger(),
+                    "[z-final] rid=%llu event=repair reason=%s cp=%d attempt=%d",
+                    static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_cp, attempt);
+      }
+      return false;
+    };
+    if (!validateAndRepairFinalZ())
+    {
+      last_failure_ = ReplanFailure::REFINE_UNSAFE;
+      continuous_failures_count_++;
+      return false;
+    }
+    if (!checkDynamicFeasibility(pos))
+    {
+      RCLCPP_WARN(node_->get_logger(), "[z-final] rid=%llu event=dynamic_infeasible_after_repair",
+                  static_cast<unsigned long long>(diag_rid_));
+      last_failure_ = ReplanFailure::DYNAMIC_INFEASIBLE;
+      continuous_failures_count_++;
+      return false;
+    }
+
     // save planned results
     // 全部通过：把这条轨迹记录到 local_data_，本轮规划成功。
     // 全部检查通过：把最终轨迹写入 local_data_，随后会被发布执行
@@ -953,6 +1078,7 @@ namespace scan_planner
   bool SCANPlannerManager::planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                                   const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
   {
+    global_reference_from_external_ = false;
 
     // generate global reference trajectory
 
@@ -1062,6 +1188,7 @@ namespace scan_planner
   bool SCANPlannerManager::planGlobalTraj(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                          const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
   {
+    global_reference_from_external_ = false;
 
     // generate global reference trajectory
 

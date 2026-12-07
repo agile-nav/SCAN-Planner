@@ -332,6 +332,46 @@ TEST(AstarNodeState, BlockedCorridorFails)
 }
 
 // ===========================================================================
+// 测试 3b：局部墙只挡住一个 z 层时，3D A* 应允许从 z 方向绕行
+// ===========================================================================
+TEST(AstarNodeState, PartialWallAllowsZDetour)
+{
+  const std::string name = "astar_partial_wall";
+  auto node = makeMapNode(name, 0.05, 0.18);
+  auto map = std::make_shared<GridMap>();
+  map->initMap(node.get());
+
+  const double z = 0.30;
+  map->resetBuffer();
+  markFreeRegion(*map, -3.0, 3.0, -3.0, 3.0, z);
+
+  // 只挡住 z=0.30 这一层，3D 搜索应能从上方/下方绕过去。
+  for (double x = -0.10; x <= 0.10; x += 0.05)
+    for (double y = -4.2; y <= 4.2; y += 0.05)
+      map->setOccupied(Eigen::Vector3d(x, y, z));
+
+  auto astar = std::make_shared<AStar>();
+  astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
+  astar->setLogger(node->get_logger());
+  astar->setDiagContext(8, 0, false);
+
+  const Eigen::Vector3d start(-1.5, 0.0, z);
+  const Eigen::Vector3d end(1.5, 0.0, z);
+  const ASTAR_RET ret = astar->AstarSearch(map->getResolution(), start, end);
+  ASSERT_EQ(ret, ASTAR_RET::SUCCESS) << "局部墙应允许 3D 绕行";
+
+  const auto path = astar->getPath();
+  ASSERT_GE(path.size(), 2u);
+  double zmin = 1e9, zmax = -1e9;
+  for (const auto &p : path)
+  {
+    zmin = std::min(zmin, p.z());
+    zmax = std::max(zmax, p.z());
+  }
+  EXPECT_GT(zmax - zmin, 0.05) << "路径应出现 z 方向绕行";
+}
+
+// ===========================================================================
 // 测试 4：Bug 3 —— state 跨轮残留导致节点被永久排除
 //
 //   【为什么必须分两轮、且障碍在第二轮才出现】

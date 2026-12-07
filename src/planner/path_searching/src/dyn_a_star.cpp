@@ -394,30 +394,16 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         return ASTAR_RET::INIT_ERR;
     }
 
-    // 下面构造“搜索平面”：只在起点到终点这条连线附近搜索，而不是搜整张图
-    const Eigen::Vector3d search_start = Index2Coord(start_idx);
-    const Eigen::Vector3d search_end = Index2Coord(end_idx);
-    const Eigen::Vector2d search_start_xy = search_start.head<2>();
-    const Eigen::Vector2d search_xy_delta = search_end.head<2>() - search_start_xy;
-    const double search_xy_len2 = search_xy_delta.squaredNorm();
-
-    // 关键函数：给定 XY 格子坐标，算出它在连线上对应的高度格子编号
-    auto interpolateZIndexOnSearchPlane = [&](const int x_idx, const int y_idx) -> int {
-        // 起点终点在水平面上重合 → 高度就直接取起点的高度
-        if (search_xy_len2 < 1e-8)
-            return start_idx(2);
-
-        // 把这个 XY 格子投影到连线上，算出它在连线上的比例
-        Eigen::Vector3i sample_idx(x_idx, y_idx, start_idx(2));
-        const Eigen::Vector2d sample_xy = Index2Coord(sample_idx).head<2>();
-        double ratio = (sample_xy - search_start_xy).dot(search_xy_delta) / search_xy_len2;
-        // 比例夹在 0~1 之间（超出连线范围就取端点）
-        ratio = std::max(0.0, std::min(1.0, ratio));
-
-        // 高度按比例线性插值
-        const double z = search_start(2) + ratio * (search_end(2) - search_start(2));
-        return static_cast<int>((z - center_(2)) * inv_step_size_ + 0.5) + CENTER_IDX_(2);
-    };
+    // z 搜索范围：以起点/终点的 z 为中心，允许上下一定范围。
+    //   这里不再把 z 锁死在线性搜索平面上；楼梯/桌面需要 z 方向自由度。
+    constexpr double kZBand = 1.5;          // [m] 相对起终点 z 的上下搜索范围
+    constexpr double kMaxPitchTan = 0.70;   // ~35 deg，z 变化边允许的最大坡度
+    constexpr double kZStepWeight = 0.5;    // 每走一格 z 的额外代价
+    constexpr double kSlopeWeight = 0.5;    // 坡度平方惩罚
+    const int z_band_cells = std::max(1, static_cast<int>(std::ceil(kZBand / step_size_)));
+    const int z_min_idx = std::max(1, std::min(start_idx(2), end_idx(2)) - z_band_cells);
+    const int z_max_idx = std::min(POOL_SIZE_(2) - 2,
+                                   std::max(start_idx(2), end_idx(2)) + z_band_cells);
 
     // if ( start_pt(0) > -1 && start_pt(0) < 0 )
     //     cout << "start_pt=" << start_pt.transpose() << " end_pt=" << end_pt.transpose() << endl;
@@ -467,7 +453,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                   end_pt(0), end_pt(1), end_pt(2), last_end_adjust_);
     };
     // 【verify-2039d24】æç´¢ç»ææ±æ»ï¼åªå¨æ¬æ¬¡æç´¢ççå½ä¸­è¿å¯è¾¾æ ¼æ¶ææã
-    //   éæ ¼æç»æ¹ä¸ºä» diag_verbose è¾åºï¼å®æµåæ¬¡çå®åºæ¯åæ¬¡è¿è¡å¯å½ä¸­ç¾ä¸æ ¼ï¼
+    //   逐格明细只在 diag_verbose 下输出，避免日志膨胀。
     //   éæ¡ WARN ä¼è®©æ¥å¿è¨èå°ç¾ MB éçº§ã
     auto reportWouldDrop = [&]() {
       if (would_drop_this_search_ == 0)
@@ -512,6 +498,18 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 return ASTAR_RET::SEARCH_ERR;
             }
             gridPath_.swap(path);
+            {
+              double zmin = 1e9, zmax = -1e9;
+              for (const auto &n : gridPath_)
+              {
+                const double zz = Index2Coord(n->index)(2);
+                zmin = std::min(zmin, zz);
+                zmax = std::max(zmax, zz);
+              }
+              if (zmax - zmin > 2.0 * step_size_)
+                RCLCPP_INFO(logger_, "[astar-z] SUCCESS rid=%llu seg=%d path=%zu z=[%.2f,%.2f]",
+                            static_cast<unsigned long long>(diag_rid_), diag_seg_, gridPath_.size(), zmin, zmax);
+            }
             if (diag_verbose_)
               RCLCPP_INFO(logger_,
                           "[Astar] SUCCESS rid=%llu seg=%d expanded=%d blocked=%d time=%.3fs pool=±%.2fm path_pts=%zu",
@@ -525,19 +523,29 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         // 否则标记为“已扩展”，以后不再重复考虑
         current->state = GridNode::CLOSEDSET; //move current node from open set to closed set.
 
-        // 向周围 8 个方向扩展（左右上下及四个斜向）
-        for (int dx = -1; dx <= 1; dx++)
-            for (int dy = -1; dy <= 1; dy++)
+        // XY 邻域扩大到 ±2 格，z 邻域为 ±1 格。
+        //   z 变化必须跨足够长的水平距离才能满足坡度限制，
+        //   所以不能只在相邻的 5 cm 格上直接改 z。
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dy = -2; dy <= 2; dy++)
+                for (int dz = -1; dz <= 1; dz++)
             {
                 // 跳过“原地不动”的情况
-                if (dx == 0 && dy == 0)
+                if (dx == 0 && dy == 0 && dz == 0)
+                    continue;
+                const double horizontal_ds = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+                if (horizontal_ds < 1e-9)
+                    continue;
+                // 坡度约束：|dz|*step / (horizontal_ds*step) <= tan(max_pitch)
+                if (std::abs(dz) / horizontal_ds > kMaxPitchTan)
                     continue;
 
-                // 邻居的格子坐标：XY 加上偏移，Z 由上面的“搜索平面”插值得到
                 Vector3i neighborIdx;
                 neighborIdx(0) = (current->index)(0) + dx;
                 neighborIdx(1) = (current->index)(1) + dy;
-                neighborIdx(2) = interpolateZIndexOnSearchPlane(neighborIdx(0), neighborIdx(1));
+                neighborIdx(2) = (current->index)(2) + dz;
+                if (neighborIdx(2) < z_min_idx || neighborIdx(2) > z_max_idx)
+                    continue;
 
                 // 越界检查（四周各留一圈，避免数组越界）
                 if (neighborIdx(0) < 1 || neighborIdx(0) >= POOL_SIZE_(0) - 1 || neighborIdx(1) < 1 || neighborIdx(1) >= POOL_SIZE_(1) - 1 || neighborIdx(2) < 1 || neighborIdx(2) >= POOL_SIZE_(2) - 1)
@@ -614,9 +622,12 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 //   “本格本轮确实通过过障碍检查并进入过分支”。
                 neighborPtr->rounds = rounds_;
 
-                // 算这一步的代价：三维欧氏距离（直走 1、斜走 √2 或 √3）
-                const int dz = neighborIdx(2) - current->index(2);
-                double static_cost = sqrt(dx * dx + dy * dy + dz * dz);
+                // 三维欧氏距离 + z 变化惩罚 + 坡度平方惩罚
+                const double static_cost =
+                    std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz)) +
+                    kZStepWeight * std::abs(dz) +
+                    kSlopeWeight * (static_cast<double>(dz * dz) /
+                                    static_cast<double>(dx * dx + dy * dy));
                 // 试探性总代价 = 当前已走代价 + 这一步的代价
                 tentative_gScore = current->gScore + static_cost;
 
