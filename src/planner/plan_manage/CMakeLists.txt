@@ -134,6 +134,15 @@ if(BUILD_TESTING)
   target_include_directories(test_terrain_speed_governor PRIVATE include)
   target_link_libraries(test_terrain_speed_governor Eigen3::Eigen)
 
+  # A1 回归：refine 后的 z 修复必须作用在“被检查的那条曲线”上。
+  #   把 planner_manager.cpp 直接编进测试目标，驱动 validateAndRepairFinalZ()。
+  ament_add_gtest(test_final_z_repair test/test_final_z_repair.cpp src/planner_manager.cpp)
+  if(TARGET test_final_z_repair)
+    target_include_directories(test_final_z_repair PRIVATE include)
+    ament_target_dependencies(test_final_z_repair ${scan_planner_dependencies})
+    target_link_libraries(test_final_z_repair Eigen3::Eigen)
+  endif()
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")
