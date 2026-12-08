@@ -5,6 +5,7 @@
 namespace
 {
 using scan_planner::AcceptFn;
+using scan_planner::FallbackLimits;
 using scan_planner::PositionFn;
 using scan_planner::clampLocalHorizon;
 using scan_planner::findFallbackTarget;
@@ -118,5 +119,85 @@ TEST(LocalTargetUtils, FallbackAllowsCloseGlobalGoal)
   const auto result = findFallbackTarget(path, 10.0, 0.0, 9.9, 0.1, end_only, end);
   ASSERT_TRUE(result.found);
   EXPECT_NEAR(result.t, 10.0, 1e-9);
+}
+
+// A2：只允许在原目标附近的弧长窗口内搜索，不能跳到 3m 外的自由点。
+TEST(LocalTargetUtils, FallbackRejectsPointBeyondArcWindow)
+{
+  const auto path = linePath();
+  const auto end = Eigen::Vector3d(0.0, 10.0, 0.0);
+  AcceptFn far = [](const Eigen::Vector3d &, double t) { return t > 8.0; };
+  FallbackLimits limits;
+  limits.max_arc_distance = 1.5;
+  limits.max_z_span = 0.0;
+  limits.max_z_step = 0.0;
+  const auto result = findFallbackTarget(path, 10.0, 0.0, 5.0, 0.1, far, end, limits);
+  EXPECT_FALSE(result.found);
+}
+
+// A3：原目标与候选点之间出现整层 z 跳变时，不能跨过去选点。
+TEST(LocalTargetUtils, FallbackRejectsPathWithZStep)
+{
+  PositionFn stepped = [](double t) {
+    return Eigen::Vector3d(0.0, t, t < 5.1 ? 0.0 : 1.0);
+  };
+  const auto end = Eigen::Vector3d(0.0, 10.0, 1.0);
+  AcceptFn after_step = [](const Eigen::Vector3d &, double t) {
+    return t > 5.2 && t < 5.4;
+  };
+  FallbackLimits limits;
+  limits.max_arc_distance = 1.5;
+  limits.max_z_span = 0.8;
+  limits.max_z_step = 0.30;
+  const auto result = findFallbackTarget(stepped, 10.0, 0.0, 5.0, 0.1, after_step, end, limits);
+  EXPECT_FALSE(result.found) << "跨过 z 跳变的候选点不应被接受";
+}
+
+// A3：正常的连续坡道允许 z 变化，不能被 z 检查误杀。
+TEST(LocalTargetUtils, FallbackAllowsContinuousZRamp)
+{
+  PositionFn ramp = [](double t) { return Eigen::Vector3d(0.0, t, 0.2 * t); };
+  const auto end = Eigen::Vector3d(0.0, 10.0, 2.0);
+  AcceptFn near = [](const Eigen::Vector3d &, double t) {
+    return t > 5.9 && t < 6.1;
+  };
+  FallbackLimits limits;
+  limits.max_arc_distance = 1.5;
+  limits.max_z_span = 0.8;
+  limits.max_z_step = 0.30;
+  const auto result = findFallbackTarget(ramp, 10.0, 0.0, 5.0, 0.1, near, end, limits);
+  ASSERT_TRUE(result.found);
+  EXPECT_NEAR(result.t, 6.0, 0.11);
+}
+
+// A4：窗口内前后都有候选时，选离原目标更近的那个，而不是“前方第一个”。
+TEST(LocalTargetUtils, FallbackChoosesNearestCandidate)
+{
+  const auto path = linePath();
+  const auto end = Eigen::Vector3d(0.0, 10.0, 0.0);
+  AcceptFn both = [](const Eigen::Vector3d &, double t) {
+    return (t > 5.9 && t < 6.1) || (t > 4.4 && t < 4.6);
+  };
+  FallbackLimits limits;
+  limits.max_arc_distance = 1.5;
+  limits.max_z_span = 0.0;
+  limits.max_z_step = 0.0;
+  const auto result = findFallbackTarget(path, 10.0, 0.0, 5.0, 0.1, both, end, limits);
+  ASSERT_TRUE(result.found);
+  EXPECT_NEAR(result.t, 4.5, 0.11) << "0.5m 的后方候选应优先于 1.0m 的前方候选";
+}
+
+// A2/A3 组合：z 差超过 span 的候选即使弧长在窗口内也应被拒绝。
+TEST(LocalTargetUtils, FallbackRejectsCandidateBeyondZSpan)
+{
+  PositionFn ramp = [](double t) { return Eigen::Vector3d(0.0, t, 0.6 * t); };
+  const auto end = Eigen::Vector3d(0.0, 10.0, 6.0);
+  AcceptFn far = [](const Eigen::Vector3d &, double t) { return t > 6.4 && t < 6.6; };
+  FallbackLimits limits;
+  limits.max_arc_distance = 1.5;
+  limits.max_z_span = 0.8;
+  limits.max_z_step = 0.30;
+  const auto result = findFallbackTarget(ramp, 10.0, 0.0, 5.0, 0.1, far, end, limits);
+  EXPECT_FALSE(result.found);
 }
 }  // namespace

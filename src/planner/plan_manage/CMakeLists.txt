@@ -135,6 +135,10 @@ if(BUILD_TESTING)
   target_include_directories(test_local_target_utils PRIVATE include)
   target_link_libraries(test_local_target_utils Eigen3::Eigen)
 
+  # 控制器 1 Hz 诊断 JSON：纯序列化，不依赖 ROS/控制器实例
+  ament_add_gtest(test_controller_diagnostics test/test_controller_diagnostics.cpp)
+  target_include_directories(test_controller_diagnostics PRIVATE include)
+
   # 地形速度：路径坡度/台阶判定、滞回、slew
   ament_add_gtest(test_terrain_speed_governor test/test_terrain_speed_governor.cpp)
   target_include_directories(test_terrain_speed_governor PRIVATE include)
@@ -173,6 +177,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_emergency_stop_timeout.py TIMEOUT 30)
   add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
+  add_launch_test(test/test_controller_heading_freeze.py TIMEOUT 25)
 
   # 可选：把 empty_3m 仿真烟测挂进 CTest（默认关闭，避免拖慢日常 colcon test）。
   if(ENABLE_SIM_TESTS)
