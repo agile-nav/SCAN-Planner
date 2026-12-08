@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -252,6 +253,51 @@ TEST(FinalZRepair, StuckReturnsDedicatedReason)
   for (int j = 0; j < after.cols(); ++j)
     for (int k = 0; k < 3; ++k)
       EXPECT_NEAR(after(k, j), ctrl(k, j), 1e-12) << "k=" << k << " j=" << j;
+}
+
+// ④ 诊断扫描：不同台阶高度下修复能否收敛（只打印，不强制要求每个高度都成功）。
+//    目的：找出“单点候选 + 逐级扩窗”的能力边界，判断是否值得再加“斜坡候选”。
+TEST(FinalZRepair, StepHeightSweep)
+{
+  auto fx = makeFixture("final_z_repair_sweep");
+  const double ts = 0.10;
+  for (double high : {0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00})
+  {
+    const Eigen::MatrixXd ctrl = makeControls(high);
+    scan_planner::UniformBspline pos(ctrl, 3, ts);
+    pos.setLogger(fx.node->get_logger());
+    pos.setPhysicalLimits(1.0, 1.5, 0.5);
+
+    const auto result = scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts);
+
+    // 修复后曲线上的最大 z 跳变 / 最大坡度（与修复判据同口径）
+    double tm = 0.0, tmp = 0.0;
+    pos.getTimeSpan(tm, tmp);
+    double max_step = 0.0, max_slope = 0.0;
+    for (double t = tm + 0.05; t <= tmp + 1e-9; t += 0.05)
+    {
+      const Eigen::Vector3d p = pos.evaluateDeBoorT(t);
+      const Eigen::Vector3d q = pos.evaluateDeBoorT(std::max(tm, t - 0.05));
+      const double dz = std::abs(p.z() - q.z());
+      const double dxy = std::hypot(p.x() - q.x(), p.y() - q.y());
+      max_step = std::max(max_step, dz);
+      if (dxy > 0.05)
+        max_slope = std::max(max_slope, dz / dxy);
+    }
+    const char *result_name = (result == scan_planner::ReplanFailure::NONE)
+                                  ? "none"
+                                  : scan_planner::replanFailureToString(result);
+    std::cout << "[sweep] high=" << high << " result=" << result_name
+              << " max_step=" << max_step << " max_slope=" << max_slope << std::endl;
+
+    EXPECT_TRUE(result == scan_planner::ReplanFailure::NONE ||
+                result == scan_planner::ReplanFailure::Z_REPAIR_STUCK);
+    // 无论收敛与否，都不得换曲线（y 身份标记）
+    const Eigen::MatrixXd after = pos.getControlPoint();
+    ASSERT_EQ(after.cols(), ctrl.cols());
+    for (int j = 0; j < after.cols(); ++j)
+      EXPECT_NEAR(after(1, j), 0.70, 1e-12) << "high=" << high << " j=" << j;
+  }
 }
 
 int main(int argc, char **argv)
