@@ -1456,7 +1456,6 @@ namespace scan_planner
     // 记住这条参考路径的坐标系，并清掉上一轮的 TF 状态
     reference_frame_id_ = msg->header.frame_id;
     have_last_reference_transform_ = false;
-    reference_jump_replan_ = false;
     // 【必须在生成轨迹之前重置】本函数一旦被调用，就说明 global_data_ 将按
     //   "参考系下的路径"重建（而不是 resume 第 2 级用 world 快照拟合的轨迹）。
     //   若放在 success 分支里，规划失败时它会残留为 true，
@@ -4077,19 +4076,6 @@ namespace scan_planner
       else
       // 失败 → 失败计数 +1，留在本状态下轮重试
       {
-        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && reference_jump_replan_)
-        {
-          reference_tf_stop_ = true;
-          reference_tf_jump_failed_ = true;
-          setStatusReason(ReplanFailure::EMERGENCY_TF_JUMP_FAIL);
-          callEmergencyStop(odom_pos_);
-          flag_escape_emergency_ = false;
-          // 进入 TF 跳变急停：清除重试退避，故障解除后立即恢复
-          resetPlanRetry();
-          changeFSMExecState(EMERGENCY_STOP, "TF_JUMP_FAIL");
-        }
-        else
-      {
         // 已到局部目标：消费为到达，避免 GEN_NEW_TRAJ 自循环
         if (status_reason_ == ReplanFailure::CLOSE_TO_GOAL)
         {
@@ -4100,7 +4086,6 @@ namespace scan_planner
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
         notePlanResult(false);
         changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-      }
       }
       break;
     }
@@ -4113,42 +4098,16 @@ namespace scan_planner
       if (!planAttemptAllowed())
         break;
       notePlanAttempt();
-      // 从当前轨迹出发重新规划；若是参考系跳变触发的重规划，
-      // 则以当前实测状态为起点（旧轨迹的预测状态已失效）
-      bool success;
-      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && reference_jump_replan_)
-      {
-        // 定位修正后旧轨迹的预测状态已失效，改从实测状态起算
-        start_pt_ = odom_pos_;
-        start_vel_ = odom_vel_;
-        start_acc_.setZero();
-        success = callReboundReplan(true, false);
-      }
-      else
-        success = planFromCurrentTraj();
+      // 从当前轨迹出发重新规划。
+      bool success = planFromCurrentTraj();
       if (success)
       {
-        reference_jump_replan_ = false;
         // 成功 → 进入执行状态
         replan_fail_count_ = 0;
         notePlanResult(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
       }
       else
-      {
-        // 参考系跳变导致的重规划失败 → 直接急停，避免继续跑在失效轨迹上
-        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && reference_jump_replan_)
-        {
-          reference_tf_stop_ = true;
-          reference_tf_jump_failed_ = true;
-          setStatusReason(ReplanFailure::EMERGENCY_TF_JUMP_FAIL);
-          callEmergencyStop(odom_pos_);
-          flag_escape_emergency_ = false;
-          // 进入 TF 跳变急停：清除重试退避，故障解除后立即恢复
-          resetPlanRetry();
-          changeFSMExecState(EMERGENCY_STOP, "TF_JUMP_FAIL");
-        }
-        else
       {
         // 已到局部目标：这是“到达”，不是失败，不能继续无限 REPLAN
         if (status_reason_ == ReplanFailure::CLOSE_TO_GOAL)
@@ -4161,7 +4120,6 @@ namespace scan_planner
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
         notePlanResult(false);
         changeFSMExecState(REPLAN_TRAJ, "FSM");
-      }
       }
 
       break;
@@ -4406,7 +4364,6 @@ namespace scan_planner
           reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
           reference_tf_jump_failed_ = false;
           tf_jump_path_ready_ = false;
-          reference_jump_replan_ = false;
           have_new_target_ = true;
           resetPlanRetry();
           RCLCPP_INFO(node_->get_logger(),
@@ -4420,7 +4377,6 @@ namespace scan_planner
         {
           reference_tf_stop_ = false;
           reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-          reference_jump_replan_ = false;
           have_new_target_ = true;
           // 故障已解除：清除重试退避，立即恢复规划
           resetPlanRetry();
@@ -5412,7 +5368,6 @@ namespace scan_planner
     reference_tf_stop_ = false;
     reference_tf_jump_failed_ = false;
     tf_jump_path_ready_ = false;
-    reference_jump_replan_ = false;
     reference_tf_stop_since_ = zero;
     reference_tf_missing_since_ = zero;
     // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较。
@@ -5533,7 +5488,6 @@ namespace scan_planner
       resume_waypoints_.clear();
       // 到达候选锁存的是跳变前的目标，必须一起作废
       resetArrivalCandidate();
-      reference_jump_replan_ = false;
       reference_tf_jump_failed_ = true;
       tf_jump_path_ready_ = false;
       reference_tf_stop_ = true;

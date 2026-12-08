@@ -382,7 +382,6 @@ namespace scan_planner
     //   tf_jump_path_ready_ = true 表示新 /global_path 已到，等机器人停稳后恢复。
     bool reference_tf_jump_failed_{false};
     bool tf_jump_path_ready_{false};
-    bool reference_jump_replan_{false};
     rclcpp::Time reference_tf_missing_since_{0, 0, RCL_ROS_TIME};
     std::vector<Eigen::Vector3d> active_waypoints_;
     int current_wp_{0};

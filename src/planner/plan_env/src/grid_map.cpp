@@ -234,11 +234,9 @@ void GridMap::initMap(rclcpp::Node *node)
   // 光线遍历用的临时计数与标记（每帧会复位）
   md_.count_hit_and_miss_ = vector<short>(buffer_size, 0);
   md_.count_hit_ = vector<short>(buffer_size, 0);
-  md_.flag_rayend_ = vector<char>(buffer_size, -1);
-  md_.flag_traverse_ = vector<char>(buffer_size, -1);
-
-  // “本轮光线遍历”的编号，用来避免同一格被重复处理
-  md_.raycast_num_ = 0;
+  md_.flag_rayend_ = vector<uint8_t>(buffer_size, 0);
+  md_.flag_traverse_ = vector<uint8_t>(buffer_size, 0);
+  md_.touched_voxels_.clear();
 
   // 预分配“投影点”数组（按 640×480 深度图、隔 skip_pixel 取点来估算容量）
   md_.proj_points_.resize(scan_planner::depthProjectionCapacity(640, 480, mp_.skip_pixel_));
@@ -377,8 +375,9 @@ void GridMap::resetAllMapData()
   std::fill(md_.count_hit_and_miss_.begin(), md_.count_hit_and_miss_.end(), 0);
   std::fill(md_.count_hit_.begin(), md_.count_hit_.end(), 0);
   // 光线遍历用的两个标记数组也全部复位
-  std::fill(md_.flag_rayend_.begin(), md_.flag_rayend_.end(), -1);
-  std::fill(md_.flag_traverse_.begin(), md_.flag_traverse_.end(), -1);
+  std::fill(md_.flag_rayend_.begin(), md_.flag_rayend_.end(), 0);
+  std::fill(md_.flag_traverse_.begin(), md_.flag_traverse_.end(), 0);
+  md_.touched_voxels_.clear();
   // 清空待处理队列（用一个空队列交换过去）
   std::queue<Eigen::Vector3i> empty;
   std::swap(md_.cache_voxel_, empty);
@@ -481,8 +480,8 @@ void GridMap::resetCellByAddress(int addr)
   md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
   md_.count_hit_[addr] = 0;
   md_.count_hit_and_miss_[addr] = 0;
-  md_.flag_rayend_[addr] = -1;
-  md_.flag_traverse_[addr] = -1;
+  md_.flag_rayend_[addr] = 0;
+  md_.flag_traverse_[addr] = 0;
 }
 
 // 滑动时用的版本：撤销膨胀时要避开“仍留在盒子里”的格子
@@ -599,8 +598,8 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
     md_.occupancy_buffer_inflate_[addr] = 0;
     md_.count_hit_[addr] = 0;
     md_.count_hit_and_miss_[addr] = 0;
-    md_.flag_rayend_[addr] = -1;
-    md_.flag_traverse_[addr] = -1;
+    md_.flag_rayend_[addr] = 0;
+    md_.flag_traverse_[addr] = 0;
   }
 
   // 最后更新地图中心与边界，并把局部范围夹回合法区间
@@ -792,8 +791,8 @@ void GridMap::raycastProcess()
   // 先让“滑动地图”跟上机器人当前位置
   updateSlidingMap(md_.ray_pos_);
 
-  // 光线遍历轮次 +1（给标记打时间戳，避免重复处理）
-  md_.raycast_num_ += 1;
+  // 本帧盖过章的格子列表（上一帧结束时已清零，这里再清一次防御）
+  md_.touched_voxels_.clear();
 
   int vox_idx;
   double length;
@@ -868,14 +867,12 @@ void GridMap::raycastProcess()
     if (vox_idx != INVALID_IDX)
     {
       // 这一帧已经处理过这条射线 → 跳过，省时间
-      if (md_.flag_rayend_[vox_idx] == md_.raycast_num_)
+      if (md_.flag_rayend_[vox_idx] == 1)
       {
         continue;
       }
-      else
-      {
-        md_.flag_rayend_[vox_idx] = md_.raycast_num_;
-      }
+      md_.flag_rayend_[vox_idx] = 1;
+      md_.touched_voxels_.push_back(vox_idx);
     }
 
     // 设置射线：从观测点回到传感器（坐标单位是“格子”）
@@ -894,17 +891,24 @@ void GridMap::raycastProcess()
       if (vox_idx != INVALID_IDX)
       {
         // 这条射线之前已经走过这一格 → 提前结束回溯
-        if (md_.flag_traverse_[vox_idx] == md_.raycast_num_)
+        if (md_.flag_traverse_[vox_idx] == 1)
         {
           break;
         }
-        else
-        {
-          md_.flag_traverse_[vox_idx] = md_.raycast_num_;
-        }
+        md_.flag_traverse_[vox_idx] = 1;
+        md_.touched_voxels_.push_back(vox_idx);
       }
     }
   }
+
+  // 本帧射线遍历结束：把盖过章的格子复位，供下一帧使用。
+  //   用“本帧列表”而不是全局时间戳，避免 char 回绕和 -1 哨兵碰撞。
+  for (int addr : md_.touched_voxels_)
+  {
+    md_.flag_rayend_[addr] = 0;
+    md_.flag_traverse_[addr] = 0;
+  }
+  md_.touched_voxels_.clear();
 
   // 把传感器自身的位置也纳入包围盒
   min_x = min(min_x, md_.ray_pos_(0));
@@ -969,7 +973,12 @@ void GridMap::raycastProcess()
     // 不在范围内 → 强制清成空闲，避免陈旧数据残留
     if (!in_local)
     {
+      // 范围外：强制清成空闲后直接进入下一格。
+      //   之前少了 continue，会在这个 min 上再加一次本帧增量：
+      //   对 miss 会被夹回 min（无影响），对 hit 会留下“一票命中证据”，
+      //   高 p_hit 下甚至可能把该格一帧抬成占据。
       applyOccupancyUpdate(idx, mp_.clamp_min_log_);
+      continue;
     }
 
     // 新概率 = 旧概率 + 增量，并夹在上下限之间
