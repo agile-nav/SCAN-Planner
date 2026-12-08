@@ -346,6 +346,9 @@ scan_planner_node:
     optimization.max_time_stretch: 2.0
     # 细化后轨迹起点与规划起点的最大允许偏差(m)
     optimization.max_head_mismatch: 0.30
+    # 最终 z 修复最多迭代几轮（每轮修一个控制点或一段斜坡；默认 5）。
+    #   5 轮可覆盖 Δz≈0.6m/0.2m 的台阶；调到 8 可覆盖到 0.7m。
+    optimization.z_repair_max_rounds: 5
     # 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向（false = 旧行为）
     optimization.rebound_fallback_enable: true
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）

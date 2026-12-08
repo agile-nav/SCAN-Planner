@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,7 +41,8 @@ public:
     mgr.node_ = node;
     mgr.grid_map_ = map;
   }
-  static bool repair(SCANPlannerManager &mgr, UniformBspline &pos, double ts)
+  static scan_planner::ReplanFailure repair(SCANPlannerManager &mgr, UniformBspline &pos,
+                                            double ts)
   {
     return mgr.validateAndRepairFinalZ(pos, ts);
   }
@@ -148,9 +150,9 @@ Eigen::MatrixXd makeControls(double high_z)
 // ① z 异常时，修复必须作用在“正在被检查的那条曲线”上：
 //    只允许改 z（x/y 原样），且不得改时间尺 ts。
 //
-//    说明：这里**不要求**修复一定成功。z 修复用“最近控制点的邻点平均”，
-//    对很尖锐的 z 台阶可能连续 3 轮无进展而返回 false（这是启发式自身的局限，
-//    不属于 A1）。本用例只锁定 A1 的契约：
+//    说明：候选搜索（{j-1,j,j+1} × {avg,min,max,自由z}，取局部违规最小者）
+//    通常能把这个台阶修好；若所有候选都不改善，会返回专用的 Z_REPAIR_STUCK。
+//    无论哪种结果，本用例锁定 A1 的契约：
 //      · 如果实现退回去用 refine 之前的控制点（测试里用 y=0.0 的“旧曲线”代表），
 //        下面的 y 断言会立刻失败；
 //      · 时间尺必须保持 refine 之后的 ts。
@@ -166,7 +168,7 @@ TEST(FinalZRepair, RepairKeepsInspectedCurveIdentity)
   pos.setPhysicalLimits(1.0, 1.5, 0.5);
   const double duration_before = pos.getTimeSum();
 
-  const bool repaired =
+  const scan_planner::ReplanFailure repair_result =
       scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts);
   const Eigen::MatrixXd after = pos.getControlPoint();
 
@@ -180,7 +182,7 @@ TEST(FinalZRepair, RepairKeepsInspectedCurveIdentity)
     EXPECT_NEAR(after(1, j), 0.70, 1e-12) << "修复换成了另一条曲线，j=" << j;
   }
 
-  if (repaired)
+  if (repair_result == scan_planner::ReplanFailure::NONE)
   {
     // 修复成功时，它自己承诺“不再有 >0.20 m 的 z 跳变”
     double tm = 0.0, tmp = 0.0;
@@ -195,8 +197,9 @@ TEST(FinalZRepair, RepairKeepsInspectedCurveIdentity)
   }
   else
   {
-    GTEST_LOG_(INFO)
-        << "z 修复未收敛（邻点平均对尖锐台阶的已知局限）；本用例只校验曲线身份";
+    // 候选搜索也修不动时，必须是专用原因，而不是笼统的 REFINE_UNSAFE
+    EXPECT_EQ(repair_result, scan_planner::ReplanFailure::Z_REPAIR_STUCK);
+    GTEST_LOG_(INFO) << "候选搜索未收敛，返回 Z_REPAIR_STUCK（契约仍校验曲线身份）";
   }
 }
 
@@ -211,13 +214,110 @@ TEST(FinalZRepair, LeavesValidCurveUntouched)
   pos.setLogger(fx.node->get_logger());
   pos.setPhysicalLimits(1.0, 1.5, 0.5);
 
-  ASSERT_TRUE(scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts));
+  EXPECT_EQ(scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts),
+            scan_planner::ReplanFailure::NONE);
 
   const Eigen::MatrixXd after = pos.getControlPoint();
   ASSERT_EQ(after.cols(), ctrl.cols());
   for (int j = 0; j < after.cols(); ++j)
     for (int k = 0; k < 3; ++k)
       EXPECT_NEAR(after(k, j), ctrl(k, j), 1e-12) << "k=" << k << " j=" << j;
+}
+
+// ③ 全高障碍：改 z 无法消除占据 → 所有候选都不改善 → 专用 Z_REPAIR_STUCK
+TEST(FinalZRepair, StuckReturnsDedicatedReason)
+{
+  auto fx = makeFixture("final_z_repair_stuck");
+
+  // 一面“全高墙”：x∈[1.0,1.2]、y∈[0.6,0.8]、z∈[0,4]。
+  // 曲线的 xy 必然穿过它；只改控制点的 z 无法改变 xy 交点，
+  // 所以所有候选（含“上下自由 z”）的占据违规度都等于 baseline。
+  for (double x = 1.0; x <= 1.2 + 1e-9; x += 0.1)
+    for (double y = 0.6; y <= 0.8 + 1e-9; y += 0.1)
+      for (double z = 0.0; z <= 4.0 + 1e-9; z += 0.1)
+        fx.map->setOccupied(Eigen::Vector3d(x, y, z));
+
+  const double ts = 0.10;
+  const Eigen::MatrixXd ctrl = makeControls(0.30);  // 平直曲线，只有占据问题
+  scan_planner::UniformBspline pos(ctrl, 3, ts);
+  pos.setLogger(fx.node->get_logger());
+  pos.setPhysicalLimits(1.0, 1.5, 0.5);
+
+  const auto result = scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts);
+  EXPECT_EQ(result, scan_planner::ReplanFailure::Z_REPAIR_STUCK)
+      << "改 z 无法消除全高墙的占据，必须返回专用原因而不是笼统的 REFINE_UNSAFE";
+
+  // 修不动时不应乱改曲线
+  const Eigen::MatrixXd after = pos.getControlPoint();
+  ASSERT_EQ(after.cols(), ctrl.cols());
+  for (int j = 0; j < after.cols(); ++j)
+    for (int k = 0; k < 3; ++k)
+      EXPECT_NEAR(after(k, j), ctrl(k, j), 1e-12) << "k=" << k << " j=" << j;
+}
+
+// ④ 诊断扫描：不同台阶高度下修复能否收敛（只打印，不强制要求每个高度都成功）。
+//    目的：找出“单点候选 + 逐级扩窗”的能力边界，判断是否值得再加“斜坡候选”。
+TEST(FinalZRepair, StepHeightSweep)
+{
+  auto fx = makeFixture("final_z_repair_sweep");
+  const double ts = 0.10;
+  for (double high : {0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00})
+  {
+    const Eigen::MatrixXd ctrl = makeControls(high);
+    scan_planner::UniformBspline pos(ctrl, 3, ts);
+    pos.setLogger(fx.node->get_logger());
+    pos.setPhysicalLimits(1.0, 1.5, 0.5);
+
+    const auto result = scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts);
+
+    // 修复后曲线上的最大 z 跳变 / 最大坡度（与修复判据同口径）
+    double tm = 0.0, tmp = 0.0;
+    pos.getTimeSpan(tm, tmp);
+    double max_step = 0.0, max_slope = 0.0;
+    for (double t = tm + 0.05; t <= tmp + 1e-9; t += 0.05)
+    {
+      const Eigen::Vector3d p = pos.evaluateDeBoorT(t);
+      const Eigen::Vector3d q = pos.evaluateDeBoorT(std::max(tm, t - 0.05));
+      const double dz = std::abs(p.z() - q.z());
+      const double dxy = std::hypot(p.x() - q.x(), p.y() - q.y());
+      max_step = std::max(max_step, dz);
+      if (dxy > 0.05)
+        max_slope = std::max(max_slope, dz / dxy);
+    }
+    const char *result_name = (result == scan_planner::ReplanFailure::NONE)
+                                  ? "none"
+                                  : scan_planner::replanFailureToString(result);
+    std::cout << "[sweep] high=" << high << " result=" << result_name
+              << " max_step=" << max_step << " max_slope=" << max_slope << std::endl;
+
+    EXPECT_TRUE(result == scan_planner::ReplanFailure::NONE ||
+                result == scan_planner::ReplanFailure::Z_REPAIR_STUCK);
+    // 无论收敛与否，都不得换曲线（y 身份标记）
+    const Eigen::MatrixXd after = pos.getControlPoint();
+    ASSERT_EQ(after.cols(), ctrl.cols());
+    for (int j = 0; j < after.cols(); ++j)
+      EXPECT_NEAR(after(1, j), 0.70, 1e-12) << "high=" << high << " j=" << j;
+  }
+}
+
+// ⑤ 轮数参数：默认 5；调到 8 后 high=1.0（Δz=0.7）应能收敛，证明参数生效
+TEST(FinalZRepair, RoundBudgetIsConfigurable)
+{
+  auto fx = makeFixture("final_z_repair_rounds");
+  fx.mgr->pp_.z_repair_max_rounds_ = 8;
+
+  const double ts = 0.10;
+  const Eigen::MatrixXd ctrl = makeControls(1.00);
+  scan_planner::UniformBspline pos(ctrl, 3, ts);
+  pos.setLogger(fx.node->get_logger());
+  pos.setPhysicalLimits(1.0, 1.5, 0.5);
+
+  EXPECT_EQ(scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts),
+            scan_planner::ReplanFailure::NONE)
+      << "把 z_repair_max_rounds 调到 8 后，high=1.0 应能收敛";
+
+  // 复原默认值（fixture 每个用例独立，这里显式复位便于阅读）
+  fx.mgr->pp_.z_repair_max_rounds_ = 5;
 }
 
 int main(int argc, char **argv)
