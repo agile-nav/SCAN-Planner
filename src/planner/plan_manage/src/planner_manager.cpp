@@ -131,6 +131,15 @@ namespace scan_planner
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
+    pp_.z_repair_max_rounds_ = get_int("optimization.z_repair_max_rounds", 5);
+    if (pp_.z_repair_max_rounds_ < 1 || pp_.z_repair_max_rounds_ > 20)
+    {
+      const int clamped = std::clamp(pp_.z_repair_max_rounds_, 1, 20);
+      RCLCPP_WARN(node->get_logger(),
+                  "[params] optimization.z_repair_max_rounds=%d out of [1,20]; clamped to %d",
+                  pp_.z_repair_max_rounds_, clamped);
+      pp_.z_repair_max_rounds_ = clamped;
+    }
 
     // 【启动期校验】物理限制漏配会让后续所有除法/容差计算失去意义：
     //   · checkFeasibility 里 ratio = max(max_vel/limit_vel_, sqrt(|max_acc|/limit_acc_))，
@@ -967,7 +976,7 @@ namespace scan_planner
       return ReplanFailure::REFINE_UNSAFE;
     constexpr double kMaxZSlope = 0.70;   // ~35 deg
     constexpr double kZStepLimit = 0.20;  // 单个采样步长内的 z 跳变上限
-    constexpr int kMaxRepair = 5;         // 最多 5 次修复（原 3 次）
+    const int max_repair = std::max(1, pp_.z_repair_max_rounds_);  // 默认 5，可配
     constexpr int kMaxSpan = 3;           // 候选索引逐级扩到 bad_cp ± 3
     constexpr int kMaxFreeZSteps = 40;    // “上下自由 z”候选的搜索格数
     const double dt = 0.05;
@@ -1011,7 +1020,7 @@ namespace scan_planner
                        occupied ? 2.0 : 0.0});
     };
 
-    for (int attempt = 0; attempt <= kMaxRepair; ++attempt)
+    for (int attempt = 0; attempt <= max_repair; ++attempt)
     {
       // 每轮都从“当前这条曲线”取控制点（A1 的核心）
       Eigen::MatrixXd repair_pts = pos.getControlPoint();
@@ -1056,13 +1065,13 @@ namespace scan_planner
                   "[z-final] rid=%llu event=unsafe reason=%s t=%.2f metric=%.2f pos=(%.2f,%.2f,%.2f) cp=%d base=%.2f attempt=%d",
                   static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_t, metric,
                   bad_pos.x(), bad_pos.y(), bad_pos.z(), bad_cp, base_bad, attempt);
-      if (bad_cp < 0 || attempt == kMaxRepair)
+      if (bad_cp < 0 || attempt == max_repair)
       {
         RCLCPP_WARN(node_->get_logger(),
-                    "[z-final] rid=%llu event=repair_stuck cause=%s reason=%s cp=%d base=%.2f attempt=%d",
+                    "[z-final] rid=%llu event=repair_stuck cause=%s reason=%s cp=%d base=%.2f attempt=%d max_rounds=%d",
                     static_cast<unsigned long long>(diag_rid_),
                     bad_cp < 0 ? "no_cp" : "attempt_limit", reason.c_str(), bad_cp, base_bad,
-                    attempt);
+                    attempt, max_repair);
         return ReplanFailure::Z_REPAIR_STUCK;
       }
 
@@ -1073,7 +1082,7 @@ namespace scan_planner
       const double yaw_bad = yawOn(pos, bad_t, tm, tmp);
       int evaluated = 0;
       int best_idx = -1;
-      double best_z = 0.0;
+      Eigen::MatrixXd best_pts;  // 胜出候选的完整控制点（单点/斜坡统一处理）
       double best_delta = 0.0;
       double best_base = 0.0;
       double best_score = 0.0;
@@ -1123,7 +1132,7 @@ namespace scan_planner
         {
           best_delta = delta;
           best_idx = idx;
-          best_z = z;
+          best_pts = trial;
           best_base = base;
           best_score = score;
           best_kind = kind;
@@ -1160,6 +1169,77 @@ namespace scan_planner
         }
       }
 
+      // ---- 单点候选都失败后，再试“多控制点斜坡” ----
+      //   把 [bad_cp-K, bad_cp+K] 的 z 替换为两端点之间的线性插值（端点不动）。
+      //   K=1 退化成 neighbor_avg（已试过），所以从 K=2 开始；K=3 覆盖更宽的台阶。
+      auto tryRamp = [&](int center, int K) {
+        const int lo_idx = center - K;
+        const int hi_idx = center + K;
+        if (lo_idx < 1 || hi_idx >= cols - 1)
+          return;
+        const double z_lo = repair_pts(2, lo_idx);
+        const double z_hi = repair_pts(2, hi_idx);
+        Eigen::MatrixXd trial = repair_pts;
+        bool changed = false;
+        for (int i = lo_idx + 1; i < hi_idx; ++i)
+        {
+          const double f =
+              static_cast<double>(i - lo_idx) / static_cast<double>(hi_idx - lo_idx);
+          const double z = z_lo + (z_hi - z_lo) * f;
+          if (std::abs(z - trial(2, i)) > 1e-6)
+            changed = true;
+          trial(2, i) = z;
+        }
+        if (!changed)
+          return;
+
+        // 斜坡影响区间 = 窗口内所有控制点影响区间的并集
+        const double cp_lo = std::max(tm, (lo_idx - 3) * ts);
+        const double cp_hi = std::min(tmp, (hi_idx + 1) * ts);
+        const double lo = std::min(bad_lo, cp_lo);
+        const double hi = std::max(bad_hi, cp_hi);
+        if (hi <= lo + 1e-9)
+          return;
+
+        double cb_step = 0.0, cb_slope = 0.0;
+        const double base = localScore(pos, lo, hi, cb_step, cb_slope);
+        UniformBspline trial_traj(trial, 3, ts);
+        trial_traj.setLogger(node_->get_logger());
+        double s_step = 0.0, s_slope = 0.0;
+        const double score = localScore(trial_traj, lo, hi, s_step, s_slope);
+        const double delta = base - score;
+        ++evaluated;
+        const char *kind = (K == 2) ? "ramp_k2" : (K == 3 ? "ramp_k3" : "ramp");
+        if (diag_verbose_)
+          RCLCPP_INFO(node_->get_logger(),
+                      "[z-final] rid=%llu event=candidate kind=%s idx=%d..%d "
+                      "score=%.2f base=%.2f delta=%.2f step=%.2f slope=%.2f",
+                      static_cast<unsigned long long>(diag_rid_), kind, lo_idx, hi_idx, score,
+                      base, delta, s_step, s_slope);
+        if (delta > 1e-3 && delta > best_delta + 1e-9)
+        {
+          best_delta = delta;
+          best_idx = center;
+          best_pts = trial;
+          best_base = base;
+          best_score = score;
+          best_kind = kind;
+          best_ring = -1;
+        }
+      };
+      if (best_idx < 0)
+      {
+        // 台阶可能不在 bad_cp 正上方：在附近 ±2 个控制点里找“中心”，
+        // 先试 K=2（改 3 个点），都不行再试 K=3（改 5 个点）。
+        for (int K : {2, 3})
+        {
+          for (int center = bad_cp - 2; center <= bad_cp + 2; ++center)
+            tryRamp(center, K);
+          if (best_idx >= 0)
+            break;  // 先小后大：K=2 能改善就不再用 K=3
+        }
+      }
+
       if (best_idx < 0)
       {
         RCLCPP_WARN(node_->get_logger(),
@@ -1170,16 +1250,17 @@ namespace scan_planner
         return ReplanFailure::Z_REPAIR_STUCK;
       }
       const double old_z = repair_pts(2, best_idx);
-      repair_pts(2, best_idx) = best_z;
+      repair_pts = best_pts;
+      const double new_z = repair_pts(2, best_idx);
       pos = UniformBspline(repair_pts, 3, ts);
       pos.setLogger(node_->get_logger());
       pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
       RCLCPP_WARN(node_->get_logger(),
                   "[z-final] rid=%llu event=repair reason=%s cp=%d ring=%d old_z=%.3f "
-                  "new_z=%.3f delta=%.3f kind=%s base=%.2f now=%.2f attempt=%d",
+                  "new_z=%.3f z_delta=%.3f score_delta=%.3f kind=%s base=%.2f now=%.2f attempt=%d",
                   static_cast<unsigned long long>(diag_rid_), reason.c_str(), best_idx,
-                  best_ring, old_z, best_z, best_z - old_z, best_kind, best_base, best_score,
-                  attempt);
+                  best_ring, old_z, new_z, new_z - old_z, best_delta, best_kind, best_base,
+                  best_score, attempt);
     }
     return ReplanFailure::Z_REPAIR_STUCK;
   }

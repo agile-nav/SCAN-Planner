@@ -300,6 +300,26 @@ TEST(FinalZRepair, StepHeightSweep)
   }
 }
 
+// ⑤ 轮数参数：默认 5；调到 8 后 high=1.0（Δz=0.7）应能收敛，证明参数生效
+TEST(FinalZRepair, RoundBudgetIsConfigurable)
+{
+  auto fx = makeFixture("final_z_repair_rounds");
+  fx.mgr->pp_.z_repair_max_rounds_ = 8;
+
+  const double ts = 0.10;
+  const Eigen::MatrixXd ctrl = makeControls(1.00);
+  scan_planner::UniformBspline pos(ctrl, 3, ts);
+  pos.setLogger(fx.node->get_logger());
+  pos.setPhysicalLimits(1.0, 1.5, 0.5);
+
+  EXPECT_EQ(scan_planner::SCANPlannerManagerTestAccess::repair(*fx.mgr, pos, ts),
+            scan_planner::ReplanFailure::NONE)
+      << "把 z_repair_max_rounds 调到 8 后，high=1.0 应能收敛";
+
+  // 复原默认值（fixture 每个用例独立，这里显式复位便于阅读）
+  fx.mgr->pp_.z_repair_max_rounds_ = 5;
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
