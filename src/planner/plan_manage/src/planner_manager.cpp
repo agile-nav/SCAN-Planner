@@ -1285,25 +1285,71 @@ namespace scan_planner
     return true;
   }
 
-  // 【P22】低速后撤：直线连接 start→target，固定时长（默认 3 s）。
+  // 【P22】低速后撤：直线连接 start→target，固定时长（默认 3 s，必要时拉长）。
   //   不经过 A*、L-BFGS、checkFeasibility，避免 0.35 m 短轨迹被 ratio≈2.9 判死。
+  // 【A2】首三点全部放在 start、末三点全部放在 target：
+  //   三次 B 样条的端点 = 前/后三点的加权平均，只有这样才能让
+  //   C(0)=start、C(T)=target；同时 C'(0)=C'(T)=0，起步/停车速度为零。
   bool SCANPlannerManager::EscapeBackup(const Eigen::Vector3d &start,
                                         const Eigen::Vector3d &target,
                                         double duration)
   {
-    constexpr int kPts = 8;  // 三次 B 样条，8 个控制点
-    const double ts = std::max(0.05, duration / double(kPts - 3));
+    constexpr int kPts = 8;   // 三次 B 样条，8 个控制点
+    constexpr int kOrder = 3;
+    const double d = (target - start).norm();
+
     Eigen::MatrixXd control_points(3, kPts);
     for (int i = 0; i < kPts; ++i)
     {
-      const double ratio = double(i) / double(kPts - 1);
-      control_points.col(i) = start + ratio * (target - start);
+      if (i <= 2)
+        control_points.col(i) = start;
+      else if (i >= 5)
+        control_points.col(i) = target;
+      else
+      {
+        // 中间两点按 1/3、2/3 放：三段非零速度差相等（各 d/3），
+        // 比 3/7、4/7 的峰值速度/加速度更小，曲线更平顺。
+        const double ratio = double(i - 2) / 3.0;  // i=3 -> 1/3, i=4 -> 2/3
+        control_points.col(i) = start + ratio * (target - start);
+      }
     }
+
+    // 原始时长对应的 ts（至少 0.05）
+    double ts = std::max(0.05, duration / double(kPts - kOrder));
+
+    // 【A2】用“单位时间尺度”的参考曲线实测峰值，再反推需要的 ts：
+    //   v(ts) = v_ref / ts，a(ts) = a_ref / ts^2
+    // 比用导数控制点凸包上界更精确，避免把后撤拖得过慢；
+    // 仍留 10% 裕量，确保最终曲线不超过 pp_.max_vel_ / pp_.max_acc_。
+    double v_ref = 0.0, a_ref = 0.0;
+    {
+      UniformBspline shape(control_points, 3, 1.0);
+      shape.setLogger(node_->get_logger());
+      UniformBspline vel = shape.getDerivative();
+      UniformBspline acc = vel.getDerivative();
+      const double t_end = shape.getTimeSum();
+      for (double t = 0.0; t <= t_end + 1e-9; t += 0.01)
+      {
+        const double tc = std::min(t, t_end);
+        v_ref = std::max(v_ref, vel.evaluateDeBoorT(tc).norm());
+        a_ref = std::max(a_ref, acc.evaluateDeBoorT(tc).norm());
+      }
+    }
+    if (pp_.max_vel_ > 1e-3)
+      ts = std::max(ts, v_ref / (0.9 * pp_.max_vel_));
+    if (pp_.max_acc_ > 1e-3)
+      ts = std::max(ts, std::sqrt(a_ref / (0.9 * pp_.max_acc_)));
+    ts = std::max(ts, 0.05);
 
     // 直接写入 local_data_，随后由 FSM 发布；控制器只跟踪，不再做规划检查
     UniformBspline backup_traj(control_points, 3, ts);
     backup_traj.setLogger(node_->get_logger());
     updateTrajInfo(backup_traj, node_->now());
+    RCLCPP_INFO(node_->get_logger(),
+                "[escape] d=%.2fm duration=%.2fs ts=%.3f v_peak=%.2f a_peak=%.2f "
+                "limits=(%.2f,%.2f)",
+                d, backup_traj.getTimeSum(), ts, v_ref / ts,
+                a_ref / (ts * ts), pp_.max_vel_, pp_.max_acc_);
     return true;
   }
 

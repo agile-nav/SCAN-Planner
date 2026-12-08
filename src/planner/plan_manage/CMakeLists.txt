@@ -143,6 +143,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_final_z_repair Eigen3::Eigen)
   endif()
 
+  # A2 回归：后撤轨迹必须真正穿过 start/target，首尾静止，且峰值不超限。
+  ament_add_gtest(test_escape_backup test/test_escape_backup.cpp src/planner_manager.cpp)
+  if(TARGET test_escape_backup)
+    target_include_directories(test_escape_backup PRIVATE include)
+    ament_target_dependencies(test_escape_backup ${scan_planner_dependencies})
+    target_link_libraries(test_escape_backup Eigen3::Eigen)
+  endif()
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")
