@@ -981,6 +981,31 @@ namespace scan_planner
       cps_.flag_temp[j] = false;
 
     int seed = -1; // 最后一个真正写入了方向的点
+    // L3 诊断：段级汇总默认打（每个碰撞段一次）；逐点明细只在 diag_verbose 下打。
+    const int points = second - first + 1;
+    int directed = 0;     // 自己找到交点并写入方向的点数
+    int propagated = 0;   // 由邻居传播填充的点数
+    double longest = 0.0; // 自己写入方向时的最大交点距离
+    auto logPoint = [&](int j, bool got, bool pushed, double length, const char *note) {
+      if (!diag_verbose_)
+        return;
+      if (pushed)
+        RCLCPP_INFO(logger_,
+                    "[opt] event=rebound_dir rid=%llu seg=(%d,%d) j=%d got=%d length=%.2fm "
+                    "dir=(%.2f,%.2f,%.2f) base=(%.2f,%.2f,%.2f) seed=%d",
+                    static_cast<unsigned long long>(diag_rid_), first, second, j,
+                    static_cast<int>(got), length,
+                    cps_.direction[j].back().x(), cps_.direction[j].back().y(),
+                    cps_.direction[j].back().z(), cps_.base_point[j].back().x(),
+                    cps_.base_point[j].back().y(), cps_.base_point[j].back().z(), seed);
+      else
+        RCLCPP_INFO(logger_,
+                    "[opt] event=rebound_dir rid=%llu seg=(%d,%d) j=%d got=%d length=%.2fm "
+                    "dir=- base=- seed=%d note=%s",
+                    static_cast<unsigned long long>(diag_rid_), first, second, j,
+                    static_cast<int>(got), length, seed, note ? note : "none");
+    };
+
     // step 2：逐点求“控制点切线”与 A* 路径的交点，再从交点回到障碍表面
     for (int j = first + 1; j < second; ++j)
     {
@@ -989,13 +1014,20 @@ namespace scan_planner
       Eigen::Vector3d intersection_point = Eigen::Vector3d::Zero();
       if (!findPathIntersection(cps_.points.col(j), ctrl_pts_law, astar_path,
                                 intersection_point))
+      {
+        logPoint(j, false, false, 0.0, "no_intersection");
         continue;
+      }
 
       const double length = (intersection_point - cps_.points.col(j)).norm();
       // 交点几乎与控制点重合（或为 NaN）→ 本点没有有效方向；保留 seed 供传播
       if (!(length > 1e-5))
+      {
+        logPoint(j, true, false, length, "degenerate");
         continue;
+      }
 
+      const std::size_t base_before = cps_.base_point[j].size();
       for (double a = length; a >= 0.0; a -= grid_map_->getResolution())
       {
         const Eigen::Vector3d sample_pt =
@@ -1013,10 +1045,16 @@ namespace scan_planner
         }
       }
       // 只有真的写入了方向，才认为本点“已处理”并把它作为传播种子
-      if (cps_.direction[j].empty())
+      if (cps_.base_point[j].size() == base_before)
+      {
+        logPoint(j, true, false, length, "no_base_point");
         continue;
+      }
       cps_.flag_temp[j] = true;
       seed = j;
+      ++directed;
+      longest = std::max(longest, length);
+      logPoint(j, true, true, length, nullptr);
     }
 
     // 特例：段只跨 1 个控制点（没有“段内点”可扫描）——用两端中点与 A* 路径求交，
@@ -1027,13 +1065,21 @@ namespace scan_planner
       const Eigen::Vector3d middle =
           0.5 * (cps_.points.col(second) + cps_.points.col(first));
       Eigen::Vector3d intersection_point = Eigen::Vector3d::Zero();
-      if (findPathIntersection(middle, law, astar_path, intersection_point) &&
-          (intersection_point - middle).norm() > 0.01)
+      const bool got = findPathIntersection(middle, law, astar_path, intersection_point);
+      const double length = got ? (intersection_point - middle).norm() : 0.0;
+      if (got && length > 0.01)
       {
         cps_.flag_temp[first] = true;
         cps_.base_point[first].push_back(cps_.points.col(first));
         cps_.direction[first].push_back((intersection_point - middle).normalized());
         seed = first;
+        ++directed;
+        longest = std::max(longest, length);
+        logPoint(first, true, true, length, nullptr);
+      }
+      else
+      {
+        logPoint(first, got, false, length, got ? "degenerate" : "no_intersection");
       }
     }
 
@@ -1047,6 +1093,8 @@ namespace scan_planner
           cps_.base_point[j].push_back(cps_.base_point[j - 1].back());
           cps_.direction[j].push_back(cps_.direction[j - 1].back());
           cps_.flag_temp[j] = true;
+          ++propagated;
+          logPoint(j, false, true, 0.0, "propagated");
         }
       for (int j = seed - 1; j >= first; --j)
         if (!cps_.flag_temp[j] && !cps_.base_point[j + 1].empty() &&
@@ -1055,8 +1103,17 @@ namespace scan_planner
           cps_.base_point[j].push_back(cps_.base_point[j + 1].back());
           cps_.direction[j].push_back(cps_.direction[j + 1].back());
           cps_.flag_temp[j] = true;
+          ++propagated;
+          logPoint(j, false, true, 0.0, "propagated");
         }
     }
+
+    // 段级汇总：默认每段一行，用于离线统计“方向从哪来、交点有多长”。
+    RCLCPP_INFO(logger_,
+                "[opt] event=rebound_directions rid=%llu seg=(%d,%d) points=%d directed=%d "
+                "propagated=%d longest=%.2fm seed=%d",
+                static_cast<unsigned long long>(diag_rid_), first, second, points,
+                directed, propagated, longest, seed);
     return seed;
   }
 

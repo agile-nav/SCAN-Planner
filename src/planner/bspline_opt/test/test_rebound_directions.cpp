@@ -352,6 +352,34 @@ TEST(ReboundDirections, InitControlPointsKeepsInvariants)
   EXPECT_GT(directed, 0);
 }
 
+// ⑦ 打开 diag_verbose 只应增加日志，不得改变方向/种子
+TEST(ReboundDirections, VerboseLoggingDoesNotChangeResult)
+{
+  auto fx = makeFixture("rebound_dir_verbose");
+  Eigen::MatrixXd pts = straightLine(10, 0.0, 0.30, 1.0);
+  std::vector<Eigen::Vector3d> path = {
+      Eigen::Vector3d(2.5, 1.0, 0.30),
+      Eigen::Vector3d(3.5, 1.0, 0.30),
+      Eigen::Vector3d(4.5, 1.0, 0.30)};
+
+  scan_planner::BsplineOptimizerTestAccess::prepare(*fx.opt, pts);
+  fx.opt->setDiagContext(7, false);
+  const int seed_quiet = scan_planner::BsplineOptimizerTestAccess::assign(*fx.opt, 1, 8, path);
+  const Eigen::Vector3d dir_quiet =
+      scan_planner::BsplineOptimizerTestAccess::cps(*fx.opt).direction[5].front();
+
+  scan_planner::BsplineOptimizerTestAccess::prepare(*fx.opt, pts);
+  fx.opt->setDiagContext(7, true);
+  const int seed_verbose = scan_planner::BsplineOptimizerTestAccess::assign(*fx.opt, 1, 8, path);
+  const scan_planner::ControlPoints &cps =
+      scan_planner::BsplineOptimizerTestAccess::cps(*fx.opt);
+
+  EXPECT_EQ(seed_quiet, seed_verbose);
+  ASSERT_EQ(cps.direction[5].size(), 1u);
+  EXPECT_NEAR((cps.direction[5].front() - dir_quiet).norm(), 0.0, 1e-12);
+  expectInvariant(cps, 10);
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
