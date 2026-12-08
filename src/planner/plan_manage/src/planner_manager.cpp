@@ -124,10 +124,6 @@ namespace scan_planner
     };
     pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
     pp_.local_poly_fallback_ = get_bool("fsm.local_poly_fallback", true);
-    if (!node->has_parameter("fsm.mode3_initial_priority"))
-      node->declare_parameter<std::string>("fsm.mode3_initial_priority", "external_poly_local");
-    pp_.mode3_initial_priority_ =
-        node->get_parameter("fsm.mode3_initial_priority").as_string();
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
@@ -419,8 +415,7 @@ namespace scan_planner
 
   bool SCANPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj,
-                                        bool prefer_local_global_on_guide_fail)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj)
   {
 
     // 下面几行只是调试打印：每次调用打一条分隔线并显示起终点
@@ -492,7 +487,7 @@ namespace scan_planner
         }
         else
         {
-        if (prefer_local_global_on_guide_fail || !pp_.local_poly_fallback_)
+        if (!pp_.local_poly_fallback_)
         {
           continuous_failures_count_++;
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;

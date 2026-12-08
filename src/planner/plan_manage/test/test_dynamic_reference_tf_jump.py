@@ -68,6 +68,9 @@ def generate_test_description():
                 # 本测试的里程计是静止的，把“无进展看门狗”的窗口放宽，
                 # 避免它在本测试的时间尺度内抢先把本段判成“走完”。
                 "fsm.finish_stuck_window": 30.0,
+                # 参考路径 z 与 odom z 都写 1.0；测试不叠加 body_height，
+                # 避免人为制造 0.4m 的局部目标 z 跳变、依赖本地全局兜底。
+                "grid_map.body_height": 0.0,
             },
         ],
         output="screen",
@@ -111,7 +114,7 @@ class TestDynamicReferenceTfJump(unittest.TestCase):
 
         path = Path()
         path.header.frame_id = "map"
-        for x in (0.0, 2.0):
+        for x in (0.0, 6.0):
             pose = PoseStamped()
             pose.header.frame_id = "map"
             pose.pose.position.x = x

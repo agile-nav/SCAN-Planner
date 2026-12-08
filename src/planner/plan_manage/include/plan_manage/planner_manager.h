@@ -52,8 +52,7 @@ namespace scan_planner
     // 输入：起点位置/速度/加速度、局部目标位置/速度，外加两个开关标志。
     // 返回：true 表示成功（随后会把这条轨迹发出去），false 表示失败。
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
-                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj,
-                       bool prefer_local_global_on_guide_fail = false);
+                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj);
     // 紧急停止：把轨迹收缩成一个“停在原地”的点（原地刹住）。
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     // 【P22】低速后撤：直接生成一条固定时长的直线 B 样条，不走普通优化/可行性检查。
