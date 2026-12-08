@@ -315,7 +315,6 @@ scan_planner_node:
     # mode3 局部初始路径策略
     fsm.reuse_previous_traj: true
     fsm.local_poly_fallback: true
-    fsm.mode3_initial_priority: external_poly_local
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。

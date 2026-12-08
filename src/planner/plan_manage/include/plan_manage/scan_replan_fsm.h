@@ -145,8 +145,6 @@ namespace scan_planner
     double body_height_;
     std::string self_inflation_frame_id_;
     std::string reference_frame_id_;
-    // mode3 重新生成局部初始路径的优先级
-    std::string mode3_initial_priority_{"external_poly_local"};
     double reference_tf_max_age_{0.3}, reference_tf_grace_{0.5};
     double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
 
