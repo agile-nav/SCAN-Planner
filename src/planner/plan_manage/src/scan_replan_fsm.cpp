@@ -298,12 +298,6 @@ namespace scan_planner
     if (global_replan_min_interval_ < 0.0) global_replan_min_interval_ = 0.0;
     if (global_replan_wait_timeout_ <= 0.0) global_replan_wait_timeout_ = 5.0;
     if (global_goal_frame_.empty()) global_goal_frame_ = "world";
-    mode3_initial_priority_ =
-        load_parameter<std::string>(node_, "fsm.mode3_initial_priority", "external_poly_local");
-    if (mode3_initial_priority_ != "external_poly_local" &&
-        mode3_initial_priority_ != "external_local_poly")
-      throw std::runtime_error(
-          "fsm.mode3_initial_priority must be external_poly_local or external_local_poly");
     // 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     traj_clock_max_lead_ = load_parameter<double>(node_, "fsm.traj_clock_max_lead", 0.3);
     // 重规划重试节流：连续失败后按 min×2^n 退避，封顶 max（enable=false 关闭）
@@ -5042,40 +5036,12 @@ namespace scan_planner
     pushStartPtOutOfInflation();
 
     // 第二步：让规划总管真正规划一条局部轨迹
-    const bool prefer_local_global =
-        navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
-        mode3_initial_priority_ == "external_local_poly";
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-                                        (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj,
-                                        prefer_local_global);
-    if (!plan_success && navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
-        planner_manager_->lastFailureReason() != ReplanFailure::CLOSE_TO_GOAL &&
-        planner_manager_->lastFailureReason() != ReplanFailure::TF_UNAVAILABLE)
-    {
-      // 第三级：本地 planGlobalTraj 生成全局参考，再沿它引导一次。
-      if (planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_,
-                                           Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()))
-      {
-        global_frame_is_world_ = true;
-        reference_end_pt_ = end_pt_;
-        planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
-        // 新全局轨迹生成后必须重新取局部目标：
-        //   planGlobalTraj 会把 last_progress_time_ 重置为 0，
-        //   直接重试会让 sampleGlobalGuidePath 因 t_target=0 失败并退回多项式。
-        const bool got_local = getLocalTarget();
-        if (got_local)
-        {
-          plan_success = planner_manager_->reboundReplan(
-              start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, true, false, false);
-        }
-        else
-          plan_success = false;
-        RCLCPP_INFO(node_->get_logger(),
-                    "[fsm] event=local_global_fallback rid=%llu ok=%d",
-                    static_cast<unsigned long long>(replan_rid_), static_cast<int>(plan_success));
-      }
-    }
+                                        (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+    // 明确禁止“本地全局兜底”：局部规划失败时不得用“当前位置 → 终点”的直线
+    // 覆盖 global_data_。mode3 的外部 /global_path 始终是唯一权威全局参考；
+    // 失败按正常重试/全局重规划处理，不再在这里改写全局轨迹。
     if (!plan_success)
     {
       const ReplanFailure reason = planner_manager_->lastFailureReason();

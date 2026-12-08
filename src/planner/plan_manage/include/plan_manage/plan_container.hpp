@@ -242,7 +242,6 @@ namespace scan_planner
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
     bool local_poly_fallback_{true};
-    std::string mode3_initial_priority_{"external_poly_local"};
     double feasibility_tolerance_;        // permitted ratio of vel/acc exceeding limits
     double planning_horizon_;
     // 时间重分配上限：ratio 超过它说明几何路径本身不可执行，直接拒绝而不是无限拉长时间
