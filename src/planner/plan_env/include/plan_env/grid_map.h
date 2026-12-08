@@ -245,10 +245,11 @@ struct MappingData {
 
   // count_hit_: 被"命中"的次数; count_hit_and_miss_: 被观测(命中或途经)的总次数
   vector<short> count_hit_, count_hit_and_miss_;
-  // flag_traverse_/flag_rayend_: 记录"本轮射线遍历"是否已经走过这一格
-  vector<char> flag_traverse_, flag_rayend_;
-  // raycast_num_ 是"本轮射线遍历"的编号（每帧+1，用于区分是否同一轮）
-  char raycast_num_;
+  // flag_traverse_/flag_rayend_: 本帧是否已经走过这一格（0/1）。
+  //   每帧结束时按 touched_voxels_ 清零，不需要时间戳，也就没有回绕/哨兵碰撞。
+  vector<uint8_t> flag_traverse_, flag_rayend_;
+  // 本帧盖过章的格子（帧末统一清零 flag）
+  vector<int> touched_voxels_;
   // 待更新格子的队列：本帧打过标记的格子入队，最后统一更新概率
   queue<Eigen::Vector3i> cache_voxel_;
 
@@ -269,6 +270,9 @@ struct MappingData {
 
 // 地图类本体：查询、更新、发布都在这。
 class GridMap {
+  // 仅单测：允许直接设置射线输入并驱动 raycastProcess（不参与运行时逻辑）。
+  friend class GridMapTestAccess;
+
 public:
   GridMap() {}
   ~GridMap() {}
