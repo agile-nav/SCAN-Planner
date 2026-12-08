@@ -49,6 +49,15 @@ if(BUILD_TESTING)
   ament_add_gtest(test_publish_downsample_utils test/test_publish_downsample_utils.cpp)
   target_include_directories(test_publish_downsample_utils PRIVATE include)
   target_link_libraries(test_publish_downsample_utils Eigen3::Eigen)
+
+  # B1/B2 回归：GridMap 射线更新（out-of-local hit → min；连续 300 帧不跳帧）
+  ament_add_gtest(test_grid_map_raycast test/test_grid_map_raycast.cpp)
+  if(TARGET test_grid_map_raycast)
+    target_include_directories(test_grid_map_raycast PRIVATE include)
+    ament_target_dependencies(test_grid_map_raycast
+      geometry_msgs message_filters nav_msgs rclcpp sensor_msgs tf2 tf2_ros visualization_msgs)
+    target_link_libraries(test_grid_map_raycast plan_env Eigen3::Eigen)
+  endif()
 endif()
 
 install(TARGETS plan_env EXPORT export_plan_env
