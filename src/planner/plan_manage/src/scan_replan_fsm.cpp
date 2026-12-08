@@ -133,6 +133,19 @@ namespace scan_planner
     no_replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_no_replan", -1.0);
     // 规划视野：每次只规划前方这么远（米）
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
+    // 局部目标被占时的 fallback 搜索限制（A2/A3/A4）。0 分别表示
+    // “关闭 fallback”/“不限制 z 差”/“不限制 z 跳变”。
+    fallback_max_arc_ =
+        load_parameter<double>(node_, "fsm.local_target_fallback_max_distance", 1.5);
+    fallback_max_z_span_ =
+        load_parameter<double>(node_, "fsm.local_target_fallback_max_z_span", 0.8);
+    fallback_max_z_step_ =
+        load_parameter<double>(node_, "fsm.local_target_fallback_max_z_step", 0.30);
+    if (!std::isfinite(fallback_max_arc_) || fallback_max_arc_ < 0.0 ||
+        !std::isfinite(fallback_max_z_span_) || fallback_max_z_span_ < 0.0 ||
+        !std::isfinite(fallback_max_z_step_) || fallback_max_z_step_ < 0.0)
+      throw std::runtime_error(
+          "fsm.local_target_fallback_max_distance/max_z_span/max_z_step must be non-negative finite numbers");
     // 预计在这个时间(秒)内会撞上障碍 → 判为紧急
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     // 是否允许自动从急停恢复
@@ -5834,23 +5847,41 @@ namespace scan_planner
           pt, t, duration, start_pt_, min_target_dist);
     };
 
-    // 如果局部目标恰好落在障碍里 → 前后各找一个“能站人”的点代替
+    // 如果局部目标恰好落在障碍里 → 在受限窗口内找一个“能站人”的替代点
     if (targetOccupancy(local_target_pt_) != 0)
     {
+      const Eigen::Vector3d original_target = local_target_pt_;
+      const double original_target_t = target_t;
+      scan_planner::FallbackLimits fallback_limits;
+      fallback_limits.max_arc_distance = fallback_max_arc_;
+      fallback_limits.max_z_span = fallback_max_z_span_;
+      fallback_limits.max_z_step = fallback_max_z_step_;
       const auto fallback = scan_planner::findFallbackTarget(
           world_path, duration, t_proj, target_t, t_step,
-          acceptableTarget, traj_end_pt);
+          acceptableTarget, traj_end_pt, fallback_limits);
       if (fallback.found)
       {
         local_target_pt_ = fallback.point;
         target_t = fallback.t;
+        const double jump = (fallback.point - original_target).norm();
+        const double dz = fallback.point.z() - original_target.z();
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                             "Local target was adjusted to a nearby collision-free point");
+                             "[fsm] event=local_target_fallback rid=%llu from=(%.2f,%.2f,%.2f) "
+                             "to=(%.2f,%.2f,%.2f) jump=%.2fm dz=%.2fm t=%.2f->%.2f",
+                             static_cast<unsigned long long>(replan_rid_),
+                             original_target(0), original_target(1), original_target(2),
+                             fallback.point(0), fallback.point(1), fallback.point(2),
+                             jump, dz, original_target_t, fallback.t);
       }
       else
       {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                             "Local target is in collision and no nearby free target was found");
+                             "[fsm] event=local_target_no_fallback rid=%llu "
+                             "from=(%.2f,%.2f,%.2f) max_arc=%.2fm max_z_span=%.2fm "
+                             "max_z_step=%.2fm",
+                             static_cast<unsigned long long>(replan_rid_),
+                             original_target(0), original_target(1), original_target(2),
+                             fallback_max_arc_, fallback_max_z_span_, fallback_max_z_step_);
         last_target_failure_ = ReplanFailure::NO_FREE_TARGET;
         return false;
       }

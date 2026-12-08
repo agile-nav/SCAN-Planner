@@ -128,6 +128,13 @@ namespace scan_planner
     std::vector<Eigen::Vector3d> preset_waypoints_;
     int waypoint_num_;
     double planning_horizon_;
+    // 局部目标被占时的 fallback 搜索限制（A2/A3/A4）：
+    //   fallback_max_arc_    沿全局路径的 3D 弧长上限(m)，0=关闭 fallback
+    //   fallback_max_z_span_ 候选点相对原目标的 z 差上限(m)，0=不限制
+    //   fallback_max_z_step_ 相邻路径采样点的 z 跳变上限(m)，0=不限制
+    double fallback_max_arc_{1.5};
+    double fallback_max_z_span_{0.8};
+    double fallback_max_z_step_{0.30};
     double emergency_time_;
     double rviz_goal_height_;
     double self_inflation_z_up_, self_inflation_z_down_;
