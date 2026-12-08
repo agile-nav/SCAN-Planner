@@ -272,6 +272,86 @@ TEST(ReboundDirections, ZeroLengthIntersectionKeepsSeed)
   expectInvariant(cps, 10);
 }
 
+// ④ 段只跨 1 个控制点：没有“段内点”，必须走中点 corner case，方向由交点决定
+TEST(ReboundDirections, SinglePointSegmentUsesCornerCase)
+{
+  auto fx = makeFixture("rebound_dir_single");
+  Eigen::MatrixXd pts = straightLine(10, 0.0, 0.30, 1.0);
+  scan_planner::BsplineOptimizerTestAccess::prepare(*fx.opt, pts);
+
+  // 段 = [4,5]；A* 路径在 y=0.5 处越过 P4-P5 中点 x=4.5，
+  // 交点 (4.5,0.5) 到中点 (4.5,0) 距离 0.5 > 0.01 → 有效
+  std::vector<Eigen::Vector3d> path = {
+      Eigen::Vector3d(4.0, 0.5, 0.30),
+      Eigen::Vector3d(5.0, 0.5, 0.30)};
+  const int seed = scan_planner::BsplineOptimizerTestAccess::assign(*fx.opt, 4, 5, path);
+  const scan_planner::ControlPoints &cps = scan_planner::BsplineOptimizerTestAccess::cps(*fx.opt);
+
+  EXPECT_EQ(seed, 4);
+  ASSERT_EQ(cps.direction[4].size(), 1u);
+  expectUnitPlusY(cps.direction[4].front());
+  // 传播：P5 继承 P4 的方向
+  ASSERT_EQ(cps.direction[5].size(), 1u);
+  EXPECT_NEAR((cps.direction[5].front() - cps.direction[4].front()).norm(), 0.0, 1e-12);
+  expectInvariant(cps, 10);
+}
+
+// ⑤ 同上，但交点恰好落在中点（偏移 <= 1cm）：corner case 必须拒绝，不能给出方向
+TEST(ReboundDirections, SinglePointSegmentRejectsTinyOffset)
+{
+  auto fx = makeFixture("rebound_dir_single_degenerate");
+  Eigen::MatrixXd pts = straightLine(10, 0.0, 0.30, 1.0);
+  scan_planner::BsplineOptimizerTestAccess::prepare(*fx.opt, pts);
+
+  // 路径 (4,1) -> (5,-1) 与 y=0 的交点正好是 (4.5,0)，即中点本身
+  std::vector<Eigen::Vector3d> path = {
+      Eigen::Vector3d(4.0, 1.0, 0.30),
+      Eigen::Vector3d(5.0, -1.0, 0.30)};
+  const int seed = scan_planner::BsplineOptimizerTestAccess::assign(*fx.opt, 4, 5, path);
+  const scan_planner::ControlPoints &cps = scan_planner::BsplineOptimizerTestAccess::cps(*fx.opt);
+
+  EXPECT_EQ(seed, -1);
+  EXPECT_TRUE(cps.direction[4].empty());
+  EXPECT_TRUE(cps.direction[5].empty());
+  expectInvariant(cps, 10);
+}
+
+// ⑥ initControlPoints 的烟测：L2 把方向赋值移进共享函数后，整条“分段 + A* + 赋值”仍能跑通，
+//   且不变量（flag_temp <-> direction 非空、方向是有限单位向量）成立。
+TEST(ReboundDirections, InitControlPointsKeepsInvariants)
+{
+  auto fx = makeFixture("rebound_dir_init");
+  fx.map->resetBuffer();
+
+  // 一面 y∈[-0.6,0.6]、x∈[2,3] 的短墙；控制点在 y=0 沿 x 排开，必然撞上
+  for (double x = 2.0; x <= 3.0 + 1e-9; x += 0.05)
+    for (double y = -0.6; y <= 0.6 + 1e-9; y += 0.05)
+      fx.map->setOccupied(Eigen::Vector3d(x, y, 0.30));
+
+  fx.opt->a_star_.reset(new AStar);
+  fx.opt->a_star_->initGridMap(fx.map, Eigen::Vector3i(64, 64, 32));
+
+  Eigen::MatrixXd pts = straightLine(9, 0.0, 0.30, 1.0);  // x = 0..8
+  const auto paths = fx.opt->initControlPoints(pts, true);
+  const scan_planner::ControlPoints &cps = scan_planner::BsplineOptimizerTestAccess::cps(*fx.opt);
+
+  EXPECT_FALSE(paths.empty()) << "应当至少识别出一段碰撞";
+  int directed = 0;
+  for (int j = 0; j < 9; ++j)
+  {
+    EXPECT_EQ(cps.flag_temp[j], !cps.direction[j].empty()) << "j=" << j;
+    for (const auto &d : cps.direction[j])
+    {
+      EXPECT_TRUE(d.allFinite()) << "j=" << j;
+      EXPECT_NEAR(d.norm(), 1.0, 1e-9) << "j=" << j;
+    }
+    if (!cps.direction[j].empty())
+      ++directed;
+  }
+  // A* 可能失败、由障碍法线兜底；但无论如何，撞墙的点不应一个方向都没有。
+  EXPECT_GT(directed, 0);
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);

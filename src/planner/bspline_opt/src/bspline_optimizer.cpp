@@ -477,87 +477,14 @@ namespace scan_planner
       }
     }
 
-    /*** calculate bounds ***/
-    int id_low_bound, id_up_bound;
-    vector<std::pair<int, int>> bounds(segment_ids.size());
-    // 给每段计算一个“允许影响的控制点范围”，避免相邻段互相干扰
-    for (size_t i = 0; i < segment_ids.size(); i++)
-    {
-
-      // 第一段：下界从第 order_ 个控制点开始
-      if (i == 0) // first segment
-      {
-        id_low_bound = order_;
-        if (segment_ids.size() > 1)
-        {
-          id_up_bound = (int)(((segment_ids[0].second + segment_ids[1].first) - 1.0f) / 2); // id_up_bound : -1.0f fix()
-        }
-        else
-        {
-          id_up_bound = init_points.cols() - order_ - 1;
-        }
-      }
-      // 最后一段：上界到倒数第 order_ 个控制点
-      else if (i == segment_ids.size() - 1) // last segment, i != 0 here
-      {
-        id_low_bound = (int)(((segment_ids[i].first + segment_ids[i - 1].second) + 1.0f) / 2); // id_low_bound : +1.0f ceil()
-        id_up_bound = init_points.cols() - order_ - 1;
-      }
-      // 中间段：上下界取相邻两段的中点
-      else
-      {
-        id_low_bound = (int)(((segment_ids[i].first + segment_ids[i - 1].second) + 1.0f) / 2); // id_low_bound : +1.0f ceil()
-        id_up_bound = (int)(((segment_ids[i].second + segment_ids[i + 1].first) - 1.0f) / 2);  // id_up_bound : -1.0f fix()
-      }
-
-      // 记录这一段的可用范围
-      bounds[i] = std::pair<int, int>(id_low_bound, id_up_bound);
-    }
-
-    // cout << "+++++++++" << endl;
-    // for ( int j=0; j<bounds.size(); ++j )
-    // {
-    //   cout << bounds[j].first << "  " << bounds[j].second << endl;
-    // }
-
-    /*** Adjust segment length ***/
-    vector<std::pair<int, int>> final_segment_ids(segment_ids.size());
-    // 每段至少要有的点数比例（0 表示不做扩段）
-    constexpr double MINIMUM_PERCENT = 0.0; // Each segment is guaranteed to have sufficient points to generate sufficient thrust
-    int minimum_points = round(init_points.cols() * MINIMUM_PERCENT), num_points;
-    for (size_t i = 0; i < segment_ids.size(); i++)
-    {
-      /*** Adjust segment length ***/
-      // 这一段现在有多少个控制点
-      num_points = segment_ids[i].second - segment_ids[i].first + 1;
-      //cout << "i = " << i << " first = " << segment_ids[i].first << " second = " << segment_ids[i].second << endl;
-      // 太短就向两侧扩展一点（保证有足够点数产生推力）
-      if (num_points < minimum_points)
-      {
-        double add_points_each_side = (int)(((minimum_points - num_points) + 1.0f) / 2);
-
-        // 扩展后不能超出 bounds 允许的范围
-        final_segment_ids[i].first = segment_ids[i].first - add_points_each_side >= bounds[i].first ? segment_ids[i].first - add_points_each_side : bounds[i].first;
-
-        final_segment_ids[i].second = segment_ids[i].second + add_points_each_side <= bounds[i].second ? segment_ids[i].second + add_points_each_side : bounds[i].second;
-      }
-      // 长度够，就用原来的范围
-      else
-      {
-        final_segment_ids[i].first = segment_ids[i].first;
-        final_segment_ids[i].second = segment_ids[i].second;
-      }
-
-      //cout << "final:" << "i = " << i << " first = " << final_segment_ids[i].first << " second = " << final_segment_ids[i].second << endl;
-    }
-
     /*** Assign data to each segment ***/
+    //   方向赋值统一走 assignReboundDirections()（与 check_collision_and_rebound 同一实现）。
+    //   旧的 bounds / "Adjust segment length" 是死代码（MINIMUM_PERCENT=0 永不扩段），一并删除。
     for (size_t i = 0; i < segment_ids.size(); i++)
     {
-      // A* 路径缺失 → 跳过这一段
+      // A* 路径缺失 → 这一段没有推出方向，交给障碍法线兜底
       if (i >= a_star_paths.size() || a_star_paths[i].size() < 2)
       {
-        // 【P15】没有 A* 路径 → 用“障碍面 + 外法线”兜底给出推出方向（同一套语义）
         if (rebound_fallback_enable_)
           synthesizeReboundFromObstacle(segment_ids[i]);
         RCLCPP_WARN(logger_,
@@ -565,177 +492,8 @@ namespace scan_planner
         continue;
       }
 
-      // step 1
-      // step1：先清空这一段的“已处理”标记
-      for (int j = final_segment_ids[i].first; j <= final_segment_ids[i].second; ++j)
-        cps_.flag_temp[j] = false;
-
-      // step 2
-      int got_intersection_id = -1;
-      int got_this = -1;
-      // step2：逐个控制点求它与 A* 路径的交点
-      for (int j = segment_ids[i].first + 1; j < segment_ids[i].second; ++j)
-      {
-        got_this = -1;
-        // 控制点处的切线方向（用来判断交点在哪一侧）
-        Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)),
-            intersection_point = Eigen::Vector3d::Zero();
-        // 从 A* 路径的中点开始，向两侧搜索
-        int Astar_id = a_star_paths[i].size() / 2, last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
-        // 用“投影值”的符号变化来判断是否跨过交点
-        double val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law), last_val = val;
-        // 沿 A* 路径逐点步进
-        while (Astar_id >= 0 && Astar_id < (int)a_star_paths[i].size())
-        {
-          last_Astar_id = Astar_id;
-
-          // 投影为正往一侧走、为负往另一侧走
-          if (val >= 0)
-            --Astar_id;
-          else
-            ++Astar_id;
-
-          if (Astar_id < 0 || Astar_id >= (int)a_star_paths[i].size())
-            break;
-
-          val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
-
-          // 符号翻转 → 说明找到了交点
-          if (val * last_val <= 0 && (abs(val) > 0 || abs(last_val) > 0)) // val = last_val = 0.0 is not allowed
-          {
-            // 求交点的分母（接近 0 说明平行，放弃）
-            const double denom = ctrl_pts_law.dot(a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]);
-            if (std::abs(denom) < 1e-8)
-              break;
-
-            // 用线性插值算出精确的交点
-            intersection_point =
-                a_star_paths[i][Astar_id] +
-                ((a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]) *
-                 (ctrl_pts_law.dot(cps_.points.col(j) - a_star_paths[i][Astar_id]) / denom) // = t
-                );
-
-            //cout << "i=" << i << " j=" << j << " Astar_id=" << Astar_id << " last_Astar_id=" << last_Astar_id << " intersection_point = " << intersection_point.transpose() << endl;
-
-            got_this = j;
-            break;
-          }
-        }
-
-        // 找到交点后：从控制点朝交点方向走，一直找到障碍表面
-        if (got_this >= 0)
-        {
-          cps_.flag_temp[j] = true;
-          // 控制点到交点的距离
-          double length = (intersection_point - cps_.points.col(j)).norm();
-          if (length > 1e-5)
-          {
-            // 从交点往回逐格采样
-            for (double a = length; a >= 0.0; a -= grid_map_->getResolution())
-            {
-              // 采样点位置（在控制点与交点之间按比例插值）
-              Eigen::Vector3d sample_pt = (a / length) * intersection_point + (1 - a / length) * cps_.points.col(j);
-              double sample_yaw = estimateControlPointYaw(cps_.points, j);
-              // 该采样点是否被障碍占据
-              occ = grid_map_->getInflateOccupancy(sample_pt, sample_yaw);
-
-              // 撞到了、或已经退回到控制点附近 → 在此记录推出方向和障碍面点
-              if (occ || a < grid_map_->getResolution())
-              {
-                if (occ)
-                  a += grid_map_->getResolution();
-                // 障碍表面上的点（作为推出方向的起点）
-                cps_.base_point[j].push_back((a / length) * intersection_point + (1 - a / length) * cps_.points.col(j));
-                // 推出方向（单位向量），优化时沿它把控制点往外推
-                cps_.direction[j].push_back((intersection_point - cps_.points.col(j)).normalized());
-                break;
-              }
-            }
-          }
-        }
-      }
-
-        if (got_this >= 0)
-          got_intersection_id = got_this;
-
-      /* Corner case: the segment length is too short. Here the control points may outside the A* path, leading to opposite gradient direction. So I have to take special care of it */
-      // 特例：碰撞段只跨 1 个控制点（此时交点可能算错，方向会反，需要特殊处理）
-      if (segment_ids[i].second - segment_ids[i].first == 1)
-      {
-        // 用这一小段的方向和两端点的中点来找交点
-        Eigen::Vector3d ctrl_pts_law(cps_.points.col(segment_ids[i].second) - cps_.points.col(segment_ids[i].first)), intersection_point;
-        Eigen::Vector3d middle_point = (cps_.points.col(segment_ids[i].second) + cps_.points.col(segment_ids[i].first)) / 2;
-        int Astar_id = a_star_paths[i].size() / 2, last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
-        double val = (a_star_paths[i][Astar_id] - middle_point).dot(ctrl_pts_law), last_val = val;
-        while (Astar_id >= 0 && Astar_id < (int)a_star_paths[i].size())
-        {
-          last_Astar_id = Astar_id;
-
-          if (val >= 0)
-            --Astar_id;
-          else
-            ++Astar_id;
-
-          if (Astar_id < 0 || Astar_id >= (int)a_star_paths[i].size())
-            break;
-
-          val = (a_star_paths[i][Astar_id] - middle_point).dot(ctrl_pts_law);
-
-          if (val * last_val <= 0 && (abs(val) > 0 || abs(last_val) > 0)) // val = last_val = 0.0 is not allowed
-          {
-            const double denom = ctrl_pts_law.dot(a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]);
-            if (std::abs(denom) < 1e-8)
-              break;
-
-            intersection_point =
-                a_star_paths[i][Astar_id] +
-                ((a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]) *
-                 (ctrl_pts_law.dot(middle_point - a_star_paths[i][Astar_id]) / denom) // = t
-                );
-
-            // 交点必须离中点足够远（超过 1cm）才算有效
-            if ((intersection_point - middle_point).norm() > 0.01) // 1cm.
-            {
-              // 记录方向和障碍面点
-              cps_.flag_temp[segment_ids[i].first] = true;
-              cps_.base_point[segment_ids[i].first].push_back(cps_.points.col(segment_ids[i].first));
-              cps_.direction[segment_ids[i].first].push_back((intersection_point - middle_point).normalized());
-
-              got_intersection_id = segment_ids[i].first;
-            }
-            break;
-          }
-        }
-      }
-
-      //step 3
-      // step3：把求出的方向向两侧“传播”给还没处理的控制点
-      if (got_intersection_id >= 0)
-      {
-        // 向后传播
-        for (int j = got_intersection_id + 1; j <= final_segment_ids[i].second; ++j)
-          if (!cps_.flag_temp[j] &&
-              !cps_.base_point[j - 1].empty() && !cps_.direction[j - 1].empty())
-          {
-            cps_.base_point[j].push_back(cps_.base_point[j - 1].back());
-            cps_.direction[j].push_back(cps_.direction[j - 1].back());
-          }
-
-        // 向前传播
-        for (int j = got_intersection_id - 1; j >= final_segment_ids[i].first; --j)
-          if (!cps_.flag_temp[j] &&
-              !cps_.base_point[j + 1].empty() && !cps_.direction[j + 1].empty())
-          {
-            cps_.base_point[j].push_back(cps_.base_point[j + 1].back());
-            cps_.direction[j].push_back(cps_.direction[j + 1].back());
-          }
-      }
-      else
-      {
-        // Just ignore, it does not matter ^_^.
-        // ROS_ERROR("Failed to generate direction! segment_id=%d", i);
-      }
-      // A* 路径存在但部分控制点仍没有方向时，用三维障碍面外法线兜底。
+      // 逐点门控 / 交点长度保护 / 传播种子 / 传播保护都在函数内部统一处理。
+      assignReboundDirections(segment_ids[i].first, segment_ids[i].second, a_star_paths[i]);
       if (rebound_fallback_enable_)
         synthesizeReboundFromObstacle(segment_ids[i]);
     }
@@ -1160,7 +918,48 @@ namespace scan_planner
 #endif
   }
 
-  // A3：按给定 A* 路径，为段 [first, second] 内的控制点写入 base_point / direction。
+  namespace
+  {
+  // 求“过 point、方向为 law 的直线”与折线 path 的交点（用投影符号翻转定位）。
+  // 这是 initControlPoints / check_collision_and_rebound 原先各自复制的一份逻辑，
+  // L2 起只保留这一份。返回 false 表示：path 太短、两线平行、或没有跨过交点。
+  bool findPathIntersection(const Eigen::Vector3d &point, const Eigen::Vector3d &law,
+                            const std::vector<Eigen::Vector3d> &path,
+                            Eigen::Vector3d &intersection)
+  {
+    if (path.size() < 2)
+      return false;
+    int id = static_cast<int>(path.size()) / 2;
+    int last_id = id;
+    double val = (path[id] - point).dot(law);
+    double last_val = val;
+    while (id >= 0 && id < static_cast<int>(path.size()))
+    {
+      last_id = id;
+      if (val >= 0)
+        --id;
+      else
+        ++id;
+      if (id < 0 || id >= static_cast<int>(path.size()))
+        break;
+
+      val = (path[id] - point).dot(law);
+      if (val * last_val <= 0 && (std::abs(val) > 0 || std::abs(last_val) > 0))
+      {
+        const double denom = law.dot(path[id] - path[last_id]);
+        if (std::abs(denom) < 1e-8)
+          return false;
+        intersection =
+            path[id] + (path[id] - path[last_id]) * (law.dot(point - path[id]) / denom);
+        return true;
+      }
+    }
+    return false;
+  }
+  }  // namespace
+
+  // A3 + L2：按给定 A* 路径，为段 [first, second] 内的控制点写入 base_point / direction。
+  //   initControlPoints() 与 check_collision_and_rebound() 都调用本函数（唯一实现）。
   //
   // 语义契约（这段几何逻辑只保留这一份实现，调用点不要再复制）：
   //   · 只有“本控制点自己找到了交点”才允许使用该交点；交点变量必须初始化；
@@ -1173,7 +972,8 @@ namespace scan_planner
   int BsplineOptimizer::assignReboundDirections(int first, int second,
                                                 const std::vector<Eigen::Vector3d> &astar_path)
   {
-    if (!grid_map_ || astar_path.size() < 2 || first + 1 >= second)
+    if (!grid_map_ || astar_path.size() < 2 || first < 0 || second <= first ||
+        second >= cps_.points.cols())
       return -1;
 
     // step 1：清空本段的“已处理”标记
@@ -1185,40 +985,10 @@ namespace scan_planner
     for (int j = first + 1; j < second; ++j)
     {
       const Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1));
-      // 必须初始化：只有 got_this 为真时才会读取它
+      // 本点自己的交点；找不到就留给传播/兜底，绝不复用上一个点的交点
       Eigen::Vector3d intersection_point = Eigen::Vector3d::Zero();
-      bool got_this = false;
-
-      int Astar_id = static_cast<int>(astar_path.size()) / 2;
-      int last_Astar_id = Astar_id;
-      double val = (astar_path[Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
-      double last_val = val;
-      while (Astar_id >= 0 && Astar_id < static_cast<int>(astar_path.size()))
-      {
-        last_Astar_id = Astar_id;
-        if (val >= 0)
-          --Astar_id;
-        else
-          ++Astar_id;
-        if (Astar_id < 0 || Astar_id >= static_cast<int>(astar_path.size()))
-          break;
-
-        val = (astar_path[Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
-        if (val * last_val <= 0 && (std::abs(val) > 0 || std::abs(last_val) > 0))
-        {
-          const double denom = ctrl_pts_law.dot(astar_path[Astar_id] - astar_path[last_Astar_id]);
-          if (std::abs(denom) < 1e-8)
-            break;
-          intersection_point =
-              astar_path[Astar_id] +
-              (astar_path[Astar_id] - astar_path[last_Astar_id]) *
-                  (ctrl_pts_law.dot(cps_.points.col(j) - astar_path[Astar_id]) / denom);
-          got_this = true;
-          break;
-        }
-      }
-      // 本点没有交点 → 留给传播/兜底；绝不复用上一个点的交点
-      if (!got_this)
+      if (!findPathIntersection(cps_.points.col(j), ctrl_pts_law, astar_path,
+                                intersection_point))
         continue;
 
       const double length = (intersection_point - cps_.points.col(j)).norm();
@@ -1247,6 +1017,24 @@ namespace scan_planner
         continue;
       cps_.flag_temp[j] = true;
       seed = j;
+    }
+
+    // 特例：段只跨 1 个控制点（没有“段内点”可扫描）——用两端中点与 A* 路径求交，
+    //   交点到中点超过 1 cm 才算有效；方向取“交点 - 中点”（与旧实现一致）。
+    if (second - first == 1)
+    {
+      const Eigen::Vector3d law(cps_.points.col(second) - cps_.points.col(first));
+      const Eigen::Vector3d middle =
+          0.5 * (cps_.points.col(second) + cps_.points.col(first));
+      Eigen::Vector3d intersection_point = Eigen::Vector3d::Zero();
+      if (findPathIntersection(middle, law, astar_path, intersection_point) &&
+          (intersection_point - middle).norm() > 0.01)
+      {
+        cps_.flag_temp[first] = true;
+        cps_.base_point[first].push_back(cps_.points.col(first));
+        cps_.direction[first].push_back((intersection_point - middle).normalized());
+        seed = first;
+      }
     }
 
     // step 3：把最后一个有效方向向两侧传播给还没有方向的点
