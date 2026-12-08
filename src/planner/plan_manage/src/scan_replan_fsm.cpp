@@ -4598,12 +4598,9 @@ namespace scan_planner
     // 这样参考系变动时不会因为里程计跳变而抖
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
-      // xy 仍用旧轨迹的预测位置，保持换段平滑；z 不能用预测值：
-      //   控制器只闭环 xy，z 没有反馈，旧轨迹 z 会一轮轮累积抬高。
-      //   起点 z 对齐实测 odom；速度/加速度仍沿用旧轨迹。
+      // 恢复原先设定：xy 和 z 都取旧局部轨迹在当前时刻的预测位置，
+      // 不强制把起点 z 对齐实测 odom；速度/加速度仍沿用旧轨迹。
       start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
-      if (have_odom_)
-        start_pt_.z() = odom_pos_.z();
       start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
       start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
