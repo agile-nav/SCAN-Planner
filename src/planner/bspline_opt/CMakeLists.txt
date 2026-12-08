@@ -53,6 +53,14 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_refine_retry plan_env rclcpp)
     target_link_libraries(test_refine_retry bspline_opt Eigen3::Eigen)
   endif()
+
+  # A3 回归：碰撞段内“部分控制点与 A* 路径无交点”时，不得写入随机方向；
+  #   同时锁定 flag_temp <-> direction 的单一真相与传播种子语义。
+  ament_add_gtest(test_rebound_directions test/test_rebound_directions.cpp)
+  if(TARGET test_rebound_directions)
+    ament_target_dependencies(test_rebound_directions plan_env rclcpp)
+    target_link_libraries(test_rebound_directions bspline_opt Eigen3::Eigen)
+  endif()
 endif()
 
 ament_package()

@@ -227,6 +227,14 @@ namespace scan_planner
 // calcFitnessCost：贴合项（只在细化阶段用，把轨迹拉回参考点附近）
     void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     bool check_collision_and_rebound(void);
+    // 【A3】按给定 A* 路径，为段 [first, second] 内的控制点写入 base_point/direction。
+    //   契约：flag_temp[j] == true ⇔ direction[j] 非空；返回最后一个真正写入方向的点
+    //   （-1 = 本段没有方向，由调用方用障碍法线兜底）。抽成独立函数是为了让这段几何
+    //   逻辑只有一份实现，并可用 gtest 直接驱动（见 test_rebound_directions.cpp）。
+    int assignReboundDirections(int first, int second,
+                                const std::vector<Eigen::Vector3d> &astar_path);
+    // 【单测】允许 gtest 构造 ControlPoints 并直接调用 assignReboundDirections。
+    friend class BsplineOptimizerTestAccess;
     double estimateSegmentYaw(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
     double estimateControlPointYaw(const Eigen::MatrixXd &q, int id) const;
 

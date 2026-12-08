@@ -1160,6 +1160,118 @@ namespace scan_planner
 #endif
   }
 
+  // A3：按给定 A* 路径，为段 [first, second] 内的控制点写入 base_point / direction。
+  //
+  // 语义契约（这段几何逻辑只保留这一份实现，调用点不要再复制）：
+  //   · 只有“本控制点自己找到了交点”才允许使用该交点；交点变量必须初始化；
+  //   · flag_temp[j] == true  ⇔  direction[j] 非空（单一真相，便于回归测试）；
+  //   · 返回“最后一个真正写入了方向的点”作为传播种子（-1 = 本段任何点都没有方向）；
+  //   · 向两侧传播前先检查邻居非空，绝不对空 vector 取 back()。
+  //
+  // 背景：这段逻辑原先在 check_collision_and_rebound() 与 initControlPoints() 里各有一份。
+  //   本处那份曾把“段级粘滞开关”当成点级判据，导致没有交点的控制点拿未初始化内存算方向。
+  int BsplineOptimizer::assignReboundDirections(int first, int second,
+                                                const std::vector<Eigen::Vector3d> &astar_path)
+  {
+    if (!grid_map_ || astar_path.size() < 2 || first + 1 >= second)
+      return -1;
+
+    // step 1：清空本段的“已处理”标记
+    for (int j = first; j <= second; ++j)
+      cps_.flag_temp[j] = false;
+
+    int seed = -1; // 最后一个真正写入了方向的点
+    // step 2：逐点求“控制点切线”与 A* 路径的交点，再从交点回到障碍表面
+    for (int j = first + 1; j < second; ++j)
+    {
+      const Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1));
+      // 必须初始化：只有 got_this 为真时才会读取它
+      Eigen::Vector3d intersection_point = Eigen::Vector3d::Zero();
+      bool got_this = false;
+
+      int Astar_id = static_cast<int>(astar_path.size()) / 2;
+      int last_Astar_id = Astar_id;
+      double val = (astar_path[Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
+      double last_val = val;
+      while (Astar_id >= 0 && Astar_id < static_cast<int>(astar_path.size()))
+      {
+        last_Astar_id = Astar_id;
+        if (val >= 0)
+          --Astar_id;
+        else
+          ++Astar_id;
+        if (Astar_id < 0 || Astar_id >= static_cast<int>(astar_path.size()))
+          break;
+
+        val = (astar_path[Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
+        if (val * last_val <= 0 && (std::abs(val) > 0 || std::abs(last_val) > 0))
+        {
+          const double denom = ctrl_pts_law.dot(astar_path[Astar_id] - astar_path[last_Astar_id]);
+          if (std::abs(denom) < 1e-8)
+            break;
+          intersection_point =
+              astar_path[Astar_id] +
+              (astar_path[Astar_id] - astar_path[last_Astar_id]) *
+                  (ctrl_pts_law.dot(cps_.points.col(j) - astar_path[Astar_id]) / denom);
+          got_this = true;
+          break;
+        }
+      }
+      // 本点没有交点 → 留给传播/兜底；绝不复用上一个点的交点
+      if (!got_this)
+        continue;
+
+      const double length = (intersection_point - cps_.points.col(j)).norm();
+      // 交点几乎与控制点重合（或为 NaN）→ 本点没有有效方向；保留 seed 供传播
+      if (!(length > 1e-5))
+        continue;
+
+      for (double a = length; a >= 0.0; a -= grid_map_->getResolution())
+      {
+        const Eigen::Vector3d sample_pt =
+            (a / length) * intersection_point + (1 - a / length) * cps_.points.col(j);
+        const double sample_yaw = estimateControlPointYaw(cps_.points, j);
+        const bool occ = grid_map_->getInflateOccupancy(sample_pt, sample_yaw) != 0;
+        if (occ || a < grid_map_->getResolution())
+        {
+          if (occ)
+            a += grid_map_->getResolution();
+          cps_.base_point[j].push_back(
+              (a / length) * intersection_point + (1 - a / length) * cps_.points.col(j));
+          cps_.direction[j].push_back((intersection_point - cps_.points.col(j)).normalized());
+          break;
+        }
+      }
+      // 只有真的写入了方向，才认为本点“已处理”并把它作为传播种子
+      if (cps_.direction[j].empty())
+        continue;
+      cps_.flag_temp[j] = true;
+      seed = j;
+    }
+
+    // step 3：把最后一个有效方向向两侧传播给还没有方向的点
+    if (seed >= 0)
+    {
+      for (int j = seed + 1; j <= second; ++j)
+        if (!cps_.flag_temp[j] && !cps_.base_point[j - 1].empty() &&
+            !cps_.direction[j - 1].empty())
+        {
+          cps_.base_point[j].push_back(cps_.base_point[j - 1].back());
+          cps_.direction[j].push_back(cps_.direction[j - 1].back());
+          cps_.flag_temp[j] = true;
+        }
+      for (int j = seed - 1; j >= first; --j)
+        if (!cps_.flag_temp[j] && !cps_.base_point[j + 1].empty() &&
+            !cps_.direction[j + 1].empty())
+        {
+          cps_.base_point[j].push_back(cps_.base_point[j + 1].back());
+          cps_.direction[j].push_back(cps_.direction[j + 1].back());
+          cps_.flag_temp[j] = true;
+        }
+    }
+    return seed;
+  }
+
 // 优化过程中“回头看”：检查是否出现新的碰撞，若发现就重新跑 A*、
 // 重新算 direction，并请求 L-BFGS 中止当前这轮（STOP_FOR_REBOUND）。
   bool BsplineOptimizer::check_collision_and_rebound(void)
@@ -1330,121 +1442,17 @@ namespace scan_planner
           continue;
         }
 
-        // step 1
-        // step1：先把这一段的“已处理”标记清零
-        for (int j = segment_ids[i].first; j <= segment_ids[i].second; ++j)
-          cps_.flag_temp[j] = false;
-
-        // step 2
-        // step2：逐点求“控制点连线”与 A* 路径的交点，据此确定推出方向
-        int got_intersection_id = -1;
-        for (int j = segment_ids[i].first + 1; j < segment_ids[i].second; ++j)
-        {
-          // 控制点处的切线方向，用来判断交点落在哪一侧
-          Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)), intersection_point;
-          // 从 A* 路径的中点开始，向两侧搜索交点
-          int Astar_id = a_star_paths[i].size() / 2, last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
-          double val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law), last_val = val;
-          // 沿 A* 路径逐步试探
-          while (Astar_id >= 0 && Astar_id < (int)a_star_paths[i].size())
-          {
-            last_Astar_id = Astar_id;
-
-            // 投影为正往一侧走、为负往另一侧走
-            if (val >= 0)
-              --Astar_id;
-            else
-              ++Astar_id;
-
-            if (Astar_id < 0 || Astar_id >= (int)a_star_paths[i].size())
-              break;
-
-            // 重新计算投影值
-            val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law);
-
-            // cout << val << endl;
-
-            // 符号发生翻转 → 说明跨过了交点
-            if (val * last_val <= 0 && (abs(val) > 0 || abs(last_val) > 0)) // val = last_val = 0.0 is not allowed
-            {
-              // 求交点的分母（接近 0 说明两线平行，放弃）
-              const double denom = ctrl_pts_law.dot(a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]);
-              if (std::abs(denom) < 1e-8)
-                break;
-
-              intersection_point =
-                  a_star_paths[i][Astar_id] +
-                  ((a_star_paths[i][Astar_id] - a_star_paths[i][last_Astar_id]) *
-                   (ctrl_pts_law.dot(cps_.points.col(j) - a_star_paths[i][Astar_id]) / denom) // = t
-                  );
-
-              // 记录“已经处理到这个控制点”
-              got_intersection_id = j;
-              break;
-            }
-          }
-
-          // 找到交点后：从控制点朝交点方向逐格采样，一直走到障碍表面
-          if (got_intersection_id >= 0)
-          {
-            cps_.flag_temp[j] = true;
-            // 控制点到交点的距离
-            double length = (intersection_point - cps_.points.col(j)).norm();
-            if (length > 1e-5)
-            {
-              // 从交点往回（朝控制点）逐格采样
-              for (double a = length; a >= 0.0; a -= grid_map_->getResolution())
-              {
-                // 采样点：在控制点与交点之间按比例插值
-                Eigen::Vector3d sample_pt = (a / length) * intersection_point + (1 - a / length) * cps_.points.col(j);
-                double sample_yaw = estimateControlPointYaw(cps_.points, j);
-                // 这个采样点撞了吗
-                bool occ = grid_map_->getInflateOccupancy(sample_pt, sample_yaw);
-
-                // 撞到了、或已经退回控制点附近 → 就在这里记录推出方向
-                if (occ || a < grid_map_->getResolution())
-                {
-                  if (occ)
-                    a += grid_map_->getResolution();
-                  // 记录障碍表面的点（base_point）和推出方向（direction）
-                  cps_.base_point[j].push_back((a / length) * intersection_point + (1 - a / length) * cps_.points.col(j));
-                  cps_.direction[j].push_back((intersection_point - cps_.points.col(j)).normalized());
-                  break;
-                }
-              }
-            }
-            // 控制点几乎就落在交点上 → 这一段找不到有效方向
-            else
-            {
-              got_intersection_id = -1;
-            }
-          }
-        }
-
-        //step 3
-        // step3：把找到的方向向两侧“传播”给还没处理的控制点
-        if (got_intersection_id >= 0)
-        {
-          // 向后传播
-          for (int j = got_intersection_id + 1; j <= segment_ids[i].second; ++j)
-            if (!cps_.flag_temp[j])
-            {
-              cps_.base_point[j].push_back(cps_.base_point[j - 1].back());
-              cps_.direction[j].push_back(cps_.direction[j - 1].back());
-            }
-
-          // 向前传播
-          for (int j = got_intersection_id - 1; j >= segment_ids[i].first; --j)
-            if (!cps_.flag_temp[j])
-            {
-              cps_.base_point[j].push_back(cps_.base_point[j + 1].back());
-              cps_.direction[j].push_back(cps_.direction[j + 1].back());
-            }
-        }
-        else
+        // step 1~3：逐点求交 → 采样到障碍表面 → 把方向向两侧传播。
+        //   统一由 assignReboundDirections() 实现：它与 initControlPoints() 是同一套几何
+        //   逻辑，但把“逐点门控 / 单一真相 / 传播种子”写死在一处，避免两份实现再次漂移。
+        const int seed = assignReboundDirections(segment_ids[i].first,
+                                                 segment_ids[i].second,
+                                                 a_star_paths[i]);
+        if (seed < 0)
           RCLCPP_WARN(logger_,
-                      "[opt] event=rebound_direction_failed rid=%llu",
-                      static_cast<unsigned long long>(diag_rid_));
+                      "[opt] event=rebound_direction_failed rid=%llu seg=(%d,%d)",
+                      static_cast<unsigned long long>(diag_rid_),
+                      segment_ids[i].first, segment_ids[i].second);
         if (rebound_fallback_enable_)
           synthesizeReboundFromObstacle(segment_ids[i]);
       }
