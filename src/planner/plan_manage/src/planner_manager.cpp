@@ -895,9 +895,10 @@ namespace scan_planner
 
     // 【A1】z 安全校验与局部修复。控制点从 pos 内部取（见函数实现），
     //   因此无论 refine 是否改变了控制点，修复都作用在“刚刚被检查的那条曲线”上。
-    if (!validateAndRepairFinalZ(pos, ts))
+    const ReplanFailure repair_result = validateAndRepairFinalZ(pos, ts);
+    if (repair_result != ReplanFailure::NONE)
     {
-      last_failure_ = ReplanFailure::REFINE_UNSAFE;
+      last_failure_ = repair_result;
       continuous_failures_count_++;
       return false;
     }
@@ -960,25 +961,58 @@ namespace scan_planner
   //   关键：控制点每轮都从 pos.getControlPoint() 重新取，
   //         所以“检查的曲线”和“修改的把手”永远是同一条，
   //         不受 refine（ts/控制点都变了）或外层 ctrl_pts 的影响。
-  bool SCANPlannerManager::validateAndRepairFinalZ(UniformBspline &pos, double ts)
+  ReplanFailure SCANPlannerManager::validateAndRepairFinalZ(UniformBspline &pos, double ts)
   {
     if (!grid_map_)
-      return false;
+      return ReplanFailure::REFINE_UNSAFE;
     constexpr double kMaxZSlope = 0.70;   // ~35 deg
     constexpr double kZStepLimit = 0.20;  // 单个采样步长内的 z 跳变上限
     constexpr int kMaxRepair = 3;
+    constexpr int kMaxFreeZSteps = 40;    // “上下自由 z”候选的搜索格数
     const double dt = 0.05;
-    auto yawAt = [&](double t, double tm, double tmp) {
-      const Eigen::Vector3d p0 = pos.evaluateDeBoorT(std::max(tm, t - dt));
-      const Eigen::Vector3d p1 = pos.evaluateDeBoorT(std::min(tmp, t + dt));
+
+    // 曲线在 t 处的前进方向（占据查询需要朝向）。
+    auto yawOn = [&](UniformBspline &traj, double t, double tm, double tmp) {
+      const Eigen::Vector3d p0 = traj.evaluateDeBoorT(std::max(tm, t - dt));
+      const Eigen::Vector3d p1 = traj.evaluateDeBoorT(std::min(tmp, t + dt));
       return std::atan2(p1.y() - p0.y(), p1.x() - p0.x());
     };
+
+    // 在 bad_t 前后各 4 个 ts 的局部窗口内，计算“归一化违规度”：
+    //   ≤1 表示安全；occupancy 直接记 2.0（优先级最高）。
+    //   同时回填该窗口内的 max_step / max_slope，便于日志排查。
+    auto localScore = [&](UniformBspline &traj, double center_t, double &max_step,
+                          double &max_slope) {
+      double tm = 0.0, tmp = 0.0;
+      traj.getTimeSpan(tm, tmp);
+      const double lo = std::max(tm, center_t - 4.0 * ts);
+      const double hi = std::min(tmp, center_t + 4.0 * ts);
+      max_step = 0.0;
+      max_slope = 0.0;
+      bool occupied = false;
+      for (double t = lo + dt; t <= hi + 1e-9; t += dt)
+      {
+        const double tc = std::min(t, hi);
+        const Eigen::Vector3d p = traj.evaluateDeBoorT(tc);
+        const Eigen::Vector3d q = traj.evaluateDeBoorT(std::max(lo, tc - dt));
+        const double dz = std::abs(p.z() - q.z());
+        const double dxy = std::hypot(p.x() - q.x(), p.y() - q.y());
+        max_step = std::max(max_step, dz);
+        if (dxy > 0.05)
+          max_slope = std::max(max_slope, dz / dxy);
+        if (grid_map_->getInflateOccupancy(p, yawOn(traj, tc, tm, tmp)))
+          occupied = true;
+      }
+      return std::max({max_step / kZStepLimit, max_slope / kMaxZSlope,
+                       occupied ? 2.0 : 0.0});
+    };
+
     for (int attempt = 0; attempt <= kMaxRepair; ++attempt)
     {
       // 每轮都从“当前这条曲线”取控制点（A1 的核心）
       Eigen::MatrixXd repair_pts = pos.getControlPoint();
       if (repair_pts.cols() < 4)
-        return false;
+        return ReplanFailure::REFINE_UNSAFE;
       double tm = 0.0, tmp = 0.0;
       pos.getTimeSpan(tm, tmp);
       std::string reason;
@@ -996,12 +1030,13 @@ namespace scan_planner
         // 低速时 dxy 很小，dz/dxy 会被数值噪声放大；只在水平位移足够时检查坡度。
         if (dxy > 0.05 && dz / dxy > kMaxZSlope)
         { reason = "slope"; metric = dz / dxy; bad_t = t; bad_pos = p; break; }
-        if (grid_map_->getInflateOccupancy(p, yawAt(t, tm, tmp)))
+        if (grid_map_->getInflateOccupancy(p, yawOn(pos, t, tm, tmp)))
         { reason = "occupancy"; bad_t = t; bad_pos = p; break; }
         prev_z = p.z();
       }
       if (reason.empty())
-        return true;
+        return ReplanFailure::NONE;
+
       // 找“当前曲线”上最近的控制点
       double best_d = std::numeric_limits<double>::infinity();
       for (int j = 1; j + 1 < static_cast<int>(repair_pts.cols()); ++j)
@@ -1014,39 +1049,96 @@ namespace scan_planner
                   static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_t, metric,
                   bad_pos.x(), bad_pos.y(), bad_pos.z(), bad_cp, attempt);
       if (bad_cp < 0 || attempt == kMaxRepair)
-        return false;
-      if (reason == "continuity" || reason == "slope")
+        return ReplanFailure::Z_REPAIR_STUCK;
+
+      // ---- ④ 候选搜索：{j-1, j, j+1} × {邻居平均, min, max, 上下自由 z} ----
+      const int cols = static_cast<int>(repair_pts.cols());
+      const double yaw_bad = yawOn(pos, bad_t, tm, tmp);
+      struct Candidate { int idx; double z; const char *kind; };
+      std::vector<Candidate> candidates;
+      auto addCandidate = [&](int idx, double z, const char *kind) {
+        if (idx < 1 || idx + 1 >= cols)
+          return;
+        if (!std::isfinite(z) || std::abs(z - repair_pts(2, idx)) < 1e-6)
+          return;
+        for (const auto &c : candidates)
+          if (c.idx == idx && std::abs(c.z - z) < 1e-6)
+            return;
+        candidates.push_back(Candidate{idx, z, kind});
+      };
+      for (int d = -1; d <= 1; ++d)
       {
-        const double z_avg = 0.5 * (repair_pts(2, bad_cp - 1) + repair_pts(2, bad_cp + 1));
-        repair_pts(2, bad_cp) = z_avg;
-      }
-      else
-      {
-        const double old_z = repair_pts(2, bad_cp);
-        const double yaw = yawAt(bad_t, tm, tmp);
-        double target_z = old_z;
-        bool found = false;
-        for (int k = 1; k <= 40 && !found; ++k)
+        const int idx = bad_cp + d;
+        if (idx < 1 || idx + 1 >= cols)
+          continue;
+        const double z_left = repair_pts(2, idx - 1);
+        const double z_right = repair_pts(2, idx + 1);
+        addCandidate(idx, 0.5 * (z_left + z_right), "neighbor_avg");
+        addCandidate(idx, std::min(z_left, z_right), "neighbor_min");
+        addCandidate(idx, std::max(z_left, z_right), "neighbor_max");
+        for (double dir : {1.0, -1.0})
         {
-          for (double sgn : {1.0, -1.0})
+          for (int k = 1; k <= kMaxFreeZSteps; ++k)
           {
-            const Eigen::Vector3d cand = repair_pts.col(bad_cp) + Eigen::Vector3d(0, 0, sgn * k * grid_map_->getResolution());
-            if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
-            { target_z = cand.z(); found = true; break; }
+            const Eigen::Vector3d cand =
+                repair_pts.col(idx) + Eigen::Vector3d(0, 0, dir * k * grid_map_->getResolution());
+            if (grid_map_->getInflateOccupancy(cand, yaw_bad) == 0)
+            {
+              addCandidate(idx, cand.z(), dir > 0 ? "free_z_up" : "free_z_down");
+              break;
+            }
           }
         }
-        if (!found || std::abs(target_z - old_z) > 0.45)
-          return false;
-        repair_pts(2, bad_cp) = target_z;
       }
+
+      double base_step = 0.0, base_slope = 0.0;
+      const double base_score = localScore(pos, bad_t, base_step, base_slope);
+      int best_idx = -1;
+      double best_z = 0.0;
+      double best_score = base_score;
+      const char *best_kind = "none";
+      for (const auto &c : candidates)
+      {
+        Eigen::MatrixXd trial = repair_pts;
+        trial(2, c.idx) = c.z;
+        UniformBspline trial_traj(trial, 3, ts);
+        trial_traj.setLogger(node_->get_logger());
+        double step = 0.0, slope = 0.0;
+        const double score = localScore(trial_traj, bad_t, step, slope);
+        if (diag_verbose_)
+          RCLCPP_INFO(node_->get_logger(),
+                      "[z-final] rid=%llu event=candidate idx=%d z=%.3f kind=%s score=%.2f "
+                      "step=%.2f slope=%.2f base=%.2f",
+                      static_cast<unsigned long long>(diag_rid_), c.idx, c.z, c.kind, score,
+                      step, slope, base_score);
+        if (score < best_score - 1e-3)
+        {
+          best_score = score;
+          best_idx = c.idx;
+          best_z = c.z;
+          best_kind = c.kind;
+        }
+      }
+      if (best_idx < 0)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[z-final] rid=%llu event=repair_stuck reason=%s cp=%d base=%.2f cands=%zu attempt=%d",
+                    static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_cp,
+                    base_score, candidates.size(), attempt);
+        return ReplanFailure::Z_REPAIR_STUCK;
+      }
+      const double old_z = repair_pts(2, best_idx);
+      repair_pts(2, best_idx) = best_z;
       pos = UniformBspline(repair_pts, 3, ts);
       pos.setLogger(node_->get_logger());
       pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
       RCLCPP_WARN(node_->get_logger(),
-                  "[z-final] rid=%llu event=repair reason=%s cp=%d attempt=%d",
-                  static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_cp, attempt);
+                  "[z-final] rid=%llu event=repair reason=%s cp=%d old_z=%.3f new_z=%.3f "
+                  "delta=%.3f kind=%s base=%.2f now=%.2f attempt=%d",
+                  static_cast<unsigned long long>(diag_rid_), reason.c_str(), best_idx, old_z,
+                  best_z, best_z - old_z, best_kind, base_score, best_score, attempt);
     }
-    return false;
+    return ReplanFailure::Z_REPAIR_STUCK;
   }
 
   // 紧急停止：生成一条“所有控制点都在 stop_pos”的静止 B 样条，
