@@ -163,6 +163,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_emergency_stop_timeout.py TIMEOUT 30)
   add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
+  add_launch_test(test/test_controller_heading_freeze.py TIMEOUT 25)
 
 endif()
 
