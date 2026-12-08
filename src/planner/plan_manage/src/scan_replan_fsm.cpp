@@ -2160,8 +2160,10 @@ namespace scan_planner
     ++backup_count_;
 
     RCLCPP_WARN(node_->get_logger(),
-                "[fsm] event=backup_start rid=%llu reason=%s dist=%.2fm duration=%.1fs to=(%.2f,%.2f,%.2f)",
-                static_cast<unsigned long long>(replan_rid_), reason, used, escape_duration_,
+                "[fsm] event=backup_start rid=%llu reason=%s dist=%.2fm duration=%.2fs "
+                "requested=%.1fs to=(%.2f,%.2f,%.2f)",
+                static_cast<unsigned long long>(replan_rid_), reason, used,
+                planner_manager_->local_data_.duration_, escape_duration_,
                 escape_target_pt_(0), escape_target_pt_(1), escape_target_pt_(2));
     changeFSMExecState(EXEC_TRAJ, "STUCK_ESCAPE");
     return true;
