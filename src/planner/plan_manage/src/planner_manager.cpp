@@ -856,6 +856,10 @@ namespace scan_planner
       {
         pos = UniformBspline(optimal_control_points, 3, ts);
         pos.setLogger(node_->get_logger());
+        // 【A1】refine 已经把 ts 拉长；外层 ctrl_pts 必须同步成 refine 的控制点，
+        //   否则后续 z 修复会在“另一条曲线”的把手上下针。
+        //   （修复函数内部也会从 pos 取控制点，这里是双保险 + 保持外层变量有意义。）
+        ctrl_pts = optimal_control_points;
         // 【P21】细化后的起点必须仍然贴着规划起点，否则控制器会长期 t_proj=0
         const double head_err = (pos.evaluateDeBoorT(0.0).head<2>() - start_pt.head<2>()).norm();
         if (pp_.max_head_mismatch_ > 0.0 && head_err > pp_.max_head_mismatch_)
@@ -889,9 +893,19 @@ namespace scan_planner
     // 记录“细化”阶段耗时
     t_refine = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
+    // 【A1】z 安全校验与局部修复。控制点从 pos 内部取（见函数实现），
+    //   因此无论 refine 是否改变了控制点，修复都作用在“刚刚被检查的那条曲线”上。
+    if (!validateAndRepairFinalZ(pos, ts))
+    {
+      last_failure_ = ReplanFailure::REFINE_UNSAFE;
+      continuous_failures_count_++;
+      return false;
+    }
+    // 修复可能改了 z；把外层控制点同步成最终曲线，避免后续读者拿到旧值。
+    ctrl_pts = pos.getControlPoint();
+
     // 【P21】最终轨迹头部必须贴着规划起点。
-    //   P20 拉控制点后即使优化“成功”，曲线起点也可能已经偏出 0.4 m，
-    //   控制器会长期 t_proj=0，所以这里统一再检查一次。
+    //   放在所有修改（refine + z 修复）之后，避免“检查完又被改”。
     {
       const double head_err = (pos.evaluateDeBoorT(0.0).head<2>() - start_pt.head<2>()).norm();
       if (pp_.max_head_mismatch_ > 0.0 && head_err > pp_.max_head_mismatch_)
@@ -905,97 +919,6 @@ namespace scan_planner
       }
     }
 
-
-    // 【Commit 5】优化后 z 安全校验：连续性、坡度、三维膨胀占据。
-    //   只做局部 z 修正，绝不回退到线性 z。
-    auto validateAndRepairFinalZ = [&]() -> bool {
-      constexpr double kMaxZSlope = 0.70;   // ~35 deg
-      constexpr double kZStepLimit = 0.20;  // 单个采样步长内的 z 跳变上限
-      constexpr double kZRepairStep = 0.05;
-      constexpr int kMaxRepair = 3;
-      const double dt = 0.05;
-      auto yawAt = [&](double t, double tm, double tmp) {
-        const Eigen::Vector3d p0 = pos.evaluateDeBoorT(std::max(tm, t - dt));
-        const Eigen::Vector3d p1 = pos.evaluateDeBoorT(std::min(tmp, t + dt));
-        return std::atan2(p1.y() - p0.y(), p1.x() - p0.x());
-      };
-      for (int attempt = 0; attempt <= kMaxRepair; ++attempt)
-      {
-        double tm = 0.0, tmp = 0.0;
-        pos.getTimeSpan(tm, tmp);
-        std::string reason;
-        int bad_cp = -1;
-        double bad_t = 0.0, metric = 0.0;
-        Eigen::Vector3d bad_pos = Eigen::Vector3d::Zero();
-        double prev_z = pos.evaluateDeBoorT(tm).z();
-        for (double t = tm + dt; t <= tmp; t += dt)
-        {
-          const Eigen::Vector3d p = pos.evaluateDeBoorT(t);
-          const double dz = std::abs(p.z() - prev_z);
-          const double dxy = std::hypot(p.x() - pos.evaluateDeBoorT(std::max(tm, t - dt)).x(),
-                                        p.y() - pos.evaluateDeBoorT(std::max(tm, t - dt)).y());
-          if (dz > kZStepLimit) { reason = "continuity"; metric = dz; bad_t = t; bad_pos = p; break; }
-          // 低速时 dxy 很小，dz/dxy 会被数值噪声放大；只在水平位移足够时检查坡度。
-          if (dxy > 0.05 && dz / dxy > kMaxZSlope)
-          { reason = "slope"; metric = dz / dxy; bad_t = t; bad_pos = p; break; }
-          if (grid_map_->getInflateOccupancy(p, yawAt(t, tm, tmp)))
-          { reason = "occupancy"; bad_t = t; bad_pos = p; break; }
-          prev_z = p.z();
-        }
-        if (reason.empty())
-          return true;
-        // 找最近控制点
-        double best_d = std::numeric_limits<double>::infinity();
-        for (int j = 1; j + 1 < static_cast<int>(ctrl_pts.cols()); ++j)
-        {
-          const double d = (ctrl_pts.col(j) - bad_pos).squaredNorm();
-          if (d < best_d) { best_d = d; bad_cp = j; }
-        }
-        RCLCPP_WARN(node_->get_logger(),
-                    "[z-final] rid=%llu event=unsafe reason=%s t=%.2f metric=%.2f pos=(%.2f,%.2f,%.2f) cp=%d attempt=%d",
-                    static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_t, metric,
-                    bad_pos.x(), bad_pos.y(), bad_pos.z(), bad_cp, attempt);
-        if (bad_cp < 0 || attempt == kMaxRepair)
-          return false;
-        if (reason == "continuity" || reason == "slope")
-        {
-          const double z_avg = 0.5 * (ctrl_pts(2, bad_cp - 1) + ctrl_pts(2, bad_cp + 1));
-          ctrl_pts(2, bad_cp) = z_avg;
-        }
-        else
-        {
-          const double old_z = ctrl_pts(2, bad_cp);
-          const double yaw = yawAt(bad_t, tm, tmp);
-          double target_z = old_z;
-          bool found = false;
-          for (int k = 1; k <= 40 && !found; ++k)
-          {
-            for (double sgn : {1.0, -1.0})
-            {
-              const Eigen::Vector3d cand = ctrl_pts.col(bad_cp) + Eigen::Vector3d(0, 0, sgn * k * grid_map_->getResolution());
-              if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
-              { target_z = cand.z(); found = true; break; }
-            }
-          }
-          if (!found || std::abs(target_z - old_z) > 0.45)
-            return false;
-          ctrl_pts(2, bad_cp) = target_z;
-        }
-        pos = UniformBspline(ctrl_pts, 3, ts);
-        pos.setLogger(node_->get_logger());
-        pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-        RCLCPP_WARN(node_->get_logger(),
-                    "[z-final] rid=%llu event=repair reason=%s cp=%d attempt=%d",
-                    static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_cp, attempt);
-      }
-      return false;
-    };
-    if (!validateAndRepairFinalZ())
-    {
-      last_failure_ = ReplanFailure::REFINE_UNSAFE;
-      continuous_failures_count_++;
-      return false;
-    }
     if (!checkDynamicFeasibility(pos))
     {
       RCLCPP_WARN(node_->get_logger(), "[z-final] rid=%llu event=dynamic_infeasible_after_repair",
@@ -1029,6 +952,101 @@ namespace scan_planner
     continuous_failures_count_ = 0;
     // 返回成功
     return true;
+  }
+
+  // 【A1】最终轨迹的 z 安全校验与局部修复。
+  //   检查：z 连续性（单个采样步 >0.20 m）、坡度（|dz|/ds >0.70）、三维膨胀占据。
+  //   修复：只改“最近控制点”的 z（邻点平均 / 上下找净空），最多 3 次。
+  //   关键：控制点每轮都从 pos.getControlPoint() 重新取，
+  //         所以“检查的曲线”和“修改的把手”永远是同一条，
+  //         不受 refine（ts/控制点都变了）或外层 ctrl_pts 的影响。
+  bool SCANPlannerManager::validateAndRepairFinalZ(UniformBspline &pos, double ts)
+  {
+    if (!grid_map_)
+      return false;
+    constexpr double kMaxZSlope = 0.70;   // ~35 deg
+    constexpr double kZStepLimit = 0.20;  // 单个采样步长内的 z 跳变上限
+    constexpr int kMaxRepair = 3;
+    const double dt = 0.05;
+    auto yawAt = [&](double t, double tm, double tmp) {
+      const Eigen::Vector3d p0 = pos.evaluateDeBoorT(std::max(tm, t - dt));
+      const Eigen::Vector3d p1 = pos.evaluateDeBoorT(std::min(tmp, t + dt));
+      return std::atan2(p1.y() - p0.y(), p1.x() - p0.x());
+    };
+    for (int attempt = 0; attempt <= kMaxRepair; ++attempt)
+    {
+      // 每轮都从“当前这条曲线”取控制点（A1 的核心）
+      Eigen::MatrixXd repair_pts = pos.getControlPoint();
+      if (repair_pts.cols() < 4)
+        return false;
+      double tm = 0.0, tmp = 0.0;
+      pos.getTimeSpan(tm, tmp);
+      std::string reason;
+      int bad_cp = -1;
+      double bad_t = 0.0, metric = 0.0;
+      Eigen::Vector3d bad_pos = Eigen::Vector3d::Zero();
+      double prev_z = pos.evaluateDeBoorT(tm).z();
+      for (double t = tm + dt; t <= tmp; t += dt)
+      {
+        const Eigen::Vector3d p = pos.evaluateDeBoorT(t);
+        const double dz = std::abs(p.z() - prev_z);
+        const double dxy = std::hypot(p.x() - pos.evaluateDeBoorT(std::max(tm, t - dt)).x(),
+                                      p.y() - pos.evaluateDeBoorT(std::max(tm, t - dt)).y());
+        if (dz > kZStepLimit) { reason = "continuity"; metric = dz; bad_t = t; bad_pos = p; break; }
+        // 低速时 dxy 很小，dz/dxy 会被数值噪声放大；只在水平位移足够时检查坡度。
+        if (dxy > 0.05 && dz / dxy > kMaxZSlope)
+        { reason = "slope"; metric = dz / dxy; bad_t = t; bad_pos = p; break; }
+        if (grid_map_->getInflateOccupancy(p, yawAt(t, tm, tmp)))
+        { reason = "occupancy"; bad_t = t; bad_pos = p; break; }
+        prev_z = p.z();
+      }
+      if (reason.empty())
+        return true;
+      // 找“当前曲线”上最近的控制点
+      double best_d = std::numeric_limits<double>::infinity();
+      for (int j = 1; j + 1 < static_cast<int>(repair_pts.cols()); ++j)
+      {
+        const double d = (repair_pts.col(j) - bad_pos).squaredNorm();
+        if (d < best_d) { best_d = d; bad_cp = j; }
+      }
+      RCLCPP_WARN(node_->get_logger(),
+                  "[z-final] rid=%llu event=unsafe reason=%s t=%.2f metric=%.2f pos=(%.2f,%.2f,%.2f) cp=%d attempt=%d",
+                  static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_t, metric,
+                  bad_pos.x(), bad_pos.y(), bad_pos.z(), bad_cp, attempt);
+      if (bad_cp < 0 || attempt == kMaxRepair)
+        return false;
+      if (reason == "continuity" || reason == "slope")
+      {
+        const double z_avg = 0.5 * (repair_pts(2, bad_cp - 1) + repair_pts(2, bad_cp + 1));
+        repair_pts(2, bad_cp) = z_avg;
+      }
+      else
+      {
+        const double old_z = repair_pts(2, bad_cp);
+        const double yaw = yawAt(bad_t, tm, tmp);
+        double target_z = old_z;
+        bool found = false;
+        for (int k = 1; k <= 40 && !found; ++k)
+        {
+          for (double sgn : {1.0, -1.0})
+          {
+            const Eigen::Vector3d cand = repair_pts.col(bad_cp) + Eigen::Vector3d(0, 0, sgn * k * grid_map_->getResolution());
+            if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
+            { target_z = cand.z(); found = true; break; }
+          }
+        }
+        if (!found || std::abs(target_z - old_z) > 0.45)
+          return false;
+        repair_pts(2, bad_cp) = target_z;
+      }
+      pos = UniformBspline(repair_pts, 3, ts);
+      pos.setLogger(node_->get_logger());
+      pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+      RCLCPP_WARN(node_->get_logger(),
+                  "[z-final] rid=%llu event=repair reason=%s cp=%d attempt=%d",
+                  static_cast<unsigned long long>(diag_rid_), reason.c_str(), bad_cp, attempt);
+    }
+    return false;
   }
 
   // 紧急停止：生成一条“所有控制点都在 stop_pos”的静止 B 样条，
