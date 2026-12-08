@@ -5736,6 +5736,21 @@ namespace scan_planner
       publishSpeedLimit();
   }
 
+  // 原子地写入本轮局部目标。四个值必须同进同退：
+  //   local_target_pt_            本轮目标点
+  //   target_t                    本轮目标在全局轨迹上的时刻（调用方局部变量）
+  //   local_target_is_traj_end_   是否就是全局轨迹末端（到达判定豁免）
+  //   global_data_.last_progress_time_  初始引导的采样终点
+  // 根因 B 就是 target_t 改了、last_progress_time_ 没改；统一入口后不会再漏。
+  void SCANReplanFSM::setLocalTarget(const Eigen::Vector3d &point, double t,
+                                     bool is_traj_end, double &target_t)
+  {
+    local_target_pt_ = point;
+    target_t = t;
+    local_target_is_traj_end_ = is_traj_end;
+    planner_manager_->global_data_.last_progress_time_ = t;
+  }
+
   // 取“局部目标点”：沿全局轨迹往前走大约 planning_horizon_ 米，
   // 把那个点作为这一轮规划的局部目标（而不是一路直奔最终终点）。
   // 若该点正好在障碍里，就前后找一个能站人的点代替。
@@ -5827,8 +5842,8 @@ namespace scan_planner
         world_path, duration, t_proj, horizon, t_step, traj_end_pt);
     double target_t = forward_target.t;
     const bool target_found = forward_target.found;
-    local_target_pt_ = forward_target.point;
-    planner_manager_->global_data_.last_progress_time_ = target_found ? target_t : duration;
+    const double forward_t = target_found ? target_t : duration;
+    setLocalTarget(forward_target.point, forward_t, forward_t >= duration - 1e-3, target_t);
 
     // 小工具：查询某个点是否被障碍占据（查询时带上朝向）
     auto targetOccupancy = [&](const Eigen::Vector3d &pt) {
@@ -5861,8 +5876,8 @@ namespace scan_planner
           acceptableTarget, traj_end_pt, fallback_limits);
       if (fallback.found)
       {
-        local_target_pt_ = fallback.point;
-        target_t = fallback.t;
+        setLocalTarget(fallback.point, fallback.t,
+                       fallback.t >= duration - 1e-3, target_t);
         const double jump = (fallback.point - original_target).norm();
         const double dz = fallback.point.z() - original_target.z();
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
@@ -5888,9 +5903,21 @@ namespace scan_planner
       // 局部目标只影响“这一轮往哪走”，不改全局路径与最终终点。
     }
 
-    // 记录"本轮局部目标是否就是轨迹末端"：末端目标靠近机器人是合法到达，
-    // 不受最小距离约束（与 targetFarEnough 的 t>=duration 豁免保持同一口径）。
-    local_target_is_traj_end_ = (target_t >= duration - 1e-3);
+    // 根因 B 的一致性护栏：本轮局部目标、last_progress_time_ 和
+    // local_target_is_traj_end_ 必须由 setLocalTarget() 同步更新。
+    // 这里保留一次显式检查，防止未来新增分支再次出现“只改 target_t”的漏写。
+    {
+      const double progress_t = planner_manager_->global_data_.last_progress_time_;
+      if (std::abs(progress_t - target_t) > 1e-6)
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                             "[fsm] event=local_target_progress_mismatch rid=%llu "
+                             "target_t=%.3f progress_t=%.3f; correcting",
+                             static_cast<unsigned long long>(replan_rid_),
+                             target_t, progress_t);
+        planner_manager_->global_data_.last_progress_time_ = target_t;
+      }
+    }
 
     // ---- z 轴诊断（info 级可定位）----
     //   现场出现过"轨迹控制点升到 4 m 高空、而机身水平"的情况，但原日志只记 x/y，

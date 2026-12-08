@@ -610,6 +610,10 @@ namespace scan_planner
     void handleDegradeExternalWait();
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
+    // 原子地更新本轮局部目标：point / t / is_traj_end / last_progress_time_。
+    //   防止“改了 target_t 但忘了同步 last_progress_time_”再次出现（根因 B）。
+    void setLocalTarget(const Eigen::Vector3d &point, double t, bool is_traj_end,
+                        double &target_t);
 
     // ---------- 地形速度（平地/楼梯） ----------
     // 按 terrain_check_period_ 节流，从全局轨迹上采样机器人前方一段，
