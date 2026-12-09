@@ -349,6 +349,10 @@ namespace scan_planner
     // TF 跳变后，下一次 REPLAN 从实测里程计状态起算（一次性标志）。
     //   不再停车等待新 /global_path；失败走普通重试/脱困。
     bool tf_jump_replan_pending_{false};
+    // 安全监控请求：检测与规划分离，主循环统一消费。
+    bool safety_stop_requested_{false};
+    bool safety_replan_requested_{false};
+    ReplanFailure safety_stop_reason_{ReplanFailure::NONE};
     rclcpp::Time reference_tf_missing_since_{0, 0, RCL_ROS_TIME};
     std::vector<Eigen::Vector3d> active_waypoints_;
     int current_wp_{0};
