@@ -4,7 +4,7 @@
 // 【测什么】
 //   include/plan_manage/reference_frame_utils.h 里四个纯函数：
 //     referenceToWorld            TF 变换 → Eigen 等距变换
-//     referenceTransformJumped    参考系跳变检测（平移/偏航分别判）
+//     referenceTransformJumped    参考系跳变检测（水平/垂直/偏航分别判）
 //     referenceTransformFresh     TF 新鲜度
 //     referenceTfGraceExpired     缺失时长是否超过宽限
 //
@@ -18,11 +18,12 @@
 namespace
 {
 // 小工具：造一个只有平面平移 + 偏航的变换（绕 z 轴）
-geometry_msgs::msg::TransformStamped transform(double x, double y, double yaw)
+geometry_msgs::msg::TransformStamped transform(double x, double y, double yaw, double z = 0.0)
 {
   geometry_msgs::msg::TransformStamped result;
   result.transform.translation.x = x;
   result.transform.translation.y = y;
+  result.transform.translation.z = z;
   result.transform.rotation.z = std::sin(yaw / 2.0);
   result.transform.rotation.w = std::cos(yaw / 2.0);
   return result;
@@ -67,21 +68,39 @@ TEST(ReferenceFrameUtils, AlreadyWorldPointIsNotTransformedTwice)
   EXPECT_NEAR((already_world - point).norm(), 0.0, 1e-12);
 }
 
-// 跳变检测：阈值 0.2 米 / 5 度
-//   平移 0.19 米 → 不算跳变；0.21 米 → 算跳变；偏航 6 度 → 算跳变
-TEST(ReferenceFrameUtils, DetectsAccumulatedTfChanges)
+// 跳变检测：水平/垂直/偏航三个阈值分开。
+//   水平 0.29/0.31（阈值 0.3）、垂直 0.49/0.51（阈值 0.5）、偏航 4/6 度（阈值 5 度）。
+//   另外验证“水平 0.2 + 垂直 0.45”虽然三维距离 0.49，但两个分量都未超阈值 → 不算跳变。
+TEST(ReferenceFrameUtils, DetectsSeparateHorizontalVerticalAndYawChanges)
 {
   const auto base = scan_planner::referenceToWorld(transform(0.0, 0.0, 0.0));
   const Eigen::Vector3d robot_world(1.0, 0.0, 0.0);
+  const double yaw5 = 5.0 * M_PI / 180.0;
+
   EXPECT_FALSE(scan_planner::referenceTransformJumped(
-      base, scan_planner::referenceToWorld(transform(0.19, 0.0, 0.0)),
-      robot_world, 0.2, 5.0 * M_PI / 180.0));
+      base, scan_planner::referenceToWorld(transform(0.29, 0.0, 0.0)),
+      robot_world, 0.3, 0.5, yaw5));
   EXPECT_TRUE(scan_planner::referenceTransformJumped(
-      base, scan_planner::referenceToWorld(transform(0.21, 0.0, 0.0)),
-      robot_world, 0.2, 5.0 * M_PI / 180.0));
+      base, scan_planner::referenceToWorld(transform(0.31, 0.0, 0.0)),
+      robot_world, 0.3, 0.5, yaw5));
+
+  EXPECT_FALSE(scan_planner::referenceTransformJumped(
+      base, scan_planner::referenceToWorld(transform(0.0, 0.0, 0.0, 0.49)),
+      robot_world, 0.3, 0.5, yaw5));
+  EXPECT_TRUE(scan_planner::referenceTransformJumped(
+      base, scan_planner::referenceToWorld(transform(0.0, 0.0, 0.0, 0.51)),
+      robot_world, 0.3, 0.5, yaw5));
+
+  EXPECT_FALSE(scan_planner::referenceTransformJumped(
+      base, scan_planner::referenceToWorld(transform(0.2, 0.0, 0.0, 0.45)),
+      robot_world, 0.3, 0.5, yaw5));
+
+  EXPECT_FALSE(scan_planner::referenceTransformJumped(
+      base, scan_planner::referenceToWorld(transform(0.0, 0.0, 4.0 * M_PI / 180.0)),
+      Eigen::Vector3d::Zero(), 0.3, 0.5, yaw5));
   EXPECT_TRUE(scan_planner::referenceTransformJumped(
       base, scan_planner::referenceToWorld(transform(0.0, 0.0, 6.0 * M_PI / 180.0)),
-      Eigen::Vector3d::Zero(), 0.2, 5.0 * M_PI / 180.0));
+      Eigen::Vector3d::Zero(), 0.3, 0.5, yaw5));
 }
 
 // 新鲜度与宽限：0.3 秒内算新鲜；超时或时间戳在“未来”太多都算不可用；

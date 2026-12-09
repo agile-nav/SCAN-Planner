@@ -28,6 +28,13 @@ def test_max_replan_fail_count_default_is_valid():
     assert int(planner_params()["fsm.max_replan_fail_count"]) >= 1
 
 
+def test_tf_jump_thresholds_are_split_and_positive():
+    params = planner_params()
+    assert float(params["fsm.reference_tf_jump_horizontal"]) > 0.0
+    assert float(params["fsm.reference_tf_jump_vertical"]) > 0.0
+    assert float(params["fsm.reference_tf_jump_yaw_deg"]) > 0.0
+
+
 def test_global_replan_wait_timeout_default_is_positive():
     assert float(planner_params()["fsm.global_replan_wait_timeout"]) > 0.0
 

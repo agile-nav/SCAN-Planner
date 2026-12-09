@@ -74,8 +74,9 @@ scan_planner_node:
   ros__parameters:
     fsm.reference_tf_max_age: 0.3
     fsm.reference_tf_grace: 0.5
-    fsm.reference_tf_jump_translation: 0.2
-    fsm.reference_tf_jump_yaw_deg: 5.0
+    fsm.reference_tf_jump_horizontal: 0.5
+    fsm.reference_tf_jump_vertical: 1.0
+    fsm.reference_tf_jump_yaw_deg: 30.0
 ```
 
 TF 长时间缺失或参考系明显跳变时，规划器会安全停车并请求全局重规划。

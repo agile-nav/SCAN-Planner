@@ -42,20 +42,23 @@ inline Eigen::Isometry3d referenceToWorld(
   return result;
 }
 
-// 判断参考系是否相对上一次“跳变”了。
-// 平移：同一个机器人位置在两个参考系下的坐标之差（能抵消机器人自身运动的影响）；
-// 旋转：只取绕 z 轴的偏航角差（翻跟头式的旋转不算跳变）。
-// 超过任一阈值就算跳变。
+// 判断参考系是否相对上一次采样“跳变”了。
+// 水平/垂直/偏航三个阈值分开：horizontal 取 xy 距离，vertical 取 |dz|；
+// 平移用同一个机器人位置在两个参考系下的坐标之差（能抵消机器人自身运动的影响）。
+// yaw 只取绕 z 轴的偏航角差（翻跟头式的旋转不算跳变）；超过任一阈值就算跳变。
 inline bool referenceTransformJumped(const Eigen::Isometry3d &previous,
                                       const Eigen::Isometry3d &current,
                                       const Eigen::Vector3d &robot_world,
-                                      double max_translation, double max_yaw)
+                                      double max_horizontal, double max_vertical,
+                                      double max_yaw)
 {
-  const double translation =
-      (previous.inverse() * robot_world - current.inverse() * robot_world).norm();
+  const Eigen::Vector3d delta =
+      previous.inverse() * robot_world - current.inverse() * robot_world;
+  const double horizontal = delta.head<2>().norm();
+  const double vertical = std::abs(delta.z());
   const Eigen::Matrix3d relative = previous.linear().transpose() * current.linear();
   const double yaw = std::abs(std::atan2(relative(1, 0), relative(0, 0)));
-  return translation > max_translation || yaw > max_yaw;
+  return horizontal > max_horizontal || vertical > max_vertical || yaw > max_yaw;
 }
 
 // 把一个“参考系下的点”换到 world 系；already_world=true 时原样返回。

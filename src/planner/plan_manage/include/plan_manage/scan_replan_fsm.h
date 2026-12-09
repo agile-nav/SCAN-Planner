@@ -143,7 +143,10 @@ namespace scan_planner
     std::string self_inflation_frame_id_;
     std::string reference_frame_id_;
     double reference_tf_max_age_{0.3}, reference_tf_grace_{0.5};
-    double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
+    // TF 跳变阈值拆成水平(xy)/垂直(z)/偏航：楼梯 z 修正不应按水平阈值判。
+    double reference_tf_jump_horizontal_{0.5};
+    double reference_tf_jump_vertical_{1.0};
+    double reference_tf_jump_yaw_{30.0 * 3.14159265358979323846 / 180.0};
 
     // ---------- 地形速度（平地/楼梯两档） ----------
     // 算法与参数依据见 plan_manage/terrain_speed_governor.h：
@@ -332,6 +335,8 @@ namespace scan_planner
     bool local_target_is_traj_end_{false};
     Eigen::Vector3d reference_end_pt_{Eigen::Vector3d::Zero()};
     Eigen::Isometry3d planning_reference_to_world_{Eigen::Isometry3d::Identity()};
+    // 上一 tick 的 map→world 变换；用于“逐 tick”跳变检测。
+    //   规划成功时会刷新为本次规划用的 TF（最多相差一个规划耗时）。
     Eigen::Isometry3d last_reference_to_world_{Eigen::Isometry3d::Identity()};
     bool have_last_reference_transform_{false};
     bool reference_tf_stop_{false};
@@ -341,11 +346,9 @@ namespace scan_planner
     bool reference_tf_available_{false};
     // 进入 TF 急停的时刻（用于"坡道微漂导致永远停着"的兜底恢复）
     rclcpp::Time reference_tf_stop_since_{0, 0, RCL_ROS_TIME};
-    // TF 跳变后进入“等新路径”状态：先停车，不再用旧路径做 A*。
-    //   reference_tf_jump_failed_ = true 表示当前处于该等待态；
-    //   tf_jump_path_ready_ = true 表示新 /global_path 已到，等机器人停稳后恢复。
-    bool reference_tf_jump_failed_{false};
-    bool tf_jump_path_ready_{false};
+    // TF 跳变后，下一次 REPLAN 从实测里程计状态起算（一次性标志）。
+    //   不再停车等待新 /global_path；失败走普通重试/脱困。
+    bool tf_jump_replan_pending_{false};
     rclcpp::Time reference_tf_missing_since_{0, 0, RCL_ROS_TIME};
     std::vector<Eigen::Vector3d> active_waypoints_;
     int current_wp_{0};
