@@ -332,6 +332,8 @@ namespace scan_planner
     bool local_target_is_traj_end_{false};
     Eigen::Vector3d reference_end_pt_{Eigen::Vector3d::Zero()};
     Eigen::Isometry3d planning_reference_to_world_{Eigen::Isometry3d::Identity()};
+    // 上一 tick 的 map→world 变换；用于“逐 tick”跳变检测。
+    //   规划成功时会刷新为本次规划用的 TF（最多相差一个规划耗时）。
     Eigen::Isometry3d last_reference_to_world_{Eigen::Isometry3d::Identity()};
     bool have_last_reference_transform_{false};
     bool reference_tf_stop_{false};

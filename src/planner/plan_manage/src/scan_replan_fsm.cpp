@@ -5391,10 +5391,16 @@ namespace scan_planner
     {
       resetArrivalCandidate();
     }
-    // 执行轨迹期间，参考系若突然跳了一大步，旧轨迹的预测状态已不可信 → 重规划
-    if (exec_state_ == EXEC_TRAJ && have_last_reference_transform_ &&
+    // 执行轨迹期间，参考系若突然跳了一大步，旧轨迹的预测状态已不可信 → 重规划。
+    //   基准每 tick 刷新：比较“相邻 tick”，而不是“上次成功规划”；
+    //   否则几十秒的缓慢漂移会被累计成一次跳变。
+    const bool tf_jumped =
+        exec_state_ == EXEC_TRAJ && have_last_reference_transform_ &&
         referenceTransformJumped(last_reference_to_world_, current, odom_pos_,
-                                 reference_tf_jump_translation_, reference_tf_jump_yaw_))
+                                 reference_tf_jump_translation_, reference_tf_jump_yaw_);
+    // 用完就刷新：下一 tick 比的是这一 tick 的 TF。
+    last_reference_to_world_ = current;
+    if (tf_jumped)
     {
       // 参考系跳变：旧轨迹的预测状态已不可信。
       //   不再停车等待新 /global_path：从实测位姿重新规划一次，
