@@ -322,7 +322,7 @@ namespace scan_planner
     // [replan-geom] 节流(ms)；0=不节流
     diag_throttle_ms_ = load_parameter<int>(node_, "fsm.diag_throttle_ms", 200);
     diag_verbose_ = load_parameter<bool>(node_, "fsm.diag_verbose", false);
-    collision_skip_from_start_ = load_parameter<double>(node_, "fsm.collision_skip_from_start", 0.25);
+    collision_skip_from_start_ = load_parameter<double>(node_, "fsm.collision_skip_from_start", 0.0);
     diag_param_cb_ = node_->add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter> &params) {
           for (const auto &p : params)

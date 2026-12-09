@@ -28,6 +28,11 @@ def test_max_replan_fail_count_default_is_valid():
     assert int(planner_params()["fsm.max_replan_fail_count"]) >= 1
 
 
+def test_collision_skip_from_start_default_is_zero():
+    params = planner_params()
+    assert float(params["fsm.collision_skip_from_start"]) == 0.0
+
+
 def test_tf_jump_thresholds_are_split_and_positive():
     params = planner_params()
     assert float(params["fsm.reference_tf_jump_horizontal"]) > 0.0
