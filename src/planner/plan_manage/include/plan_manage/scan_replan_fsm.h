@@ -341,11 +341,9 @@ namespace scan_planner
     bool reference_tf_available_{false};
     // 进入 TF 急停的时刻（用于"坡道微漂导致永远停着"的兜底恢复）
     rclcpp::Time reference_tf_stop_since_{0, 0, RCL_ROS_TIME};
-    // TF 跳变后进入“等新路径”状态：先停车，不再用旧路径做 A*。
-    //   reference_tf_jump_failed_ = true 表示当前处于该等待态；
-    //   tf_jump_path_ready_ = true 表示新 /global_path 已到，等机器人停稳后恢复。
-    bool reference_tf_jump_failed_{false};
-    bool tf_jump_path_ready_{false};
+    // TF 跳变后，下一次 REPLAN 从实测里程计状态起算（一次性标志）。
+    //   不再停车等待新 /global_path；失败走普通重试/脱困。
+    bool tf_jump_replan_pending_{false};
     rclcpp::Time reference_tf_missing_since_{0, 0, RCL_ROS_TIME};
     std::vector<Eigen::Vector3d> active_waypoints_;
     int current_wp_{0};

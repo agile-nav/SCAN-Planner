@@ -1578,25 +1578,6 @@ namespace scan_planner
       if (status_new_goal)
         armPlannerStatus();
 
-      if (reference_tf_jump_failed_)
-      {
-        // 新路径到了：先只置“路径已就绪”，等机器人停稳后由
-        //   EMERGENCY_STOP 的 TF 分支恢复 GEN_NEW_TRAJ。
-        //   不能在还在滑行时直接切 GEN，否则又变成“边动边追新路径”。
-        tf_jump_path_ready_ = true;
-        RCLCPP_INFO(node_->get_logger(),
-                    "[fsm] event=tf_jump_new_path rid=%llu; waiting for robot to stop",
-                    static_cast<unsigned long long>(replan_rid_));
-        if (exec_state_ != EMERGENCY_STOP)
-        {
-          // 非急停状态下收到新路径（理论上不会由 TF 跳变进入）：
-          //   直接恢复，避免等待态泄漏。
-          reference_tf_jump_failed_ = false;
-          tf_jump_path_ready_ = false;
-          reference_tf_stop_ = false;
-          changeFSMExecState(GEN_NEW_TRAJ, "NEW_PATH");
-        }
-      }
       /*** FSM ***/
       // 【V5】新路径同样能唤醒 EMERGENCY_STOP，但**排除 TF 停机的急停**：
       //   此时参考 TF 还不可用，新路径也无法换算到 world 系，
@@ -4069,7 +4050,20 @@ namespace scan_planner
         break;
       notePlanAttempt();
       // 从当前轨迹出发重新规划。
-      bool success = planFromCurrentTraj();
+      //   TF 跳变后的第一次：从实测里程计状态起算，避免用已失效的轨迹预测。
+      bool success;
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && tf_jump_replan_pending_)
+      {
+        tf_jump_replan_pending_ = false;
+        start_pt_ = odom_pos_;
+        start_vel_ = odom_vel_;
+        start_acc_.setZero();
+        success = callReboundReplan(true, false);
+      }
+      else
+      {
+        success = planFromCurrentTraj();
+      }
       if (success)
       {
         // 成功 → 进入执行状态
@@ -4325,25 +4319,8 @@ namespace scan_planner
         const bool physically_stopped = odom_vel_.norm() < 0.1;
         const bool stopped = physically_stopped || tf_stop_timeout;
 
-        // TF 跳变后的恢复路径：先停车，等新 /global_path 到达，再恢复规划。
-        //   这里必须等“物理停稳”，不能用 tf_stop_timeout 的宽松 stopped，
-        //   否则会变成“还在滑行就追新路径”。
-        if (tf_ok && reference_tf_jump_failed_ && tf_jump_path_ready_ && physically_stopped)
-        {
-          reference_tf_stop_ = false;
-          reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-          reference_tf_jump_failed_ = false;
-          tf_jump_path_ready_ = false;
-          have_new_target_ = true;
-          resetPlanRetry();
-          RCLCPP_INFO(node_->get_logger(),
-                      "[fsm] event=tf_jump_recovered rid=%llu; new path ready and robot stopped",
-                      static_cast<unsigned long long>(replan_rid_));
-          changeFSMExecState(GEN_NEW_TRAJ, "TF_JUMP_NEW_PATH");
-          break;
-        }
-
-        if (tf_ok && !reference_tf_jump_failed_ && stopped)
+        // TF 恢复（含此前因 TF 缺失/超时进入的急停）：可用且停稳即恢复规划。
+        if (tf_ok && stopped)
         {
           reference_tf_stop_ = false;
           reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
@@ -4358,9 +4335,8 @@ namespace scan_planner
           //   按 EMERGENCY_EXIT 统一收尾（failed + 可选全局重规划），不让状态无限 running。
           RCLCPP_ERROR(node_->get_logger(),
                        "[fsm] event=emergency_timeout cause=tf_stop elapsed=%.1fs "
-                       "tf_ok=%d jump_failed=%d",
-                       emergency_elapsed, static_cast<int>(tf_ok),
-                       static_cast<int>(reference_tf_jump_failed_));
+                       "tf_ok=%d",
+                       emergency_elapsed, static_cast<int>(tf_ok));
           setStatusReason(ReplanFailure::EMERGENCY_EXIT);
           abandonMission("EMERGENCY_EXIT");
           return;
@@ -5305,8 +5281,7 @@ namespace scan_planner
   {
     const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
     reference_tf_stop_ = false;
-    reference_tf_jump_failed_ = false;
-    tf_jump_path_ready_ = false;
+    tf_jump_replan_pending_ = false;
     reference_tf_stop_since_ = zero;
     reference_tf_missing_since_ = zero;
     // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较。
@@ -5421,27 +5396,19 @@ namespace scan_planner
         referenceTransformJumped(last_reference_to_world_, current, odom_pos_,
                                  reference_tf_jump_translation_, reference_tf_jump_yaw_))
     {
-      // 参考系跳变：旧轨迹/旧路径的预测状态都已失效。
-      //   不再用旧路径硬重规划（实测会连续 A* 失败→TF_JUMP_FAIL）；
-      //   先原地停车，再向全局规划器请求一条以当前位姿为起点的新 /global_path。
+      // 参考系跳变：旧轨迹的预测状态已不可信。
+      //   不再停车等待新 /global_path：从实测位姿重新规划一次，
+      //   失败走普通重试/脱困，不进入 EMERGENCY_STOP 的等路径分支。
       resume_waypoints_.clear();
       // 到达候选锁存的是跳变前的目标，必须一起作废
       resetArrivalCandidate();
-      reference_tf_jump_failed_ = true;
-      tf_jump_path_ready_ = false;
-      reference_tf_stop_ = true;
-      if (reference_tf_stop_since_.nanoseconds() == 0)
-        reference_tf_stop_since_ = node_->now();
-      setStatusReason(ReplanFailure::EMERGENCY_TF_JUMP_FAIL);
-      callEmergencyStop(odom_pos_);
-      flag_escape_emergency_ = false;
+      // 若跳变发生在后撤过程中，新轨迹已取代后撤：
+      //   清掉 escape_active_，否则 EXEC_TRAJ 会把新轨迹当成后撤轨迹劫持。
+      escape_active_ = false;
+      escape_strategy_ = 0;
+      tf_jump_replan_pending_ = true;
       resetPlanRetry();
-      changeFSMExecState(EMERGENCY_STOP, "TF_JUMP_WAIT_PATH");
-      // 请求全局规划器从当前位姿重发路径；等待期间绝不再跑旧路径的 A*。
-      const bool requested = requestGlobalReplan("TF_JUMP_WAIT_PATH");
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=tf_jump_wait_path requested=%d; stopped and waiting for new /global_path",
-                  static_cast<int>(requested));
+      changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
     }
     return true;
   }
