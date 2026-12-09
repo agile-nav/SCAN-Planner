@@ -322,7 +322,7 @@ namespace scan_planner
     // [replan-geom] 节流(ms)；0=不节流
     diag_throttle_ms_ = load_parameter<int>(node_, "fsm.diag_throttle_ms", 200);
     diag_verbose_ = load_parameter<bool>(node_, "fsm.diag_verbose", false);
-    collision_skip_from_start_ = load_parameter<double>(node_, "fsm.collision_skip_from_start", 0.25);
+    collision_skip_from_start_ = load_parameter<double>(node_, "fsm.collision_skip_from_start", 0.0);
     diag_param_cb_ = node_->add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter> &params) {
           for (const auto &p : params)
@@ -3728,13 +3728,25 @@ namespace scan_planner
     //   之前由调用方（callEmergencyStop 失败路径）尽力发过一次。
     //   放在 updatePlannerStatus/monitorReferenceTransform 之后，保证状态仍持续上报。
     if (status_fatal_)
+    {
+      safety_stop_requested_ = false;
+      safety_replan_requested_ = false;
       return;
+    }
     // 外部停止（/mission/control = pause）：不重规划、不推进，直到 resume
     if (externally_stopped_)
+    {
+      safety_stop_requested_ = false;
+      safety_replan_requested_ = false;
       return;
+    }
     // 外部未使能（未按 START / 按了 B）：冻结，不重规划、不发布
     if (!motion_enabled_)
+    {
+      safety_stop_requested_ = false;
+      safety_replan_requested_ = false;
       return;
+    }
     // 【V14】监控结果不能用来"冻结整个 FSM"：monitorReferenceTransform() 自己会在
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
@@ -3757,6 +3769,49 @@ namespace scan_planner
                   exec_state_ == EXEC_TRAJ ? "EXEC_TRAJ" : "not_exec");
       abandonMission("GOAL_REACHED");
       return;
+    }
+
+    // 安全监控请求：50 ms 定时器里只检测、置标志，这里统一消费。
+    //   重规划优先：EXEC 先切 REPLAN 给一次规划机会；GEN/REPLAN 已经在规划，
+    //   只有进入急停窗口才停车；EMERGENCY 只清标志，不重规划。
+    if (safety_replan_requested_ || safety_stop_requested_)
+    {
+      if (exec_state_ == WAIT_TARGET || exec_state_ == INIT)
+      {
+        safety_replan_requested_ = false;
+        safety_stop_requested_ = false;
+      }
+      else
+      {
+        if (safety_replan_requested_)
+        {
+          safety_replan_requested_ = false;
+          if (exec_state_ == EXEC_TRAJ)
+          {
+            RCLCPP_WARN(node_->get_logger(),
+                        "[fsm] event=safety_replan_request state=EXEC");
+            changeFSMExecState(REPLAN_TRAJ, "SAFETY");
+            return;
+          }
+        }
+        if (safety_stop_requested_)
+        {
+          safety_stop_requested_ = false;
+          if (exec_state_ != EMERGENCY_STOP)
+          {
+            RCLCPP_WARN(node_->get_logger(),
+                        "[fsm] event=safety_stop_request state=%d",
+                        static_cast<int>(exec_state_));
+            setStatusReason(safety_stop_reason_);
+            if (safety_stop_reason_ == ReplanFailure::EMERGENCY_TF_MISSING_COLLISION)
+              reference_tf_stop_ = true;
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
+            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+            return;
+          }
+        }
+      }
     }
 
     // 【方案 A】等待全局重规划：任务保持 running + problem，不推进 FSM。
@@ -4709,7 +4764,7 @@ namespace scan_planner
   // checkCollisionCallback()：每 50 毫秒被调用一次，负责“安全检查”。
   // 做法：沿着当前局部轨迹往前走，每隔 0.01 秒取一个点，问地图“这里能站人吗”。
   //   只检查轨迹的前 2/3（因为后段本来就会重规划）。
-  //   发现会撞：先尝试重规划；不行且撞上时间很近 → 紧急停止。
+  //   发现会撞：只置“重规划/急停”请求，不在这里调用规划器；由主循环统一消费。
   // ==========================================================================
   void SCANReplanFSM::checkCollisionCallback()
   {
@@ -4730,17 +4785,9 @@ namespace scan_planner
     // 参考 TF 已判定异常并急停过 → 不再做碰撞检查
     if (reference_tf_stop_)
       return;
-    // 正在等待/急停、轨迹还没开始、或正在执行脱困后撤 → 不需要检查
-    // 【V7】后撤轨迹是沿来路的直线，指向机器人刚走过的地方，形状上极易被判成"撞"。
-    //   若不跳过，安全回调会 planFromCurrentTraj() 覆盖后撤轨迹，并让 escape_active_
-    //   残留为 true → 新轨迹在 EXEC_TRAJ 里被当成后撤轨迹整段劫持。
-    if (exec_state_ == WAIT_TARGET || exec_state_ == EMERGENCY_STOP ||
-        escape_active_ || info->start_time_.seconds() < 1e-5)
-      return;
-    // 【V7】只有真正"在执行"的轨迹才需要安全监控：
-    //   GEN_NEW_TRAJ / REPLAN_TRAJ 期间 local_data_ 里还是上一条旧轨迹，
-    //   拿它做检查会绕过主循环的失败计数与 CLOSE_TO_GOAL 消费逻辑。
-    if (exec_state_ != EXEC_TRAJ)
+    // 只要还有一条已发布轨迹，就继续监控；WAIT_TARGET（无轨迹）除外。
+    //   后撤/急停只在“已进入急停窗口”时请求停车，不触发重规划。
+    if (exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
 
     /* ---------- check trajectory ---------- */
@@ -4792,45 +4839,35 @@ namespace scan_planner
                              self_rear(0), self_rear(1), self_rear(2),
                              hit_front(0), hit_front(1), hit_front(2),
                              hit_rear(0), hit_rear(1), hit_rear(2));
-        // 参考 TF 缺失期间又检测到碰撞 → 直接急停（此时无法确认参考路径是否仍安全）
+        // 参考 TF 缺失期间又检测到碰撞 → 请求急停（此时无法确认参考路径是否仍安全）
         if (navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
             reference_tf_missing_since_.nanoseconds() != 0)
         {
-          reference_tf_stop_ = true;
-          callEmergencyStop(odom_pos_);
-          flag_escape_emergency_ = false;
-          setStatusReason(ReplanFailure::EMERGENCY_TF_MISSING_COLLISION);
-          changeFSMExecState(EMERGENCY_STOP, "TF_MISSING_COLLISION");
+          safety_stop_requested_ = true;
+          safety_stop_reason_ = ReplanFailure::EMERGENCY_TF_MISSING_COLLISION;
           return;
         }
-        // 撞了！先尝试“从当前轨迹出发重新规划”（也许还来得及绕开）
-        if (planFromCurrentTraj()) // Make a chance
+        // 后撤轨迹：只允许急停，不允许重规划（避免覆盖后撤）
+        const double ttc = t - t_cur;
+        if (escape_active_)
         {
-          // 重规划成功 → 清失败计数（否则残留的计数会让状态一直报 error），回到执行状态
-          replan_fail_count_ = 0;
-          changeFSMExecState(EXEC_TRAJ, "SAFETY");
+          if (ttc < emergency_time_)
+          {
+            safety_stop_requested_ = true;
+            safety_stop_reason_ = ReplanFailure::EMERGENCY_SAFETY;
+          }
           return;
         }
-        else
+        // 重规划优先：先置重规划请求；GEN/REPLAN 中已有规划在跑，不重复触发。
+        safety_replan_requested_ = true;
+        // 只有“已经在规划/已急停”且进入急停窗口时，才同时请求停车。
+        // EXEC 由主循环转 REPLAN 再尝试一次规划；失败后下一拍再急停。
+        if (exec_state_ != EXEC_TRAJ && ttc < emergency_time_)
         {
-          // 重规划失败，而且离碰撞时刻很近 → 只能紧急停止
-          if (t - t_cur < emergency_time_) // 0.8s of emergency time
-          {
-            // 打警告：多少秒后就要撞上了
-            RCLCPP_WARN(node_->get_logger(), "Obstacle discovered; emergency stop in %.3fs", t - t_cur);
-            setStatusReason(ReplanFailure::EMERGENCY_SAFETY);
-            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
-          }
-          // 还比较远 → 只是要求重新规划
-          else
-          {
-            //ROS_WARN("current traj in collision, replan.");
-            changeFSMExecState(REPLAN_TRAJ, "SAFETY");
-          }
-          // 无论哪种情况，本轮检查到此结束
-          return;
+          safety_stop_requested_ = true;
+          safety_stop_reason_ = ReplanFailure::EMERGENCY_SAFETY;
         }
-        break;
+        return;
       }
     }
   }
@@ -5042,6 +5079,9 @@ namespace scan_planner
     // 【P19b】记录这条轨迹的墙钟提交时刻，供 segment_done 的墙钟门槛使用。
     if (plan_success)
     {
+      // 新轨迹已经生成：清掉旧轨迹上的安全请求，避免刚避完又因旧请求急停。
+      safety_stop_requested_ = false;
+      safety_replan_requested_ = false;
       exec_progress_time_ = node_->now();
       // 与 updateExecutionProgress 使用同一把尺子：局部目标距离
       const Eigen::Vector3d goal0 = (local_target_pt_.head<2>().squaredNorm() > 1e-6)
@@ -5293,6 +5333,9 @@ namespace scan_planner
     const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
     reference_tf_stop_ = false;
     tf_jump_replan_pending_ = false;
+    safety_stop_requested_ = false;
+    safety_replan_requested_ = false;
+    safety_stop_reason_ = ReplanFailure::NONE;
     reference_tf_stop_since_ = zero;
     reference_tf_missing_since_ = zero;
     // 跳变检测的基准也失效：恢复后重建的轨迹不该再和 pause 前的基准比较。
