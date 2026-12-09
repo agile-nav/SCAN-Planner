@@ -143,7 +143,10 @@ namespace scan_planner
     std::string self_inflation_frame_id_;
     std::string reference_frame_id_;
     double reference_tf_max_age_{0.3}, reference_tf_grace_{0.5};
-    double reference_tf_jump_translation_{0.2}, reference_tf_jump_yaw_{5.0 * 3.14159265358979323846 / 180.0};
+    // TF 跳变阈值拆成水平(xy)/垂直(z)/偏航：楼梯 z 修正不应按水平阈值判。
+    double reference_tf_jump_horizontal_{0.5};
+    double reference_tf_jump_vertical_{1.0};
+    double reference_tf_jump_yaw_{30.0 * 3.14159265358979323846 / 180.0};
 
     // ---------- 地形速度（平地/楼梯两档） ----------
     // 算法与参数依据见 plan_manage/terrain_speed_governor.h：

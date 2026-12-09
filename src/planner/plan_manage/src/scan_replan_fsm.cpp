@@ -209,10 +209,21 @@ namespace scan_planner
                   "[fsm] event=gated reason=motion_disabled hint=\"waiting for /motion_enabled=true (remote START/B)\"");
     reference_tf_max_age_ = load_parameter<double>(node_, "fsm.reference_tf_max_age", 0.3);
     reference_tf_grace_ = load_parameter<double>(node_, "fsm.reference_tf_grace", 0.5);
-    reference_tf_jump_translation_ = load_parameter<double>(node_, "fsm.reference_tf_jump_translation", 0.2);
-    reference_tf_jump_yaw_ = load_parameter<double>(node_, "fsm.reference_tf_jump_yaw_deg", 5.0) * M_PI / 180.0;
+    // 跳变阈值拆成水平/垂直/偏航；旧参数仅作兼容回退。
+    const double legacy_jump =
+        load_parameter<double>(node_, "fsm.reference_tf_jump_translation", -1.0);
+    reference_tf_jump_horizontal_ =
+        load_parameter<double>(node_, "fsm.reference_tf_jump_horizontal", -1.0);
+    reference_tf_jump_vertical_ =
+        load_parameter<double>(node_, "fsm.reference_tf_jump_vertical", -1.0);
+    reference_tf_jump_yaw_ = load_parameter<double>(node_, "fsm.reference_tf_jump_yaw_deg", 30.0) * M_PI / 180.0;
+    if (reference_tf_jump_horizontal_ <= 0.0)
+      reference_tf_jump_horizontal_ = legacy_jump > 0.0 ? legacy_jump : 0.5;
+    if (reference_tf_jump_vertical_ <= 0.0)
+      reference_tf_jump_vertical_ = legacy_jump > 0.0 ? legacy_jump : 1.0;
     if (reference_tf_max_age_ <= 0.0 || reference_tf_grace_ <= 0.0 ||
-        reference_tf_jump_translation_ <= 0.0 || reference_tf_jump_yaw_ <= 0.0)
+        reference_tf_jump_horizontal_ <= 0.0 || reference_tf_jump_vertical_ <= 0.0 ||
+        reference_tf_jump_yaw_ <= 0.0)
       throw std::runtime_error("reference TF limits must be positive");
 
     // ---------- 地形速度（平地/楼梯两档） ----------
@@ -5397,7 +5408,8 @@ namespace scan_planner
     const bool tf_jumped =
         exec_state_ == EXEC_TRAJ && have_last_reference_transform_ &&
         referenceTransformJumped(last_reference_to_world_, current, odom_pos_,
-                                 reference_tf_jump_translation_, reference_tf_jump_yaw_);
+                                 reference_tf_jump_horizontal_, reference_tf_jump_vertical_,
+                                 reference_tf_jump_yaw_);
     // 用完就刷新：下一 tick 比的是这一 tick 的 TF。
     last_reference_to_world_ = current;
     if (tf_jumped)

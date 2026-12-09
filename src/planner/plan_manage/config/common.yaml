@@ -176,10 +176,12 @@ scan_planner_node:
     fsm.reference_tf_max_age: 0.3
     # 宽限时间(秒)：TF 连续拿不到超过这么久，就急停
     fsm.reference_tf_grace: 0.5
-    # 判定"参考系跳变"的平移阈值(米)
-    fsm.reference_tf_jump_translation: 0.2
+    # 判定"参考系跳变"的水平阈值(米，xy)
+    fsm.reference_tf_jump_horizontal: 0.5
+    # 判定"参考系跳变"的垂直阈值(米，z)
+    fsm.reference_tf_jump_vertical: 1.0
     # 判定"参考系跳变"的偏航阈值(度)
-    fsm.reference_tf_jump_yaw_deg: 5.0
+    fsm.reference_tf_jump_yaw_deg: 30.0
 
     # ==========================================================================
     # 地形速度（平地/楼梯两档）
