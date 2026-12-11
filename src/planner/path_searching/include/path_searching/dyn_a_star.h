@@ -141,6 +141,9 @@ private:
 	uint64_t diag_rid_{0};
 	int diag_seg_{-1};
 	bool diag_verbose_{false};
+	// 【2.5D】true = 8 邻域 XY + 起终点线性插值 z；失败时 wrapper 回退 3D。
+	bool search_2d_{false};
+	ASTAR_RET runSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
 	rclcpp::Logger logger_{rclcpp::get_logger("path_searching")};
 	const double tie_breaker_ = 1.0 + 1.0 / 10000;
 
@@ -179,6 +182,8 @@ public:
 // 【核心】开始搜索。step_size 是格子边长（这里直接用地图像素分辨率），
 // start_pt / end_pt 是世界坐标里的起点和终点。
 	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
+	// 【2.5D】true = 先跑 8 邻域 XY + 线性参考高度；失败再回退 3D。
+	void setSearch2D(bool enable) { search_2d_ = enable; }
 
 	void setDiagContext(uint64_t rid, int seg, bool verbose) { diag_rid_ = rid; diag_seg_ = seg; diag_verbose_ = verbose; }
 	void setLogger(const rclcpp::Logger &logger) { logger_ = logger; }
