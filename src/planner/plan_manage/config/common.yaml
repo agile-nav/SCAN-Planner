@@ -347,9 +347,9 @@ scan_planner_node:
     # 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向（false = 旧行为）
     optimization.rebound_fallback_enable: false
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）
-    # 【快速验证】关闭最终 z/整条轨迹占据复核与 A* 二分；方向改用 A* 最近点覆盖
+    # 【快速验证】关闭最终 z 校验；保留 A* 二分，最近点方向覆盖无交点控制点
     optimization.final_z_check_enable: false
-    optimization.astar_bisection_enable: false
+    optimization.astar_bisection_enable: true
     optimization.astar_nearest_direction_enable: true
     # 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
     #   后撤/全局重规划/目标降级/严格验收全部关闭

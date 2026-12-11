@@ -2097,6 +2097,9 @@ namespace scan_planner
 
   bool SCANReplanFSM::startBackupEscape(const char *reason)
   {
+    // 反应模式明确禁止任何后撤路径（包括航点模式/其他调用方）
+    if (reactive_mode_)
+      return false;
     // 进入脱困流程：清除重试退避，脱困结束后立即尝试正常规划
     resetPlanRetry();
     if (escape_active_ || escape_strategy_ >= 3)
