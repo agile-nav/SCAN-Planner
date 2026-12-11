@@ -104,6 +104,8 @@ namespace scan_planner
     bool astar_bisection_enable_{true};
     // 【快速验证】A* 最近点方向覆盖：没有交点的碰撞控制点用 A* 路径最近点补方向
     bool astar_nearest_direction_enable_{true};
+    // 【2.5D】优先 8 邻域 XY + 参考高度；失败自动回退 3D
+    bool astar_2d_enable_{true};
     Eigen::MatrixXd BsplineOptimizeTraj(const Eigen::MatrixXd &points, const double &ts,
                                         const int &cost_function, int max_num_id, int max_time_id);
 

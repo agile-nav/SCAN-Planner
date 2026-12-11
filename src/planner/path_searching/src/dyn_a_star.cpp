@@ -358,6 +358,21 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
 // ==========================================================================
 ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d end_pt)
 {
+    // 【2.5D】先跑 8 邻域 XY + 线性参考高度；失败再回退 3D。
+    if (!search_2d_)
+        return runSearch(step_size, start_pt, end_pt);
+    ASTAR_RET ret = runSearch(step_size, start_pt, end_pt);
+    if (ret == ASTAR_RET::SUCCESS)
+        return ret;
+    search_2d_ = false;
+    ret = runSearch(step_size, start_pt, end_pt);
+    search_2d_ = true;
+    return ret;
+}
+
+ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d end_pt)
+{
+    const bool two_d = search_2d_;
     // 记下开始时间（用于后面的超时判断）
     const auto time_1 = std::chrono::steady_clock::now();
     // 轮次 +1：用来区分本次和上次搜索，避免每次都清空所有节点
@@ -401,9 +416,29 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     constexpr double kZStepWeight = 0.5;    // 每走一格 z 的额外代价
     constexpr double kSlopeWeight = 0.5;    // 坡度平方惩罚
     const int z_band_cells = std::max(1, static_cast<int>(std::ceil(kZBand / step_size_)));
-    const int z_min_idx = std::max(1, std::min(start_idx(2), end_idx(2)) - z_band_cells);
-    const int z_max_idx = std::min(POOL_SIZE_(2) - 2,
-                                   std::max(start_idx(2), end_idx(2)) + z_band_cells);
+    int z_min_idx = 1;
+    int z_max_idx = POOL_SIZE_(2) - 2;
+    if (!two_d)
+    {
+      z_min_idx = std::max(1, std::min(start_idx(2), end_idx(2)) - z_band_cells);
+      z_max_idx = std::min(POOL_SIZE_(2) - 2,
+                           std::max(start_idx(2), end_idx(2)) + z_band_cells);
+    }
+
+    // 【2.5D】参考平面：z 沿起终点连线线性插值。
+    //   XY 只走 8 邻域，z 由该平面决定，不再做 z 方向扩展。
+    const Eigen::Vector3d plane_start = Index2Coord(start_idx);
+    const Eigen::Vector3d plane_end = Index2Coord(end_idx);
+    const Eigen::Vector2d plane_s_xy = plane_start.head<2>();
+    const Eigen::Vector2d plane_d_xy = plane_end.head<2>() - plane_s_xy;
+    const double plane_len2 = plane_d_xy.squaredNorm();
+    auto planeZ = [&](const Eigen::Vector2d &q) -> double {
+      if (plane_len2 < 1e-9)
+        return plane_start(2);
+      double r = (q - plane_s_xy).dot(plane_d_xy) / plane_len2;
+      r = std::max(0.0, std::min(1.0, r));
+      return plane_start(2) + r * (plane_end(2) - plane_start(2));
+    };
 
     // if ( start_pt(0) > -1 && start_pt(0) < 0 )
     //     cout << "start_pt=" << start_pt.transpose() << " end_pt=" << end_pt.transpose() << endl;
@@ -533,18 +568,32 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 // 跳过“原地不动”的情况
                 if (dx == 0 && dy == 0 && dz == 0)
                     continue;
+                // 【2.5D】只扩展 XY 8 邻域，z 由参考平面给出
+                if (two_d && (dx < -1 || dx > 1 || dy < -1 || dy > 1 || dz != 0))
+                    continue;
                 const double horizontal_ds = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
                 if (horizontal_ds < 1e-9)
                     continue;
                 // 坡度约束：|dz|*step / (horizontal_ds*step) <= tan(max_pitch)
-                if (std::abs(dz) / horizontal_ds > kMaxPitchTan)
+                if (!two_d && std::abs(dz) / horizontal_ds > kMaxPitchTan)
                     continue;
 
                 Vector3i neighborIdx;
                 neighborIdx(0) = (current->index)(0) + dx;
                 neighborIdx(1) = (current->index)(1) + dy;
                 neighborIdx(2) = (current->index)(2) + dz;
-                if (neighborIdx(2) < z_min_idx || neighborIdx(2) > z_max_idx)
+                if (two_d)
+                {
+                  const Eigen::Vector3d nb_xy = Index2Coord(
+                      Eigen::Vector3i((current->index)(0) + dx,
+                                      (current->index)(1) + dy,
+                                      (current->index)(2)));
+                  const double z_ref = planeZ(nb_xy.head<2>());
+                  int nz = static_cast<int>(std::floor(
+                      (z_ref - center_(2)) * inv_step_size_ + 0.5)) + CENTER_IDX_(2);
+                  neighborIdx(2) = std::max(1, std::min(POOL_SIZE_(2) - 2, nz));
+                }
+                if (!two_d && (neighborIdx(2) < z_min_idx || neighborIdx(2) > z_max_idx))
                     continue;
 
                 // 越界检查（四周各留一圈，避免数组越界）
@@ -623,10 +672,12 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 neighborPtr->rounds = rounds_;
 
                 // 三维欧氏距离 + z 变化惩罚 + 坡度平方惩罚
+                //  2.5D 时 dz 取“参考平面 z”与当前格的实际差，而不是循环变量 dz。
+                const int dz_actual = two_d ? (neighborIdx(2) - (current->index)(2)) : dz;
                 const double static_cost =
-                    std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz)) +
-                    kZStepWeight * std::abs(dz) +
-                    kSlopeWeight * (static_cast<double>(dz * dz) /
+                    std::sqrt(static_cast<double>(dx * dx + dy * dy + dz_actual * dz_actual)) +
+                    kZStepWeight * std::abs(dz_actual) +
+                    kSlopeWeight * (static_cast<double>(dz_actual * dz_actual) /
                                     static_cast<double>(dx * dx + dy * dy));
                 // 试探性总代价 = 当前已走代价 + 这一步的代价
                 tentative_gScore = current->gScore + static_cost;

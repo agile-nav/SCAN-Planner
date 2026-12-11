@@ -26,8 +26,8 @@ scan_planner_node:
   ros__parameters:
     # 目标来源由 launch 参数 navi_mode:=1|2|3 决定，不写进机型档案
     # 规划视野(米)：局部与全局各用一个值（实机 A2 实测取值）
-    fsm.planning_horizon: 5.0
-    manager.planning_horizon: 5.0
+    fsm.planning_horizon: 2.5
+    manager.planning_horizon: 2.5
     # 速度上限(米/秒)
     # A* 搜索池边长(格)：覆盖 = ±边长×分辨率/2，以每段碰撞区间的中点为中心
     # 100 => ±2.5 m（约 48 MB）；160 => ±4.0 m（约 200 MB）

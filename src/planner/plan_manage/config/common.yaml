@@ -50,7 +50,7 @@ scan_planner_node:
     # 必须 <= 滑动地图半宽 - 圆柱半径（默认 10 m 图 → 半宽 5 m）；
     # 7.5 m 会落到局部地图外，前视点被 getInflateOccupancy 当成障碍。
     # getLocalTarget 里还会按 local_update_range 再夹一次，这里是配置层的默认。
-    fsm.planning_horizon: 4.5
+    fsm.planning_horizon: 2.5
     # 局部目标落在障碍里时的 fallback 搜索限制（A2/A3/A4）。
     #   max_distance: 从原局部目标沿全局路径允许搜索的 3D 弧长(m)；
     #                 0 表示关闭 fallback（直接报 no_free_target）。
@@ -314,7 +314,7 @@ scan_planner_node:
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。
-    manager.planning_horizon: 4.5
+    manager.planning_horizon: 2.5
     # A* 搜索池：XY 边长(格) + Z 深度(格)，池子以每段中点为中心
     #   160×0.05=8 m（XY ±4.0 m）；100×0.05=5 m（Z ±2.5 m）；约 123 MB
     manager.a_star_pool_size: 160
@@ -347,10 +347,11 @@ scan_planner_node:
     # 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向（false = 旧行为）
     optimization.rebound_fallback_enable: false
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）
-    # 【快速验证】关闭最终 z/整条轨迹占据复核与 A* 二分；方向改用 A* 最近点覆盖
+    # 【快速验证】关闭最终 z 校验；保留 A* 二分，最近点方向覆盖无交点控制点
     optimization.final_z_check_enable: false
-    optimization.astar_bisection_enable: false
+    optimization.astar_bisection_enable: true
     optimization.astar_nearest_direction_enable: true
+    optimization.astar_2d_enable: true
     # 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
     #   后撤/全局重规划/目标降级/严格验收全部关闭
     fsm.reactive_mode: true
