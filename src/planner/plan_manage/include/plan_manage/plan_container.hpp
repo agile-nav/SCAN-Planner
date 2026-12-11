@@ -250,6 +250,8 @@ namespace scan_planner
     double max_head_mismatch_{0.30};
     // 最终 z 修复最多迭代几轮（每轮修一个控制点或一段斜坡；默认 5）
     int z_repair_max_rounds_{5};
+    // 【快速验证】关闭最终 z/整条轨迹占据复核（local_planner 没有这道闸门）
+    bool final_z_check_enable_{true};
 
     /* processing time */
     // 下面是各阶段的耗时统计（仅用于调试/性能观察，不影响规划结果）

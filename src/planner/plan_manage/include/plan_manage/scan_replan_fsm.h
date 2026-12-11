@@ -207,6 +207,11 @@ namespace scan_planner
     double traj_clock_max_lead_{0.3};
     // 重规划重试节流：同一状态下连续重试的最小间隔与退避上限(秒)；enable=false 则每拍都试
     bool replan_retry_enable_{true};
+    // 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
+    //   关闭后撤/全局重规划/目标降级/严格验收。默认 false，配置开启。
+    bool reactive_mode_{false};
+    // 防止安全回调与主循环重入同一轮规划
+    bool reactive_plan_guard_{false};
     double replan_retry_min_{0.2}, replan_retry_max_{1.0};
     // 脱困后撤的全局次数上限：即使每次都能挪动一点，也不允许无限「重试→后撤→重试」。
     // 有真实进展 / 新目标时清零。

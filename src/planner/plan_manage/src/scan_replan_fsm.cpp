@@ -317,6 +317,13 @@ namespace scan_planner
     replan_retry_max_ = load_parameter<double>(node_, "fsm.replan_retry_max", 1.0);
     if (replan_retry_min_ < 0.0 || replan_retry_max_ < replan_retry_min_)
       throw std::runtime_error("fsm.replan_retry_min/max must be non-negative and min <= max");
+    // 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
+    //   关闭后撤/全局重规划/目标降级/严格验收。
+    reactive_mode_ = load_parameter<bool>(node_, "fsm.reactive_mode", false);
+    if (reactive_mode_)
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] reactive_mode=1: immediate in-callback replan, no backoff, "
+                  "backup/global-replan/degrade disabled");
     // 起点脱困：起点落在膨胀层里时，沿"起点→局部目标"方向最多前推的距离 [m]
     start_escape_max_offset_ = load_parameter<double>(node_, "fsm.start_escape_max_offset", 1.0);
     // [replan-geom] 节流(ms)；0=不节流
@@ -1296,7 +1303,8 @@ namespace scan_planner
     const Eigen::Vector3d final_prev = global_data.global_traj_.evaluate(duration * (sample_num - 1) / sample_num);
 
     // 先在目标四周搜（tryDegradeTarget 内部判定是否需要）
-    if (tryDegradeTarget(final_pt))
+    // 【快速验证】反应模式关闭目标降级，保持原有配置值不变。
+    if (!reactive_mode_ && tryDegradeTarget(final_pt))
       return true;
 
     // 四周搜不到 → 沿轨迹往回退，找最后一个能站的点
@@ -3299,6 +3307,9 @@ namespace scan_planner
   //   具体算法在 plan_manage/replan_retry.h（有独立单测）。
   bool SCANReplanFSM::planAttemptAllowed()
   {
+    // 反应模式：每次主循环都允许尝试，不做退避
+    if (reactive_mode_)
+      return true;
     if (!replan_retry_enable_)
       return true;
     if (last_plan_attempt_.nanoseconds() == 0)
@@ -3378,6 +3389,7 @@ namespace scan_planner
     //   向全局规划器发 /goal_3d，等它回一条到同一目标的 /global_path。
     //   等待期间状态是 running + problem，超时/请求失败才进入下面的 failed 收尾。
     const bool wait_for_global =
+        !reactive_mode_ &&
         (std::string(reason) == "STUCK_GIVEUP" ||
          std::string(reason) == "CONSECUTIVE_FAIL_LIMIT") &&
         navi_mode_ == NAVI_MODE::REFERENCE_PATH && status_have_goal_;
@@ -3500,7 +3512,8 @@ namespace scan_planner
       //   机器人当前位置重规划一条到原目标的路径，避免无限停在 WAIT_TARGET。
       //   正常完成不请求；RESUME/RESUME_FAILED 走的是另一条路径，不会到这里。
       //   方案 A 的 path 已经在上面的等待分支尝试过，避免重复请求。
-      if (!global_replan_attempted)
+      // 【快速验证】反应模式关闭全局重规划请求。
+      if (!reactive_mode_ && !global_replan_attempted)
         requestGlobalReplan(reason);
     }
 
@@ -4271,6 +4284,13 @@ namespace scan_planner
         exec_best_tproj_ = 0.0;
         exec_no_progress_ = false;
 
+        // 【快速验证】反应模式不做卡住重试/后撤/放弃：本段结束就直接重新规划。
+        if (reactive_mode_ && !isWaypointSequenceMode())
+        {
+          changeFSMExecState(GEN_NEW_TRAJ, "REACTIVE_RETRY");
+          return;
+        }
+
         // 航点模式下"撞障碍/被卡住"不是到达：必须先重试/脱困，
         // 绝不能在卡住时推进航点下标（否则会静默跳过航点）。
         //   （到达不再走这些分支：已由主循环统一收口）
@@ -4550,6 +4570,9 @@ namespace scan_planner
     //     · **不**按"规划成功"清零 —— notePlanResult(true) 里明确跳过它，
     //       否则"规划出短轨迹 → 走一点 → 再失败"的循环会让计数永远攒不起来，
     //       这个兜底就永远不会触发。因此它能识别出上述死局。
+    // 【快速验证】反应模式不做"连续失败放弃/后撤"，只保留资源异常收尾。
+    if (reactive_mode_)
+      return;
     if (max_consecutive_plan_fail_ > 0 &&
         consecutive_plan_fails_ >= max_consecutive_plan_fail_ && have_target_)
     {
@@ -4849,6 +4872,35 @@ namespace scan_planner
         }
         // 后撤轨迹：只允许急停，不允许重规划（避免覆盖后撤）
         const double ttc = t - t_cur;
+        // 【快速验证 / local_planner 式】检测到碰撞立即在回调内尝试规划一次：
+        //   成功 -> 直接 EXEC；失败且 ttc<emergency -> 立即发停车样条进急停；
+        //   失败但还远 -> 进 REPLAN，由 10ms 主循环无退避地重试。
+        if (reactive_mode_ && !reactive_plan_guard_ &&
+            exec_state_ != EMERGENCY_STOP)
+        {
+          reactive_plan_guard_ = true;
+          const bool ok = planFromCurrentTraj();
+          reactive_plan_guard_ = false;
+          safety_replan_requested_ = false;
+          if (ok)
+          {
+            safety_stop_requested_ = false;
+            changeFSMExecState(EXEC_TRAJ, "SAFETY");
+            return;
+          }
+          if (ttc < emergency_time_)
+          {
+            RCLCPP_WARN(node_->get_logger(),
+                        "[fsm] reactive: immediate replan failed, emergency stop ahead=%.3fs",
+                        ttc);
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
+            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+            return;
+          }
+          changeFSMExecState(REPLAN_TRAJ, "SAFETY");
+          return;
+        }
         if (escape_active_)
         {
           if (ttc < emergency_time_)
@@ -5017,7 +5069,7 @@ namespace scan_planner
     };
     // 目标不可达时换成附近能站的点（必须在 getLocalTarget 之前：
     //   目标被围死时前视点往往也被围，getLocalTarget 会先失败返回）
-    if (!mission_goal_degraded_ && goal_degrade_radius_ > 0.0 &&
+    if (!reactive_mode_ && !mission_goal_degraded_ && goal_degrade_radius_ > 0.0 &&
         tryDegradeTarget(end_pt_) && mission_goal_degraded_)
     {
       // mode3 的终点由 monitorReferenceTransform 每 tick 从 reference_end_pt_ 重算，
