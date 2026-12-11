@@ -128,6 +128,7 @@ namespace scan_planner
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
     pp_.z_repair_max_rounds_ = get_int("optimization.z_repair_max_rounds", 5);
+    pp_.final_z_check_enable_ = get_bool("optimization.final_z_check_enable", true);
     if (pp_.z_repair_max_rounds_ < 1 || pp_.z_repair_max_rounds_ > 20)
     {
       const int clamped = std::clamp(pp_.z_repair_max_rounds_, 1, 20);
@@ -899,7 +900,9 @@ namespace scan_planner
 
     // 【A1】z 安全校验与局部修复。控制点从 pos 内部取（见函数实现），
     //   因此无论 refine 是否改变了控制点，修复都作用在“刚刚被检查的那条曲线”上。
-    const ReplanFailure repair_result = validateAndRepairFinalZ(pos, ts);
+    ReplanFailure repair_result = ReplanFailure::NONE;
+    if (pp_.final_z_check_enable_)
+      repair_result = validateAndRepairFinalZ(pos, ts);
     if (repair_result != ReplanFailure::NONE)
     {
       last_failure_ = repair_result;

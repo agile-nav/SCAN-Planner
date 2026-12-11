@@ -132,9 +132,9 @@ scan_planner_node:
     # 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     fsm.traj_clock_max_lead: 0.3
     # 重规划重试节流：连续失败后按 min×2^n 退避，封顶 max（秒）；enable=false 每拍都试
-    fsm.replan_retry_enable: true
-    fsm.replan_retry_min: 0.2
-    fsm.replan_retry_max: 1.0
+    fsm.replan_retry_enable: false
+    fsm.replan_retry_min: 0.0
+    fsm.replan_retry_max: 0.0
     # 脱困后撤的累计次数上限：防止「重试→后撤→重试」无限循环（0=不限制）
     fsm.max_escape_total: 6
     # 目标不可达（被障碍占据 / 被围在气泡里）时的降级搜索半径(米)：
@@ -338,15 +338,22 @@ scan_planner_node:
     optimization.acc_tolerance: 1.2
     # 时间重分配上限：超速/超加速度时最多把轨迹拉长多少倍；
     # 超过就判不可执行并重规划，避免“拉长后永远追不上”
-    optimization.max_time_stretch: 2.0
+    optimization.max_time_stretch: 0.0
     # 细化后轨迹起点与规划起点的最大允许偏差(m)
-    optimization.max_head_mismatch: 0.30
+    optimization.max_head_mismatch: 0.0
     # 最终 z 修复最多迭代几轮（每轮修一个控制点或一段斜坡；默认 5）。
     #   5 轮可覆盖 Δz≈0.6m/0.2m 的台阶；调到 8 可覆盖到 0.7m。
     optimization.z_repair_max_rounds: 5
     # 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向（false = 旧行为）
-    optimization.rebound_fallback_enable: true
+    optimization.rebound_fallback_enable: false
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）
+    # 【快速验证】关闭最终 z/整条轨迹占据复核与 A* 二分；方向改用 A* 最近点覆盖
+    optimization.final_z_check_enable: false
+    optimization.astar_bisection_enable: false
+    optimization.astar_nearest_direction_enable: true
+    # 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
+    #   后撤/全局重规划/目标降级/严格验收全部关闭
+    fsm.reactive_mode: true
     optimization.order: 3
     # 失败调试：仅当 rebound 优化失败时，采样初始/最终曲线与碰撞点，
     # 发布 /planning/failure_debug（MarkerArray），不参与规划决策。
