@@ -386,6 +386,17 @@ namespace scan_planner
     const double min_step = pp_.guide_min_step_;
     const double max_step = pp_.guide_max_step_;
     const double base_step = std::clamp(std::max(min_step, pp_.ctrl_pt_dist), min_step, max_step);
+    // 【local_planner 式 0.5 m 起点混合】
+    //   机器人横向偏出全局路径时，初始路径第一段不要直接斜切回全局线；
+    //   在离起点 0.5 m 内用二次衰减把偏移平滑吸回去，首点仍强制为 start。
+    const Eigen::Vector3d raw_start =
+        to_world(global_data_.global_traj_.evaluate(t_start));
+    const Eigen::Vector3d start_offset = start - raw_start;
+    auto blend_start = [&](const Eigen::Vector3d &p) {
+      const double d = (p - start).head<2>().norm();
+      const double blend = std::max(0.0, 1.0 - d / 0.5);
+      return p + blend * blend * start_offset;
+    };
     auto collect_with_step = [&](double step, std::vector<Eigen::Vector3d> &out) {
       out.clear();
       out.push_back(start);
@@ -398,11 +409,11 @@ namespace scan_planner
         prev_pt = cur_pt;
         if (accumulated >= step)
         {
-          out.push_back(cur_pt);
+          out.push_back(blend_start(cur_pt));
           accumulated = 0.0;
         }
       }
-      out.push_back(to_world(global_data_.global_traj_.evaluate(t_target)));
+      out.push_back(blend_start(to_world(global_data_.global_traj_.evaluate(t_target))));
     };
 
     collect_with_step(base_step, points);
