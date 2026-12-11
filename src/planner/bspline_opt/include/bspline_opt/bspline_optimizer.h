@@ -100,6 +100,10 @@ namespace scan_planner
     void setParam(rclcpp::Node *node);
     // 【P15】A* 失败时是否用障碍法线兜底（false = 旧行为：这一段没有推出方向）
     bool rebound_fallback_enable_{true};
+    // 【快速验证】A* 失败是否二分重试（false = 每段只跑一次 A*，失败直接失败）
+    bool astar_bisection_enable_{true};
+    // 【快速验证】A* 最近点方向覆盖：没有交点的碰撞控制点用 A* 路径最近点补方向
+    bool astar_nearest_direction_enable_{true};
     Eigen::MatrixXd BsplineOptimizeTraj(const Eigen::MatrixXd &points, const double &ts,
                                         const int &cost_function, int max_num_id, int max_time_id);
 

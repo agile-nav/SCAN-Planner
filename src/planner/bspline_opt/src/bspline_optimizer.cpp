@@ -52,6 +52,13 @@ namespace scan_planner
     if (!node->has_parameter("optimization.rebound_fallback_enable"))
       node->declare_parameter<bool>("optimization.rebound_fallback_enable", true);
     rebound_fallback_enable_ = node->get_parameter("optimization.rebound_fallback_enable").as_bool();
+    // 【快速验证】A* 失败是否二分重试 / 是否用 A* 最近点补方向
+    if (!node->has_parameter("optimization.astar_bisection_enable"))
+      node->declare_parameter<bool>("optimization.astar_bisection_enable", true);
+    astar_bisection_enable_ = node->get_parameter("optimization.astar_bisection_enable").as_bool();
+    if (!node->has_parameter("optimization.astar_nearest_direction_enable"))
+      node->declare_parameter<bool>("optimization.astar_nearest_direction_enable", true);
+    astar_nearest_direction_enable_ = node->get_parameter("optimization.astar_nearest_direction_enable").as_bool();
   }
 
 // 运行时速度/加速度限制：由地形速度调节器通过 SCANPlannerManager 注入。
@@ -1108,6 +1115,47 @@ namespace scan_planner
         }
     }
 
+    // 【快速验证】只用 A* 引导：不再使用障碍法线/垂直兜底。
+    //   对仍然没有方向的碰撞控制点，用 A* 折线上最近点作为推出方向；
+    //   2 点碰撞段（两端空闲、碰撞在中间）对两端都补方向。
+    if (astar_nearest_direction_enable_)
+    {
+      for (int j = first; j <= second; ++j)
+      {
+        if (j < 0 || j >= static_cast<int>(cps_.points.cols()))
+          continue;
+        if (!cps_.direction[j].empty())
+          continue;
+        const double yaw_j = estimateControlPointYaw(cps_.points, j);
+        const bool occupied =
+            grid_map_->getInflateOccupancy(cps_.points.col(j), yaw_j) != 0;
+        const bool two_point = (second - first == 1);
+        if (!occupied && !(two_point && seed < 0))
+          continue;
+        Eigen::Vector3d nearest = astar_path.front();
+        double best_sq = (nearest - cps_.points.col(j)).squaredNorm();
+        for (const auto &p : astar_path)
+        {
+          const double d2 = (p - cps_.points.col(j)).squaredNorm();
+          if (d2 < best_sq)
+          {
+            best_sq = d2;
+            nearest = p;
+          }
+        }
+        const Eigen::Vector3d v = nearest - cps_.points.col(j);
+        if (!(v.norm() > 1e-5))
+          continue;
+        cps_.base_point[j].push_back(cps_.points.col(j));
+        cps_.direction[j].push_back(v.normalized());
+        cps_.flag_temp[j] = true;
+        ++directed;
+        if (seed < 0)
+          seed = j;
+        logPoint(j, false, true, std::sqrt(best_sq), "astar_nearest");
+      }
+    }
+
     // 段级汇总：默认每段一行，用于离线统计“方向从哪来、交点有多长”。
     RCLCPP_INFO(logger_,
                 "[opt] event=rebound_directions rid=%llu seg=(%d,%d) points=%d directed=%d "
@@ -1253,6 +1301,12 @@ namespace scan_planner
             path = a_star_->getPath();
           const bool got_path = (ret == ASTAR_RET::SUCCESS && path.size() >= 2);
 
+          // 【快速验证】关掉二分重试：每段只跑一次 A*，失败立即失败。
+          if (!got_path && !astar_bisection_enable_)
+          {
+            force_stop_type_ = STOP_FOR_ERROR;
+            return false;
+          }
           if (!got_path && seg.second - seg.first >= 2) // 还够长 → 二分重试
           {
             const int mid = (seg.first + seg.second) / 2;

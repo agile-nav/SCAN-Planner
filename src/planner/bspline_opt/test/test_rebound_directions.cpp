@@ -61,7 +61,7 @@ struct Fixture
 };
 
 // 一张只用于碰撞查询的地图：默认全“未知”（膨胀层为 0，查询返回“可通行”）。
-Fixture makeFixture(const std::string &name)
+Fixture makeFixture(const std::string &name, bool astar_nearest_direction = true)
 {
   auto node = std::make_shared<rclcpp::Node>(name);
 
@@ -125,6 +125,7 @@ Fixture makeFixture(const std::string &name)
   setd("optimization.max_acc", 1.5);
   seti("optimization.order", 3);
   setb("optimization.rebound_fallback_enable", true);
+  setb("optimization.astar_nearest_direction_enable", astar_nearest_direction);
 
   auto map = std::make_shared<GridMap>();
   map->initMap(node.get());
@@ -299,7 +300,7 @@ TEST(ReboundDirections, SinglePointSegmentUsesCornerCase)
 // ⑤ 同上，但交点恰好落在中点（偏移 <= 1cm）：corner case 必须拒绝，不能给出方向
 TEST(ReboundDirections, SinglePointSegmentRejectsTinyOffset)
 {
-  auto fx = makeFixture("rebound_dir_single_degenerate");
+  auto fx = makeFixture("rebound_dir_single_degenerate", false);
   Eigen::MatrixXd pts = straightLine(10, 0.0, 0.30, 1.0);
   scan_planner::BsplineOptimizerTestAccess::prepare(*fx.opt, pts);
 
