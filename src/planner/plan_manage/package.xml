@@ -35,8 +35,6 @@
   <depend>scan_planner_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
-  <!-- 标准轨迹消息：planning/bspline_trajectory 使用 MultiDOFJointTrajectory -->
-  <depend>trajectory_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_geometry_msgs</depend>
   <depend>tf2_ros</depend>

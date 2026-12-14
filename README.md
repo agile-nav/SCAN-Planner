@@ -127,7 +127,7 @@ common.yaml → config/robots/<机型>.yaml → 命令行/launch 覆盖
 
 当前档案：`a2.yaml`、`go2.yaml`、`go2w.yaml`。新增机型：复制 `_template.yaml.example` 为 `<机型>.yaml`，填写 `scan_planner_node`、`closed_loop_controller`、`robot_topics`。
 
-自定义消息：`scan_planner_msgs/msg/Bspline`、`scan_planner_msgs/msg/DataDisp`。核心输出话题：`planning/bspline`、`planning/bspline_trajectory`（标准 `trajectory_msgs/MultiDOFJointTrajectory`，采样 p/v/a）、`planning/data_display`、`planning/speed_limit`、`local_path`、`/local_planner/status`、`/local_planner/diagnostics`。
+自定义消息：`scan_planner_msgs/msg/Bspline`、`scan_planner_msgs/msg/DataDisp`。核心输出话题：`planning/bspline`、`planning/data_display`、`planning/speed_limit`、`local_path`、`/local_planner/status`、`/local_planner/diagnostics`。
 
 ### 地图可视化点云降采样
 

@@ -49,7 +49,6 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
-#include <trajectory_msgs/msg/multi_dof_joint_trajectory.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <vector>
@@ -534,9 +533,6 @@ namespace scan_planner
     // 异常终止后向全局规划器重发目标点（/goal_3d）
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_request_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
-    // 标准格式的同一轨迹（trajectory_msgs/MultiDOFJointTrajectory，采样 p/v/a）
-    rclcpp::Publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>::SharedPtr
-        bspline_trajectory_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr local_path_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
     // 地形限速：控制器/运动学仿真订阅，保证执行层与规划层用同一个上限
@@ -668,9 +664,6 @@ namespace scan_planner
     // 发布倾斜双圆柱 / 姿态轴线 / 角度文字（仅观测，不参与控制）
     void publishBodyPoseVisualization();
     void publishLocalPath(const UniformBspline &trajectory);
-    // 把当前局部轨迹按标准 trajectory_msgs/MultiDOFJointTrajectory 发布
-    //   （按时间采样位置/速度/加速度，供标准工具/其它前端直接解析）
-    void publishBsplineTrajectory(const UniformBspline &trajectory);
     double getOdomYaw() const;
     // 重规划起点若落在膨胀层里，沿"起点→局部目标"方向前推到最近的自由格
     bool pushStartPtOutOfInflation();
