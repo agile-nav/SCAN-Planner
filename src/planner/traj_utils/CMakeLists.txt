@@ -18,7 +18,7 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
-add_library(traj_utils src/planning_visualization.cpp src/polynomial_traj.cpp)
+add_library(traj_utils src/planning_visualization.cpp src/polynomial_traj.cpp src/spline_traj.cpp)
 target_include_directories(traj_utils PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -30,6 +30,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_polynomial_traj test/test_polynomial_traj.cpp)
   if(TARGET test_polynomial_traj)
     target_link_libraries(test_polynomial_traj traj_utils Eigen3::Eigen)
+  endif()
+
+  # 插值型三次样条：过点、速度连续、首尾斜坡、退化输入、几何
+  ament_add_gtest(test_spline_traj test/test_spline_traj.cpp)
+  if(TARGET test_spline_traj)
+    target_link_libraries(test_spline_traj traj_utils Eigen3::Eigen)
   endif()
 endif()
 
