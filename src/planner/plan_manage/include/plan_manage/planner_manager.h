@@ -110,6 +110,9 @@ namespace scan_planner
 
   private:
     rclcpp::Node *node_{nullptr};
+    // 对全局参考点列做预算内保形重采样（见 reference_path_utils.h）。
+    //   source 只用于日志；max_points==0 或点数已在预算内时原样返回。
+    bool resampleGlobalPath(std::vector<Eigen::Vector3d> &points, const char *source);
     /* main planning algorithms & modules */
     // 可视化对象：负责在 RViz 里把轨迹、目标点画出来
     PlanningVisualization::Ptr visualization_;

@@ -29,6 +29,7 @@
 #include <thread>
 #include <plan_manage/goal_degrade_utils.h>
 #include <plan_manage/guide_sampling_utils.h>
+#include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 
 namespace scan_planner
@@ -124,6 +125,28 @@ namespace scan_planner
     };
     pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
     pp_.local_poly_fallback_ = get_bool("fsm.local_poly_fallback", true);
+    // 全局参考路径点数预算：防止 mode3 稠密长路径在 minSnapTraj 里阻塞分钟级。
+    //   0 = 关闭（保持旧行为）；>=20 生效。具体算法见 reference_path_utils.h。
+    pp_.global_path_max_points_ = get_int("fsm.global_path_max_points", 80);
+    pp_.global_path_min_segments_ = get_int("fsm.global_path_min_segments", 40);
+    pp_.global_path_simplify_deviation_ =
+        get_double("fsm.global_path_simplify_deviation", 0.25);
+    if (pp_.global_path_max_points_ != 0 && pp_.global_path_max_points_ < 20)
+      throw std::runtime_error(
+          "fsm.global_path_max_points must be 0 (disabled) or >= 20");
+    if (pp_.global_path_min_segments_ < 9)
+      throw std::runtime_error("fsm.global_path_min_segments must be >= 9");
+    if (pp_.global_path_max_points_ > 0)
+      pp_.global_path_min_segments_ =
+          std::min(pp_.global_path_min_segments_, pp_.global_path_max_points_ - 1);
+    if (!std::isfinite(pp_.global_path_simplify_deviation_) ||
+        pp_.global_path_simplify_deviation_ <= 0.0)
+      throw std::runtime_error(
+          "fsm.global_path_simplify_deviation must be positive and finite");
+    RCLCPP_INFO(node->get_logger(),
+                "[GlobalTraj] event=config max_points=%d min_segments=%d deviation=%.2fm",
+                pp_.global_path_max_points_, pp_.global_path_min_segments_,
+                pp_.global_path_simplify_deviation_);
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
@@ -1362,11 +1385,47 @@ namespace scan_planner
     return true;
   }
 
+  // 对全局参考点列做预算内保形重采样。
+  //   在长段插点之后、minSnapTraj 之前调用；短路径/关闭时原样返回。
+  bool SCANPlannerManager::resampleGlobalPath(std::vector<Eigen::Vector3d> &points,
+                                              const char *source)
+  {
+    if (pp_.global_path_max_points_ <= 0 ||
+        points.size() <= static_cast<std::size_t>(pp_.global_path_max_points_))
+      return true;
+
+    const std::size_t raw = points.size();
+    std::vector<Eigen::Vector3d> simplified;
+    double used_tolerance = 0.0;
+    if (!resampleGlobalReferenceWaypoints(
+            points,
+            static_cast<std::size_t>(pp_.global_path_max_points_),
+            static_cast<std::size_t>(pp_.global_path_min_segments_),
+            pp_.global_path_simplify_deviation_,
+            simplified, &used_tolerance))
+    {
+      RCLCPP_ERROR(node_->get_logger(),
+                   "[GlobalTraj] event=path_resample_failed source=%s raw=%zu",
+                   source, raw);
+      return false;
+    }
+
+    points.swap(simplified);
+    RCLCPP_INFO(node_->get_logger(),
+                "[GlobalTraj] event=path_resampled source=%s raw=%zu kept=%zu "
+                "segments=%zu tol=%.2fm max_points=%d min_segments=%d",
+                source, raw, points.size(),
+                points.size() >= 2 ? points.size() - 1 : 0, used_tolerance,
+                pp_.global_path_max_points_, pp_.global_path_min_segments_);
+    return true;
+  }
+
   // 用一串航点生成全局参考轨迹：
   // 太长的段会先加密打点，再按“距离/最大速度”估算各段耗时，最后用 min-snap 多项式连接。
   bool SCANPlannerManager::planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                                   const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
   {
+    const auto build_t0 = std::chrono::steady_clock::now();
     global_reference_from_external_ = false;
 
     // generate global reference trajectory
@@ -1421,6 +1480,8 @@ namespace scan_planner
 
     // 最后补上终点
     inter_points.push_back(points.back());
+    if (!resampleGlobalPath(inter_points, "waypoints"))
+      return false;
 
     // for ( int i=0; i<inter_points.size(); i++ )
     // {
@@ -1470,6 +1531,19 @@ namespace scan_planner
 
     global_data_.setGlobalTraj(gl_traj, time_now);
 
+    const double build_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - build_t0).count();
+    if (build_ms > 50.0)
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[GlobalTraj] event=global_build_slow source=waypoints "
+                           "points=%d segments=%d build_ms=%.1f",
+                           pt_num, pt_num - 1, build_ms);
+    else
+      RCLCPP_DEBUG(node_->get_logger(),
+                   "[GlobalTraj] event=global_build source=waypoints points=%d "
+                   "segments=%d build_ms=%.1f",
+                   pt_num, pt_num - 1, build_ms);
+
     return true;
   }
 
@@ -1477,6 +1551,7 @@ namespace scan_planner
   bool SCANPlannerManager::planGlobalTraj(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                                          const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
   {
+    const auto build_t0 = std::chrono::steady_clock::now();
     global_reference_from_external_ = false;
 
     // generate global reference trajectory
@@ -1510,6 +1585,8 @@ namespace scan_planner
     }
 
     inter_points.push_back(points.back());
+    if (!resampleGlobalPath(inter_points, "goal"))
+      return false;
 
     // write position matrix
     // 下面与 planGlobalTrajWaypoints 完全一样：写矩阵 → 估时间 → 生成多项式
@@ -1547,6 +1624,19 @@ namespace scan_planner
     }
 
     global_data_.setGlobalTraj(gl_traj, time_now);
+
+    const double build_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - build_t0).count();
+    if (build_ms > 50.0)
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[GlobalTraj] event=global_build_slow source=goal "
+                           "points=%d segments=%d build_ms=%.1f",
+                           pt_num, pt_num - 1, build_ms);
+    else
+      RCLCPP_DEBUG(node_->get_logger(),
+                   "[GlobalTraj] event=global_build source=goal points=%d "
+                   "segments=%d build_ms=%.1f",
+                   pt_num, pt_num - 1, build_ms);
 
     return true;
   }
