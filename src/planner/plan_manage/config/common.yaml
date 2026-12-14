@@ -367,8 +367,11 @@ scan_planner_node:
     # 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向（false = 旧行为）
     optimization.rebound_fallback_enable: false
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）
-    # 【快速验证】关闭最终 z 校验；保留 A* 二分，最近点方向覆盖无交点控制点
+    # 【z 冻结】显式关闭所有“后期改 z”的兜底，让 mode3 的 z 由全局参考路径确定：
+    #   1) 最终 z 校验/修复关闭；2) restart 的 lift 关闭；3) P20 只做 xy 搜索，不改 z。
     optimization.final_z_check_enable: false
+    optimization.z_lift_enable: false
+    optimization.first_cp_escape_z_enable: false
     optimization.astar_bisection_enable: true
     optimization.astar_nearest_direction_enable: true
     optimization.astar_2d_enable: true
