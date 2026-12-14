@@ -32,6 +32,11 @@ namespace scan_planner
     init_list_pub = node_->create_publisher<visualization_msgs::msg::Marker>("init_list", marker_qos);
     optimal_list_pub = node_->create_publisher<visualization_msgs::msg::Marker>("optimal_list", marker_qos);
     a_star_list_pub = node_->create_publisher<visualization_msgs::msg::Marker>("a_star_list", marker_qos);
+    // 处理后的全局参考轨迹：标准 nav_msgs/Path。
+    //   用 transient_local 锁存最后一帧（晚连上的前端/RViz 也能直接看到）；
+    //   DDS 的 durability 是“offer >= request”，因此 volatile 订阅者仍然兼容。
+    global_traj_path_pub = node_->create_publisher<nav_msgs::msg::Path>(
+        "global_traj_path", rclcpp::QoS(1).reliable().transient_local());
   }
 
   // // real ids used: {id, id+1000}
@@ -200,16 +205,39 @@ namespace scan_planner
                                                     const std::string &frame_id)
   {
 
-    // 没有订阅者就不画（省算力）
-    if (global_list_pub->get_subscription_count() == 0)
-    {
-      return;
-    }
-
+    // 这里不再判断 get_subscription_count()：transient_local 只保留“真的发布过”的那一帧，
+    //   如果构建时没有订阅者就提前 return，晚连上的 RViz/前端会永远看不到这条路径。
     // 青色
     Eigen::Vector4d color(0, 0.5, 0.5, 1);
     // 交给通用函数 displayMarkerList 去画（坐标系透传下去）
     displayMarkerList(global_list_pub, init_pts, scale, color, id, frame_id);
+  }
+
+  // 把处理后的全局参考轨迹发布成 nav_msgs/Path。
+  //   与 global_list（Marker）用同一份采样点，但类型/QoS 都是标准、易消费的：
+  //   reliable + volatile，RViz / Foxglove / rosbridge / 自写节点都能直接订阅，
+  //   也可以直接 ros2 bag record。
+  void PlanningVisualization::publishGlobalTrajPath(const vector<Eigen::Vector3d> &points,
+                                                    const std::string &frame_id)
+  {
+    if (!global_traj_path_pub)
+      return;
+
+    nav_msgs::msg::Path path;
+    path.header.frame_id = frame_id;
+    path.header.stamp = node_->now();
+    path.poses.reserve(points.size());
+    for (const auto &p : points)
+    {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header = path.header;
+      pose.pose.position.x = p.x();
+      pose.pose.position.y = p.y();
+      pose.pose.position.z = p.z();
+      pose.pose.orientation.w = 1.0;
+      path.poses.push_back(pose);
+    }
+    global_traj_path_pub->publish(path);
   }
 
   // 画“优化前的初始路径”（蓝色）

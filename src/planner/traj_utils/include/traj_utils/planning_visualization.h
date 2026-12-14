@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <bspline_opt/uniform_bspline.h>
 #include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
+#include <nav_msgs/msg/path.hpp>
 #include <traj_utils/polynomial_traj.h>
 #include <rclcpp/rclcpp.hpp>
 #include <vector>
@@ -29,6 +31,7 @@ namespace scan_planner
     // 两个类型别名，省得每次都写一长串 Publisher 类型
     using MarkerPublisher = rclcpp::Publisher<visualization_msgs::msg::Marker>;
     using MarkerArrayPublisher = rclcpp::Publisher<visualization_msgs::msg::MarkerArray>;
+    using PathPublisher = rclcpp::Publisher<nav_msgs::msg::Path>;
     // 节点指针
     rclcpp::Node *node_{nullptr};
 
@@ -38,6 +41,8 @@ namespace scan_planner
     MarkerPublisher::SharedPtr init_list_pub;
     MarkerPublisher::SharedPtr optimal_list_pub;
     MarkerPublisher::SharedPtr a_star_list_pub;
+    // 处理后的全局参考轨迹（nav_msgs/Path，transient_local 锁存最后一帧）
+    PathPublisher::SharedPtr global_traj_path_pub;
 
   public:
     PlanningVisualization(/* args */) {}
@@ -62,6 +67,10 @@ namespace scan_planner
                           const std::string &frame_id = "world");
     // 画全局参考路径（青色）
     void displayGlobalPathList(vector<Eigen::Vector3d> global_pts, const double scale, int id,
+                               const std::string &frame_id = "world");
+    // 把处理后的全局参考轨迹发成 nav_msgs/Path（与 global_list 同一份采样点）。
+    //   与 Marker 的区别：标准 Path、volatile QoS，任何前端/录包工具都能直接用。
+    void publishGlobalTrajPath(const vector<Eigen::Vector3d> &points,
                                const std::string &frame_id = "world");
     // 画优化前的初始路径（蓝色）
     void displayInitPathList(vector<Eigen::Vector3d> init_pts, const double scale, int id);
