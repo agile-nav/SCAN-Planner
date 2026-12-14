@@ -24,6 +24,7 @@
 #include <plan_manage/fsm_param_utils.h>
 #include <plan_manage/local_target_utils.h>
 #include <plan_manage/task_status.h>
+#include <plan_manage/bspline_trajectory_utils.h>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -461,6 +462,12 @@ namespace scan_planner
 
     // ---------- 第7步：创建发布器 ----------
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
+    // 标准格式的同一轨迹：trajectory_msgs/MultiDOFJointTrajectory。
+    //   QoS：reliable + volatile + KeepLast(1)。
+    //   命令类话题不锁存：晚加入的控制器不应因为收到旧轨迹而开始运动。
+    bspline_trajectory_pub_ =
+        node_->create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+            "planning/bspline_trajectory", rclcpp::QoS(1).reliable());
     // 异常终止后向全局规划器重发目标点。队列深度 1：只关心最新目标，
     //   旧的被覆盖即可，避免网络抖动时堆积多条导致上游连续重规划。
     goal_request_pub_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>(
@@ -2202,6 +2209,7 @@ namespace scan_planner
 
     bspline_pub_->publish(bspline);
     publishLocalPath(info->position_traj_);
+    publishBsplineTrajectory(info->position_traj_);
   }
 
   // 每个 tick 判定任务状态，按优先级发到 /local_planner/status：
@@ -5280,6 +5288,7 @@ namespace scan_planner
       {
         bspline_pub_->publish(bspline);
         publishLocalPath(info->position_traj_);
+        publishBsplineTrajectory(info->position_traj_);
       }
 
       // 顺便在 RViz 里画出这条最优轨迹
@@ -5318,6 +5327,23 @@ namespace scan_planner
     }
 
     local_path_pub_->publish(path);
+  }
+
+  // 把当前局部轨迹按标准 trajectory_msgs/MultiDOFJointTrajectory 发布。
+  //   与 planning/bspline 同源、同一时刻发布；区别是这里给出按时间采样的
+  //   位置/速度/加速度，标准消息类型，任何 ROS 2 工具都能直接解析。
+  void SCANReplanFSM::publishBsplineTrajectory(const UniformBspline &trajectory)
+  {
+    if (!bspline_trajectory_pub_)
+      return;
+
+    const auto &info = planner_manager_->local_data_;
+    const std::string frame_id =
+        self_inflation_frame_id_.empty() ? "world" : self_inflation_frame_id_;
+    const builtin_interfaces::msg::Time start_time =
+        static_cast<builtin_interfaces::msg::Time>(info.start_time_);
+    bspline_trajectory_pub_->publish(
+        scan_planner::buildBsplineTrajectory(trajectory, start_time, frame_id, 0.05));
   }
 
   // 紧急停止：让总管生成一条“停在 stop_pos”的轨迹，并发布出去。
@@ -5359,6 +5385,7 @@ namespace scan_planner
     // 发布 —— 控制器收到后会立刻刹停
     bspline_pub_->publish(bspline);
     publishLocalPath(info->position_traj_);
+    publishBsplineTrajectory(info->position_traj_);
 
     return true;
     }
