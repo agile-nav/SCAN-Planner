@@ -765,6 +765,7 @@ namespace scan_planner
       // visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(1, 0, 0, 1), 0.3, 0);
       // 显示全局路径
       visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
+      visualization_->publishGlobalTrajPath(gloabl_traj);
     }
     else
     {
@@ -841,6 +842,7 @@ namespace scan_planner
     have_new_target_ = true;
     // 显示全局路径与终点（都要指定参考坐标系，否则 RViz 里会画错位置）
     visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0, reference_frame_id_);
+    visualization_->publishGlobalTrajPath(gloabl_traj, reference_frame_id_);
     visualization_->displayGoalPoint(reference_end_pt_, Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3,
                                      static_cast<int>(waypoints.size()) - 1, reference_frame_id_);
 
@@ -921,6 +923,7 @@ namespace scan_planner
       mission_goal_pt_ = end_pt_;
     // 显示全局路径与当前航点
     visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
+    visualization_->publishGlobalTrajPath(gloabl_traj);
     visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, current_wp_);
     // 打日志：正在前往第几个航点
     RCLCPP_INFO(node_->get_logger(), "[navi_mode=%d] Planning to waypoint %d/%zu: [%.2f, %.2f, %.2f]",
