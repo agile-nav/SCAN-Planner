@@ -147,6 +147,27 @@ namespace scan_planner
                 "[GlobalTraj] event=config max_points=%d min_segments=%d deviation=%.2fm",
                 pp_.global_path_max_points_, pp_.global_path_min_segments_,
                 pp_.global_path_simplify_deviation_);
+
+    // 全局参考轨迹实现：polynomial（默认）| spline。
+    //   spline 是插值型三次样条（C²、过所有点、O(N) 构建），
+    //   与 min-jerk 多项式共用同一套 evaluate 接口（见 GlobalTrajectory）。
+    if (!node->has_parameter("manager.global_traj_type"))
+      node->declare_parameter<std::string>("manager.global_traj_type", "polynomial");
+    const std::string global_traj_type =
+        node->get_parameter("manager.global_traj_type").as_string();
+    GlobalTrajectory::Type parsed_global_traj_type;
+    if (!GlobalTrajectory::typeFromString(global_traj_type, &parsed_global_traj_type))
+      throw std::runtime_error(
+          "manager.global_traj_type must be 'polynomial' or 'spline'");
+    global_traj_use_spline_ = (parsed_global_traj_type == GlobalTrajectory::Type::kSpline);
+    global_traj_ramp_length_ = get_double("manager.global_traj_ramp_length", 1.0);
+    if (!std::isfinite(global_traj_ramp_length_) || global_traj_ramp_length_ < 0.0)
+      throw std::runtime_error(
+          "manager.global_traj_ramp_length must be non-negative and finite");
+    RCLCPP_INFO(node->get_logger(),
+                "[GlobalTraj] event=config_type type=%s ramp=%.2fm",
+                GlobalTrajectory::typeName(parsed_global_traj_type),
+                global_traj_ramp_length_);
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
@@ -1390,6 +1411,15 @@ namespace scan_planner
   bool SCANPlannerManager::resampleGlobalPath(std::vector<Eigen::Vector3d> &points,
                                               const char *source)
   {
+    // spline 是 O(N) 的，点数预算只用于保护 min-jerk 的稠密矩阵求解；
+    //   样条模式保留全部点，几何信息不丢。
+    if (global_traj_use_spline_)
+    {
+      RCLCPP_DEBUG(node_->get_logger(),
+                   "[GlobalTraj] event=path_resample_skipped type=spline source=%s points=%zu",
+                   source, points.size());
+      return true;
+    }
     if (pp_.global_path_max_points_ <= 0 ||
         points.size() <= static_cast<std::size_t>(pp_.global_path_max_points_))
       return true;
@@ -1510,16 +1540,34 @@ namespace scan_planner
     time(0) *= 2.0;
     time(time.rows() - 1) *= 2.0;
 
-    // 用 min-snap 多项式把这些点连成一条光滑的全局轨迹
-    PolynomialTraj gl_traj;
-    // 3 个点以上 → 最小化加加速度(jerk)的多段多项式
-    if (pos.cols() >= 3)
-      gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time);
-    // 恰好 2 个点 → 退化成单段五次多项式
+    // 全局参考轨迹：polynomial（默认，min-jerk 分段五次多项式）
+    // 或 spline（插值型三次样条，C²、过所有点、O(N) 构建）。
+    //   spline 用 manager.global_traj_type 选择；灰度期默认 polynomial。
+    GlobalTrajectory gl_traj;
+    if (global_traj_use_spline_)
+    {
+      if (!gl_traj.buildSpline(inter_points, nominal_vel, global_traj_ramp_length_))
+      {
+        RCLCPP_ERROR(node_->get_logger(),
+                     "[GlobalTraj] event=spline_build_failed source=waypoints points=%zu",
+                     inter_points.size());
+        return false;
+      }
+    }
+    else if (pos.cols() >= 3)
+    {
+      gl_traj.setPolynomial(
+          PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time));
+    }
     else if (pos.cols() == 2)
-      gl_traj = PolynomialTraj::one_segment_traj_gen(start_pos, start_vel, start_acc, pos.col(1), end_vel, end_acc, time(0));
+    {
+      gl_traj.setPolynomial(PolynomialTraj::one_segment_traj_gen(
+          start_pos, start_vel, start_acc, pos.col(1), end_vel, end_acc, time(0)));
+    }
     else
+    {
       return false;
+    }
 
     // 存入 global_data_，作为后续“取局部目标”依据的全局参考轨迹
     auto time_now = node_->now();
@@ -1533,16 +1581,24 @@ namespace scan_planner
 
     const double build_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - build_t0).count();
+    const std::size_t used_points = inter_points.size();
+    const std::size_t used_segments = used_points >= 2 ? used_points - 1 : 0;
+    if (global_traj_use_spline_)
+      RCLCPP_INFO(node_->get_logger(),
+                  "[GlobalTraj] event=spline_built source=waypoints points=%zu spans=%zu "
+                  "duration=%.2fs build_ms=%.2f chord_dev=%.3fm",
+                  used_points, gl_traj.spanCount(), gl_traj.getTimeSum(),
+                  gl_traj.buildMs(), gl_traj.maxChordDeviation());
     if (build_ms > 50.0)
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "[GlobalTraj] event=global_build_slow source=waypoints "
-                           "points=%d segments=%d build_ms=%.1f",
-                           pt_num, pt_num - 1, build_ms);
+                           "[GlobalTraj] event=global_build_slow source=waypoints type=%s "
+                           "points=%zu segments=%zu build_ms=%.1f",
+                           gl_traj.typeName(), used_points, used_segments, build_ms);
     else
       RCLCPP_DEBUG(node_->get_logger(),
-                   "[GlobalTraj] event=global_build source=waypoints points=%d "
-                   "segments=%d build_ms=%.1f",
-                   pt_num, pt_num - 1, build_ms);
+                   "[GlobalTraj] event=global_build source=waypoints type=%s points=%zu "
+                   "segments=%zu build_ms=%.1f",
+                   gl_traj.typeName(), used_points, used_segments, build_ms);
 
     return true;
   }
@@ -1608,13 +1664,31 @@ namespace scan_planner
     time(0) *= 2.0;
     time(time.rows() - 1) *= 2.0;
 
-    PolynomialTraj gl_traj;
-    if (pos.cols() >= 3)
-      gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time);
+    GlobalTrajectory gl_traj;
+    if (global_traj_use_spline_)
+    {
+      if (!gl_traj.buildSpline(inter_points, nominal_vel, global_traj_ramp_length_))
+      {
+        RCLCPP_ERROR(node_->get_logger(),
+                     "[GlobalTraj] event=spline_build_failed source=goal points=%zu",
+                     inter_points.size());
+        return false;
+      }
+    }
+    else if (pos.cols() >= 3)
+    {
+      gl_traj.setPolynomial(
+          PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time));
+    }
     else if (pos.cols() == 2)
-      gl_traj = PolynomialTraj::one_segment_traj_gen(start_pos, start_vel, start_acc, end_pos, end_vel, end_acc, time(0));
+    {
+      gl_traj.setPolynomial(PolynomialTraj::one_segment_traj_gen(
+          start_pos, start_vel, start_acc, end_pos, end_vel, end_acc, time(0)));
+    }
     else
+    {
       return false;
+    }
 
     auto time_now = node_->now();
     if (!(gl_traj.getTimeSum() > 1e-6))
@@ -1627,16 +1701,24 @@ namespace scan_planner
 
     const double build_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - build_t0).count();
+    const std::size_t used_points = inter_points.size();
+    const std::size_t used_segments = used_points >= 2 ? used_points - 1 : 0;
+    if (global_traj_use_spline_)
+      RCLCPP_INFO(node_->get_logger(),
+                  "[GlobalTraj] event=spline_built source=goal points=%zu spans=%zu "
+                  "duration=%.2fs build_ms=%.2f chord_dev=%.3fm",
+                  used_points, gl_traj.spanCount(), gl_traj.getTimeSum(),
+                  gl_traj.buildMs(), gl_traj.maxChordDeviation());
     if (build_ms > 50.0)
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "[GlobalTraj] event=global_build_slow source=goal "
-                           "points=%d segments=%d build_ms=%.1f",
-                           pt_num, pt_num - 1, build_ms);
+                           "[GlobalTraj] event=global_build_slow source=goal type=%s "
+                           "points=%zu segments=%zu build_ms=%.1f",
+                           gl_traj.typeName(), used_points, used_segments, build_ms);
     else
       RCLCPP_DEBUG(node_->get_logger(),
-                   "[GlobalTraj] event=global_build source=goal points=%d "
-                   "segments=%d build_ms=%.1f",
-                   pt_num, pt_num - 1, build_ms);
+                   "[GlobalTraj] event=global_build source=goal type=%s points=%zu "
+                   "segments=%zu build_ms=%.1f",
+                   gl_traj.typeName(), used_points, used_segments, build_ms);
 
     return true;
   }

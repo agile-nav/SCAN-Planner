@@ -22,7 +22,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <bspline_opt/uniform_bspline.h>
-#include <traj_utils/polynomial_traj.h>
+#include <traj_utils/global_trajectory.h>
 
 using std::vector;
 
@@ -37,8 +37,9 @@ namespace scan_planner
   {
   private:
   public:
-    // 全局轨迹本体（用多项式表示，见 traj_utils/polynomial_traj.h）
-    PolynomialTraj global_traj_;
+    // 全局轨迹本体：polynomial(min-jerk 多项式) 或 spline(插值三次样条)，
+    // 由 manager.global_traj_type 选择，见 traj_utils/global_trajectory.h
+    GlobalTrajectory global_traj_;
     // 局部轨迹的 [位置, 速度, 加速度] 三条 B 样条
     vector<UniformBspline> local_traj_;
 
@@ -60,7 +61,7 @@ namespace scan_planner
     bool localTrajReachTarget() { return fabs(local_end_time_ - global_duration_) < 0.1; }
 
     // 设置一条新的全局轨迹，并把所有“局部时间”状态清零（相当于重新开始）
-    void setGlobalTraj(const PolynomialTraj &traj, const rclcpp::Time &time)
+    void setGlobalTraj(const GlobalTrajectory &traj, const rclcpp::Time &time)
     {
       global_traj_ = traj;
       global_traj_.init();

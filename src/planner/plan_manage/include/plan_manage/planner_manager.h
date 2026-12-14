@@ -131,6 +131,9 @@ namespace scan_planner
     // 启动时读到的物理限制基准值；运行时的地形限速只在它下面做“往小调”。
     double base_max_vel_{-1.0};
     double base_max_acc_{-1.0};
+    // 全局参考轨迹实现（manager.global_traj_type）与 spline 的首尾斜坡长度。
+    bool global_traj_use_spline_{false};
+    double global_traj_ramp_length_{1.0};
     bool global_reference_from_external_{false};
 
     // 最近一次 reboundReplan 失败的原因（供状态话题使用）

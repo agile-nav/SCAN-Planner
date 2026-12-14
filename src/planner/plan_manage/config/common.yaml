@@ -322,6 +322,15 @@ scan_planner_node:
     # Douglas-Peucker 保形抽稀的初始最大偏差(m)；预算不够时自动放大。
     # 拐角/楼梯要求高时调到 0.10~0.15；普通走廊 0.25 足够。
     fsm.global_path_simplify_deviation: 0.25
+    # ---- 全局参考轨迹实现（灰度开关）----
+    # polynomial = min-jerk 分段五次多项式（默认，行为不变）
+    # spline     = 插值型三次样条（C²、严格过所有点、O(N) 构建、微秒级）
+    #   spline 模式下会跳过上面的点数预算（样条是 O(N)，不需要抽稀），
+    #   因此长路径的几何信息不会被 Douglas-Peucker 丢掉。
+    manager.global_traj_type: polynomial
+    # spline 首尾速度斜坡长度(m)：速度从 0.5*nominal 平滑升到 nominal；
+    # 0 = 匀速。平滑斜坡保证节点处速度连续（不会出现分段 ×2 的 0.5 m/s 跳变）。
+    manager.global_traj_ramp_length: 1.0
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。
