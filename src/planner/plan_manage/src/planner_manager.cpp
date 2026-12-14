@@ -172,7 +172,7 @@ namespace scan_planner
     pp_.max_time_stretch_ = get_double("optimization.max_time_stretch", 2.0);
     pp_.max_head_mismatch_ = get_double("optimization.max_head_mismatch", 0.30);
     pp_.z_repair_max_rounds_ = get_int("optimization.z_repair_max_rounds", 5);
-    pp_.final_z_check_enable_ = get_bool("optimization.final_z_check_enable", true);
+    pp_.final_z_check_enable_ = get_bool("optimization.final_z_check_enable", false);
     if (pp_.z_repair_max_rounds_ < 1 || pp_.z_repair_max_rounds_ > 20)
     {
       const int clamped = std::clamp(pp_.z_repair_max_rounds_, 1, 20);
