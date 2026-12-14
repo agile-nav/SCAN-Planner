@@ -63,6 +63,16 @@ namespace scan_planner
     if (!node->has_parameter("optimization.astar_2d_enable"))
       node->declare_parameter<bool>("optimization.astar_2d_enable", true);
     astar_2d_enable_ = node->get_parameter("optimization.astar_2d_enable").as_bool();
+    // 【z 冻结】显式关闭优化器对 z 的兜底改写（默认 false，可用参数恢复）
+    if (!node->has_parameter("optimization.z_lift_enable"))
+      node->declare_parameter<bool>("optimization.z_lift_enable", false);
+    z_lift_enable_ = node->get_parameter("optimization.z_lift_enable").as_bool();
+    if (!node->has_parameter("optimization.first_cp_escape_z_enable"))
+      node->declare_parameter<bool>("optimization.first_cp_escape_z_enable", false);
+    first_cp_escape_z_enable_ =
+        node->get_parameter("optimization.first_cp_escape_z_enable").as_bool();
+    RCLCPP_INFO(logger_, "[opt] z_fallback config: z_lift=%d first_cp_escape_z=%d",
+                static_cast<int>(z_lift_enable_), static_cast<int>(first_cp_escape_z_enable_));
   }
 
 // 运行时速度/加速度限制：由地形速度调节器通过 SCANPlannerManager 注入。
@@ -268,6 +278,9 @@ namespace scan_planner
     const int limit = std::min(max_id, static_cast<int>(cps_.points.cols()) - 1);
     const double step = grid_map_->getResolution();
     const int k_max = std::max(1, static_cast<int>(std::ceil(0.8 / step)));
+    // 【z 冻结】z 分量关闭时只搜 dx/dy 水平方向，z 保持原值。
+    const int dz_min = first_cp_escape_z_enable_ ? -1 : 0;
+    const int dz_max = first_cp_escape_z_enable_ ? 1 : 0;
     bool moved = false;
 
     for (int j = 1; j <= limit; ++j)
@@ -283,7 +296,7 @@ namespace scan_planner
       {
         for (int dx = -1; dx <= 1 && !found; ++dx)
           for (int dy = -1; dy <= 1 && !found; ++dy)
-            for (int dz = -1; dz <= 1 && !found; ++dz)
+            for (int dz = dz_min; dz <= dz_max && !found; ++dz)
             {
               if (dx == 0 && dy == 0 && dz == 0)
                 continue;
@@ -1482,6 +1495,9 @@ namespace scan_planner
     new_lambda2_ = lambda2_;
     // 碰撞控制点 z 直接抬升：只改 z，找到同 XY 上方第一个满足净空的自由点。
     auto liftCollidingControlPoints = [&]() {
+      // 【z 冻结】关闭后不再沿 +/-z 直接搬控制点，z 只由初始路径决定。
+      if (!z_lift_enable_)
+        return 0;
       int lifted = 0;
       for (int j = 1; j < static_cast<int>(cps_.points.cols()); ++j)
       {
