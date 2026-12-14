@@ -35,6 +35,7 @@ find_package(rclcpp REQUIRED)
 find_package(scan_planner_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -43,7 +44,7 @@ find_package(visualization_msgs REQUIRED)
 
 set(scan_planner_dependencies
   ament_index_cpp bspline_opt geometry_msgs nav_msgs path_searching plan_env
-  rclcpp scan_planner_msgs sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros
+  rclcpp scan_planner_msgs sensor_msgs std_msgs trajectory_msgs tf2 tf2_geometry_msgs tf2_ros
   traj_utils visualization_msgs)
 
 add_executable(scan_planner_node
@@ -150,6 +151,12 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_escape_backup ${scan_planner_dependencies})
     target_link_libraries(test_escape_backup Eigen3::Eigen)
   endif()
+
+  # 标准轨迹消息：B 样条 -> trajectory_msgs/MultiDOFJointTrajectory 的采样契约
+  ament_add_gtest(test_bspline_trajectory_utils test/test_bspline_trajectory_utils.cpp)
+  target_include_directories(test_bspline_trajectory_utils PRIVATE include)
+  ament_target_dependencies(test_bspline_trajectory_utils bspline_opt trajectory_msgs)
+  target_link_libraries(test_bspline_trajectory_utils Eigen3::Eigen)
 
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
