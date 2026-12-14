@@ -789,11 +789,22 @@ namespace scan_planner
     // 第一个点作为起点，其余点作为中间航点
     std::vector<Eigen::Vector3d> reference_waypoints(waypoints.begin() + 1, waypoints.end());
 
-    // 把每个航点都画出来
-    for (size_t i = 0; i < waypoints.size(); i++)
+    // 把航点画到 RViz。稠密路径可能有几百个点，逐点发 marker 会拖慢回调；
+    //   这里最多画 200 个，并保证首尾点一定显示。
+    constexpr size_t kMaxGoalMarkers = 200;
+    const size_t marker_stride =
+        std::max<size_t>(1, (waypoints.size() + kMaxGoalMarkers - 1) / kMaxGoalMarkers);
+    for (size_t i = 0; i < waypoints.size(); i += marker_stride)
     {
-      visualization_->displayGoalPoint(waypoints[i], Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, i,
-                                       reference_frame_id_);
+      visualization_->displayGoalPoint(waypoints[i], Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3,
+                                       static_cast<int>(i), reference_frame_id_);
+    }
+    const size_t last_waypoint = waypoints.size() - 1;
+    if (last_waypoint % marker_stride != 0)
+    {
+      visualization_->displayGoalPoint(waypoints[last_waypoint],
+                                       Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3,
+                                       static_cast<int>(last_waypoint), reference_frame_id_);
     }
 
     // 让规划总管用这些航点生成全局参考轨迹

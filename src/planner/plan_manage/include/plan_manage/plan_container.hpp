@@ -242,6 +242,14 @@ namespace scan_planner
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
     bool local_poly_fallback_{true};
+    // 全局参考路径点数预算：0=关闭；>=20 生效。
+    //   在 planGlobalTrajWaypoints / planGlobalTraj 里、minSnapTraj 之前做
+    //   预算内 Douglas-Peucker 保形抽稀，防止稠密长路径把单线程执行器阻塞到分钟级。
+    int global_path_max_points_{80};
+    // 抽稀后至少保留的段数（>=9）。避免首尾 time *= 2 在小段数下把总时长放大。
+    int global_path_min_segments_{40};
+    // DP 初始最大偏差(m)；预算不够时自动放大。楼梯场景可调小到 0.10~0.15。
+    double global_path_simplify_deviation_{0.25};
     double feasibility_tolerance_;        // permitted ratio of vel/acc exceeding limits
     double planning_horizon_;
     // 时间重分配上限：ratio 超过它说明几何路径本身不可执行，直接拒绝而不是无限拉长时间

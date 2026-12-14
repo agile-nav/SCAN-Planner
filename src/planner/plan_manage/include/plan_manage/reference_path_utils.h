@@ -20,8 +20,12 @@
 #ifndef PLAN_MANAGE_REFERENCE_PATH_UTILS_H
 #define PLAN_MANAGE_REFERENCE_PATH_UTILS_H
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Eigen>
@@ -156,6 +160,228 @@ inline bool prepareReferenceWaypoints(
   }
   return true;
 }
+
+
+  // ==========================================================================
+  // 全局参考路径的“预算内保形重采样”
+  //
+  // 背景：mode3 的 /global_path 可能是一条 0.5 m 一个点的稠密长路径。
+  //   prepareReferenceWaypoints() 只做 min_distance 抽稀，没有点数上限；
+  //   直接送进 PolynomialTraj::minSnapTraj() 时，点数会变成段数，
+  //   而 minSnapTraj 当前是稠密矩阵实现，长路径会把回调阻塞到分钟级。
+  //
+  // 本组函数在“长段插点之后、minSnapTraj 之前”把点列压到预算内：
+  //   · 保留首尾点；
+  //   · 用 Douglas-Peucker 保拐角/台阶（3D 点到线段距离）；
+  //   · 预算不够时自动放大 tolerance，最后用等弧长采样兜底；
+  //   · 保证至少 min_segments 段，避免首尾 time *= 2 把总时长放大；
+  //   · max_points == 0 时原样返回（关闭开关，行为与旧版完全一致）。
+  // ==========================================================================
+
+  // 三维点到线段 ab 的最短距离。
+  inline double pointToSegmentDistance3D(const Eigen::Vector3d &p,
+                                         const Eigen::Vector3d &a,
+                                         const Eigen::Vector3d &b)
+  {
+    const Eigen::Vector3d ab = b - a;
+    const double len2 = ab.squaredNorm();
+    if (len2 < 1e-18)
+      return (p - a).norm();
+    const double t = std::clamp((p - a).dot(ab) / len2, 0.0, 1.0);
+    return (p - (a + t * ab)).norm();
+  }
+
+  // 迭代版 Douglas-Peucker：保留“到当前弦距离 > tolerance”的点。
+  // 用显式栈而不是递归，避免上千点时递归过深。
+  inline void douglasPeucker(const std::vector<Eigen::Vector3d> &input,
+                             double tolerance,
+                             std::vector<Eigen::Vector3d> &output)
+  {
+    output.clear();
+    const std::size_t n = input.size();
+    if (n == 0)
+      return;
+    if (n <= 2)
+    {
+      output = input;
+      return;
+    }
+
+    std::vector<char> keep(n, 0);
+    keep.front() = 1;
+    keep.back() = 1;
+    std::vector<std::pair<std::size_t, std::size_t>> stack;
+    stack.emplace_back(0, n - 1);
+
+    while (!stack.empty())
+    {
+      const auto range = stack.back();
+      stack.pop_back();
+      const std::size_t first = range.first;
+      const std::size_t last = range.second;
+      if (last <= first + 1)
+        continue;
+
+      double max_distance = -1.0;
+      std::size_t max_index = first;
+      for (std::size_t i = first + 1; i < last; ++i)
+      {
+        const double d = pointToSegmentDistance3D(input[i], input[first], input[last]);
+        if (d > max_distance)
+        {
+          max_distance = d;
+          max_index = i;
+        }
+      }
+
+      // 说明这一段里所有原始点都落在 tolerance 带内，可以直连。
+      if (max_distance <= tolerance)
+        continue;
+
+      keep[max_index] = 1;
+      stack.emplace_back(first, max_index);
+      stack.emplace_back(max_index, last);
+    }
+
+    output.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+      if (keep[i])
+        output.push_back(input[i]);
+  }
+
+  // 等弧长兜底采样：保证输出正好 count 个点（首尾强制对齐）。
+  inline bool uniformArcLengthSample(const std::vector<Eigen::Vector3d> &input,
+                                     std::size_t count,
+                                     std::vector<Eigen::Vector3d> &output)
+  {
+    output.clear();
+    if (input.size() < 2 || count < 2)
+      return false;
+
+    std::vector<double> arc(input.size(), 0.0);
+    for (std::size_t i = 1; i < input.size(); ++i)
+    {
+      const double segment = (input[i] - input[i - 1]).norm();
+      if (!std::isfinite(segment))
+        return false;
+      arc[i] = arc[i - 1] + segment;
+    }
+    if (!(arc.back() > 1e-6))
+      return false;
+
+    output.reserve(count);
+    std::size_t segment = 1;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      const double distance =
+          arc.back() * static_cast<double>(i) / static_cast<double>(count - 1);
+      while (segment + 1 < arc.size() && arc[segment] < distance)
+        ++segment;
+      const double length = arc[segment] - arc[segment - 1];
+      const double ratio = length > 1e-12
+                               ? std::clamp((distance - arc[segment - 1]) / length, 0.0, 1.0)
+                               : 0.0;
+      output.push_back(input[segment - 1] + ratio * (input[segment] - input[segment - 1]));
+    }
+    output.front() = input.front();
+    output.back() = input.back();
+    return true;
+  }
+
+  // 预算内保形重采样。
+  //   max_points    : 0 表示关闭；>=2 表示最多点数
+  //   min_segments  : 抽稀后至少保留的段数（避免首尾时间加倍放大总时长）
+  //   base_tolerance: DP 初始最大偏差(m)；预算不够时自动放大
+  // 返回 false 表示输入非法/退化；调用方应把本次全局规划按失败处理。
+  inline bool resampleGlobalReferenceWaypoints(
+      const std::vector<Eigen::Vector3d> &input,
+      std::size_t max_points,
+      std::size_t min_segments,
+      double base_tolerance,
+      std::vector<Eigen::Vector3d> &output,
+      double *used_tolerance = nullptr)
+  {
+    output.clear();
+    if (used_tolerance)
+      *used_tolerance = 0.0;
+
+    if (input.size() < 2)
+      return false;
+    for (const auto &point : input)
+      if (!point.allFinite())
+        return false;
+
+    // 关闭开关，或本来就在预算内：完全保持旧行为。
+    if (max_points == 0 || input.size() <= max_points)
+    {
+      output = input;
+      return true;
+    }
+    if (max_points < 2)
+      return false;
+    if (!std::isfinite(base_tolerance) || base_tolerance <= 0.0)
+      return false;
+
+    double total_length = 0.0;
+    for (std::size_t i = 1; i < input.size(); ++i)
+      total_length += (input[i] - input[i - 1]).norm();
+    if (!(total_length > 1e-6))
+      return false;
+
+    const std::size_t min_points =
+        std::min(max_points, std::max<std::size_t>(2, min_segments + 1));
+
+    // 1) DP 保形简化；预算不够就逐步放大 tolerance。
+    double tolerance = std::max(0.05, base_tolerance);
+    std::vector<Eigen::Vector3d> simplified;
+    for (int iteration = 0; iteration < 8; ++iteration)
+    {
+      douglasPeucker(input, tolerance, simplified);
+      if (simplified.size() <= max_points)
+        break;
+      tolerance *= 1.6;
+    }
+
+    // 2) 极端情况下 DP 仍超预算 → 等弧长兜底，保证绝不超点数。
+    if (simplified.size() > max_points)
+    {
+      if (!uniformArcLengthSample(input, max_points, simplified))
+        return false;
+    }
+
+    // 3) 最少段数保护：对最长的段插中点，直到达到 min_points 或预算上限。
+    //    只对“确实被抽稀过的输入”执行，短路径在上面的早退分支已经原样返回。
+    while (simplified.size() < min_points && simplified.size() < max_points)
+    {
+      std::size_t longest_index = 0;
+      double longest_length = -1.0;
+      for (std::size_t i = 0; i + 1 < simplified.size(); ++i)
+      {
+        const double d = (simplified[i + 1] - simplified[i]).norm();
+        if (d > longest_length)
+        {
+          longest_length = d;
+          longest_index = i;
+        }
+      }
+      if (!(longest_length > 1e-6))
+        break;
+      simplified.insert(
+          simplified.begin() + static_cast<std::ptrdiff_t>(longest_index) + 1,
+          (simplified[longest_index] + simplified[longest_index + 1]) * 0.5);
+    }
+
+    if (simplified.size() < 2 || simplified.size() > max_points)
+      return false;
+
+    // 首尾必须与输入完全一致：上层 reference_end_pt_ / mission_goal_pt_ 依赖它。
+    simplified.front() = input.front();
+    simplified.back() = input.back();
+    output.swap(simplified);
+    if (used_tolerance)
+      *used_tolerance = tolerance;
+    return true;
+  }
 
 }  // namespace scan_planner
 

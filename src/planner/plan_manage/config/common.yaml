@@ -311,6 +311,17 @@ scan_planner_node:
     # mode3 局部初始路径策略
     fsm.reuse_previous_traj: true
     fsm.local_poly_fallback: true
+    # ---- 全局参考路径点数预算（防止稠密长路径把 minSnapTraj 拖到分钟级）----
+    # 0 = 关闭（保持旧行为）；>=20 生效。
+    # mode3 的 /global_path 按 0.5 m 抽稀后，400 m 约 800 点；限制到 80 点后
+    # minSnapTraj 从分钟级降到 0.1~1 s。短路径（点数<=80）完全不变。
+    fsm.global_path_max_points: 80
+    # 抽稀后至少保留多少段（>=9）。当前全局轨迹首尾各 time*=2，
+    # 段数太少会把总时长放大；40 段时约 5%。
+    fsm.global_path_min_segments: 40
+    # Douglas-Peucker 保形抽稀的初始最大偏差(m)；预算不够时自动放大。
+    # 拐角/楼梯要求高时调到 0.10~0.15；普通走廊 0.25 足够。
+    fsm.global_path_simplify_deviation: 0.25
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。
