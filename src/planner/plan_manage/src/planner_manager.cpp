@@ -31,6 +31,7 @@
 #include <plan_manage/guide_sampling_utils.h>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
+#include <path_searching/reference_height.h>
 
 namespace scan_planner
 {
@@ -390,7 +391,7 @@ namespace scan_planner
   // 【全系统最核心的函数】reboundReplan()：重新规划一条局部轨迹。
   //   rebound 意为“弹回/绕开”，即让轨迹绕开障碍物。
   //
-  // 输入：起点(位置/速度/加速度)、局部目标(位置/速度)、两个开关标志。
+  // 输入：起点(位置/速度/加速度)、局部目标(位置/速度)、本轮初始候选来源。
   // 返回：true = 规划成功（轨迹会被发布并执行）；false = 失败（本轮放弃）。
   //
   // 内部按 5 个 STEP 顺序执行（下面每步都有注释）。
@@ -483,6 +484,7 @@ namespace scan_planner
     auto &a_star = bspline_optimizer_rebound_->a_star_;
     auto fail = [&](const char *reason) -> bool {
       a_star->clearHeightReference();
+      current_height_reference_.clear();
       if (node_)
       {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
@@ -537,22 +539,23 @@ namespace scan_planner
     if (height_reference.size() < 2)
       return fail("insufficient_height_reference_points");
 
-    a_star->setHeightReference(height_reference);
+    current_height_reference_ = std::move(height_reference);
+    a_star->setHeightReference(current_height_reference_);
     return true;
   }
 
   bool SCANPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj)
+                                        Eigen::Vector3d local_target_vel, ReplanInitMode init_mode)
   {
 
     // 下面几行只是调试打印：每次调用打一条分隔线并显示起终点
     last_failure_ = ReplanFailure::NONE;
     static int count = 0;
     RCLCPP_DEBUG(node_->get_logger(),
-                "[rebo replan] #%d rid=%llu start=(%.2f,%.2f,%.2f) vel=(%.2f,%.2f,%.2f) "
+                "[rebo replan] #%d rid=%llu seed=%s start=(%.2f,%.2f,%.2f) vel=(%.2f,%.2f,%.2f) "
                 "goal=(%.2f,%.2f,%.2f) target_vel=(%.2f,%.2f,%.2f)",
-                count++, static_cast<unsigned long long>(diag_rid_),
+                count++, static_cast<unsigned long long>(diag_rid_), replanInitModeName(init_mode),
                 start_pt(0), start_pt(1), start_pt(2), start_vel(0), start_vel(1), start_vel(2),
                 local_target_pt(0), local_target_pt(1), local_target_pt(2),
                 local_target_vel(0), local_target_vel(1), local_target_vel(2));
@@ -571,7 +574,8 @@ namespace scan_planner
 
     // A* 的碰撞查询高度必须跟随当前全局参考路径。每轮都刷新，
     // 失败时由 A* 按缺失参考明确失败，不能用上一轮或旧的线性平面高度。
-    updateAStarHeightReference(start_pt);
+    // random 初始路径的 z 也会复用这份当前参考高度。
+    const bool have_height_reference = updateAStarHeightReference(start_pt);
 
     // 开始计时（分别统计 准备/优化/细化 三个阶段）
     auto t_start = std::chrono::steady_clock::now();
@@ -583,28 +587,20 @@ namespace scan_planner
     double ts = (start_pt - local_target_pt).norm() > 0.1 ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2 : pp_.ctrl_pt_dist / pp_.max_vel_ * 5; // pp_.ctrl_pt_dist / pp_.max_vel_ is too tense, and will surely exceed the acc/vel limits
     // point_set：初始路径离散出的一串点；start_end_derivatives：起点终点速度/加速度
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
-    // flag_first_call：是否第一次规划；flag_force_polynomial：是否强制改用多项式
-    static bool flag_first_call = true, flag_force_polynomial = false;
-    bool force_initial_from_global = false;
-    bool flag_regenerate = false;
-    // 用 do-while 包住：万一初始路径不合理，就设 flag_regenerate 重来一次
-    do
+    // 本轮候选来源由 init_mode 显式指定。
+    // 不再在 manager 内部把 reuse 失败自动转成 guide；候选切换交给 FSM。
     {
-      // 每轮开始先清空上一轮留下的数据
       point_set.clear();
       start_end_derivatives.clear();
-      flag_regenerate = false;
 
-      // 【情况 A】用多项式造初始路径：第一次规划 / 目标变了 / 被强制要求
-      if (flag_first_call || flag_polyInit || flag_force_polynomial || force_initial_from_global) // Initial path generated from a min-snap traj by order.
+      // 【情况 A】guide 或 random 候选
+      if (init_mode != ReplanInitMode::kReuse)
       {
-        const bool force_poly = flag_force_polynomial;
-        flag_first_call = false;
-        flag_force_polynomial = false;
-        force_initial_from_global = false;
+        const bool request_guide = (init_mode == ReplanInitMode::kGuide);
+        const bool request_random = (init_mode == ReplanInitMode::kRandom);
 
         std::vector<Eigen::Vector3d> guide_points;
-        if (!force_poly && sampleGlobalGuidePath(start_pt, ts, guide_points))
+        if (request_guide && sampleGlobalGuidePath(start_pt, ts, guide_points))
         {
           // 主初始路径直接沿全局参考轨迹采样，不再从起点拉直线到目标。
           RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=global_guide rid=%llu",
@@ -619,13 +615,22 @@ namespace scan_planner
         }
         else
         {
-        if (!pp_.local_poly_fallback_)
+        // guide 采样失败时才允许非随机 polynomial 兜底；
+        // random 是独立候选，不受 local_poly_fallback_ 门控。
+        if (request_guide && !pp_.local_poly_fallback_)
         {
           continuous_failures_count_++;
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
           return false;
         }
-        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=polynomial rid=%llu",
+        if (request_random && !have_height_reference)
+        {
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+          return false;
+        }
+        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=%s rid=%llu",
+                    request_random ? "random" : "polynomial",
                     static_cast<unsigned long long>(diag_rid_));
         // gl_traj 是一条多项式轨迹，作为后续优化的“初始猜测”
         PolynomialTraj gl_traj;
@@ -635,40 +640,24 @@ namespace scan_planner
         // 估算走完这段需要多少秒（按最大速度、最大加速度做梯形速度估计）
         double time = pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist ? sqrt(dist / pp_.max_acc_) : (dist - pow(pp_.max_vel_, 2) / pp_.max_acc_) / pp_.max_vel_ + 2 * pp_.max_vel_ / pp_.max_acc_;
 
-        // A1 普通情况：用一段五次多项式，直接从起点平滑连到目标
-        if (!flag_randomPolyTraj)
+        // guide 候选（或 guide 采样失败后的非随机兜底）用普通五次多项式
+        if (request_guide)
         {
-          // STEP 1：造“初始猜测”。用一个五次多项式从起点平滑连到局部目标。
-          // 生成单段五次多项式：满足起点终点的位置/速度/加速度约束
           gl_traj = PolynomialTraj::one_segment_traj_gen(start_pt, start_vel, start_acc, local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), time);
         }
-        // A2 兜底情况：连续失败多次后，插一个随机中间点，换一条不同的绕行路线
+        // random 候选：只随机 XY，z 由当前全局参考高度决定
         else
         {
           // 构造一个水平方向单位向量（垂直于起点→目标方向）
-          Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1))).normalized();
-          // 随机只在水平面内偏移；z 不随机，交给统一 z 先验。
+          Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1)));
+          if (horizon_dir.norm() < 1e-8)
+            horizon_dir = Eigen::Vector3d::UnitX();
+          horizon_dir.normalize();
+          const double scale = -0.978 / (continuous_failures_count_ + 0.989) + 0.989;
           Eigen::Vector3d random_inserted_pt = (start_pt + local_target_pt) / 2 +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
-          const Eigen::Vector2d mid_xy = random_inserted_pt.head<2>();
-          const Eigen::Vector2d start_xy = start_pt.head<2>();
-          const Eigen::Vector2d target_xy = local_target_pt.head<2>();
-          const double xy_len2 = (target_xy - start_xy).squaredNorm();
-          const double ratio = xy_len2 > 1e-9
-                                   ? std::clamp((mid_xy - start_xy).dot(target_xy - start_xy) / xy_len2, 0.0, 1.0)
-                                   : 0.5;
-          double random_z = start_pt.z() + ratio * (local_target_pt.z() - start_pt.z());
-          if (global_reference_from_external_ && global_data_.global_duration_ > 1e-3)
-          {
-            double best_d = std::numeric_limits<double>::infinity();
-            for (double t = 0.0; t <= global_data_.global_duration_; t += 0.05)
-            {
-              const Eigen::Vector3d gp = reference_to_world_ * global_data_.global_traj_.evaluate(t);
-              const double d = (gp.head<2>() - mid_xy).squaredNorm();
-              if (d < best_d) { best_d = d; random_z = gp.z(); }
-            }
-          }
-          random_inserted_pt.z() = random_z;
+                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * scale;
+          // 中点先按当前参考高度放 z；采样后会把整个随机点集的 z 再统一设成参考高度。
+          random_inserted_pt.z() = referenceHeightAtXY(current_height_reference_, random_inserted_pt.head<2>());
           // 用 [起点, 随机中点, 目标] 三个点做 min-snap 多项式
           Eigen::MatrixXd pos(3, 3);
           pos.col(0) = start_pt;
@@ -678,12 +667,12 @@ namespace scan_planner
           Eigen::VectorXd t(2);
           t(0) = t(1) = time / 2;
           gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero(), t);
+        }
         if (!(gl_traj.getTimeSum() > 1e-6))
         {
           continuous_failures_count_++;
           last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
           return false;
-        }
         }
 
         // 下面把多项式“离散”成一串点（点距要合适，不能太稀）
@@ -719,19 +708,42 @@ namespace scan_planner
         start_end_derivatives.push_back(local_target_vel);
         start_end_derivatives.push_back(gl_traj.evaluateAcc(0));
         start_end_derivatives.push_back(gl_traj.evaluateAcc(t));
-        // 无外部全局引导时，线性 z 只作为初始猜测；
-        //   后续 A* 仍可在 z 方向修正。
-        applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
-        RCLCPP_INFO(node_->get_logger(), "[z-source] linear start=%.2f target=%.2f rid=%llu",
-                    start_pt(2), local_target_pt(2), static_cast<unsigned long long>(diag_rid_));
+        if (request_random)
+        {
+          // 随机只发生在 XY；z 必须来自当前全局参考高度。
+          if (!applyReferenceHeightToInitialPath(point_set, current_height_reference_,
+                                                 start_pt, local_target_pt))
+          {
+            continuous_failures_count_++;
+            last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+            return false;
+          }
+          double zmin = 1e9, zmax = -1e9;
+          for (const auto &pt : point_set) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }
+          RCLCPP_INFO(node_->get_logger(),
+                      "[z-source] random_reference z=[%.2f,%.2f] points=%zu rid=%llu",
+                      zmin, zmax, point_set.size(), static_cast<unsigned long long>(diag_rid_));
+        }
+        else
+        {
+          // guide 采样失败后的非随机 polynomial 兜底维持既有线性 z 行为。
+          applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
+          RCLCPP_INFO(node_->get_logger(), "[z-source] linear start=%.2f target=%.2f rid=%llu",
+                      start_pt(2), local_target_pt(2), static_cast<unsigned long long>(diag_rid_));
+        }
         }
       }
       // 【情况 B】沿用上一条轨迹：保留已走过的部分，只把尾部接到新目标上
-      else if (!pp_.reuse_previous_traj_)
+      // 注意：kReuse 是不可用/失败即结束的严格候选，不再自动转 guide；
+      // 下一候选由 FSM 显式发起。
+      else if (!pp_.reuse_previous_traj_ || local_data_.traj_id_ <= 0)
       {
-        force_initial_from_global = true;
-        flag_regenerate = true;
-        continue;
+        continuous_failures_count_++;
+        last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                             "[rebo replan] event=reuse_unavailable reason=no_reusable_trajectory rid=%llu",
+                             static_cast<unsigned long long>(diag_rid_));
+        return false;
       }
       else // Initial path generated from previous trajectory.
       {
@@ -739,21 +751,19 @@ namespace scan_planner
                     static_cast<unsigned long long>(diag_rid_));
 
         double t;
-        // 上一条轨迹已经执行了多少秒
-        // 上一条轨迹已经执行了多少秒。必须在使用前判断“是否还有剩余段”：
-        //   轨迹已经走完时 raw_t_cur >= duration，下面的采样循环一次都不会执行，
-        //   segment_point 为空，后续 segment_point[size-2] / do-while 会越界或死循环。
+        // 上一条轨迹已经执行了多少秒。使用前必须判断“是否还有剩余段”，
+        // 否则采样循环为空，后面的弧长重采样会越界或死循环。
         const double raw_t_cur = (node_->now() - local_data_.start_time_).seconds();
         if (!scan_planner::canReusePreviousTrajectory(raw_t_cur, local_data_.duration_))
         {
           RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                                "[rebo replan] event=previous_traj_exhausted t_cur=%.3f duration=%.3f; "
-                               "regenerate from global guide rid=%llu",
+                               "reuse candidate fails as a strict seed rid=%llu",
                                raw_t_cur, local_data_.duration_,
                                static_cast<unsigned long long>(diag_rid_));
-          force_initial_from_global = true;
-          flag_regenerate = true;
-          continue;
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+          return false;
         }
         const double t_cur = std::clamp(raw_t_cur, 0.0, local_data_.duration_);
 
@@ -876,21 +886,24 @@ namespace scan_planner
         start_end_derivatives.push_back(local_data_.acceleration_traj_.evaluateDeBoorT(t_cur));
         start_end_derivatives.push_back(Eigen::Vector3d::Zero());
 
-        // 若初始路径异常长（超过规划视野 3 倍），说明接头失败了
+        // 若初始路径异常长（超过规划视野 3 倍），说明接头失败了。
+        // kReuse 严格失败，由 FSM 显式尝试下一个 guide 候选，不在这里转 guide。
         if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3) // The initial path is abnormally too long!
         {
           RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                               "[rebo replan] event=initial_path_too_long points=%zu rid=%llu; regenerate from global guide",
+                               "[rebo replan] event=initial_path_too_long points=%zu rid=%llu; "
+                               "reuse candidate fails as a strict seed",
                                point_set.size(), static_cast<unsigned long long>(diag_rid_));
-          // 重新生成时优先全局引导，不强制多项式
-          force_initial_from_global = true;
-          flag_regenerate = true;
+          continuous_failures_count_++;
+          last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+          return false;
         }
       }
-    } while (flag_regenerate);
+    }
 
-    // STEP 2：只有多项式初始路径才使用线性 z 先验；
-    //   全局引导/旧轨迹的 z 必须保留，否则楼梯高度会被抹平。
+    // STEP 2：各候选的 z 已在上方按来源处理：
+    //   reuse/guide 保留原高度，random 使用当前全局参考高度；
+    //   这里不再对初始路径做任何额外 z 改写。
 
 
     // ctrl_pts：B 样条的控制点。优化器后面就是调整这几个点

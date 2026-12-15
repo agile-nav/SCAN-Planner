@@ -41,4 +41,24 @@ inline double referenceHeightAtXY(const std::vector<Eigen::Vector3d> &path,
   return height;
 }
 
+// 把一组初始路径采样点的 z 统一改成参考路径高度，并保持起终点约束：
+//   - 行内每个点只改 z，不改变随机/guide 的 XY；
+//   - 首点 z 取实际起点；末点用实际局部目标；
+//   - reference_path 至少需要 2 个点，points 至少需要 2 个点。
+// 返回 false 表示输入不足，调用方应按“无参考高度”处理。
+inline bool applyReferenceHeightToInitialPath(
+    std::vector<Eigen::Vector3d> &points,
+    const std::vector<Eigen::Vector3d> &reference_path,
+    const Eigen::Vector3d &start_pt,
+    const Eigen::Vector3d &target_pt)
+{
+  if (points.size() < 2 || reference_path.size() < 2)
+    return false;
+  for (auto &point : points)
+    point(2) = referenceHeightAtXY(reference_path, point.head<2>());
+  points.front()(2) = start_pt(2);
+  points.back() = target_pt;
+  return true;
+}
+
 #endif  // PATH_SEARCHING_REFERENCE_HEIGHT_H_

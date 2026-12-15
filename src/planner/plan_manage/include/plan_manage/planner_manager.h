@@ -34,6 +34,41 @@
 namespace scan_planner
 {
 
+  // 初始路径候选来源。
+  // FSM 每次显式指定一种，manager 不再靠多个布尔开关猜测优先级。
+  enum class ReplanInitMode
+  {
+    kReuse = 0,   // 复用当前局部轨迹的剩余段
+    kGuide = 1,   // 从当前全局参考轨迹构造 guide（必要时保留非随机 polynomial 兜底）
+    kRandom = 2   // 独立随机 XY 初始路径，z 使用当前全局参考高度
+  };
+
+  inline const char *replanInitModeName(ReplanInitMode mode)
+  {
+    switch (mode)
+    {
+    case ReplanInitMode::kReuse:
+      return "reuse";
+    case ReplanInitMode::kGuide:
+      return "guide";
+    case ReplanInitMode::kRandom:
+      return "random";
+    }
+    return "unknown";
+  }
+
+  // FSM 一次 replan 候选顺序：reuse 可用时最先，其后 guide，最后 random。
+  // 用 pure helper 固定顺序，避免 future 的开关组合再次让 random 被 guide 抢占。
+  inline std::vector<ReplanInitMode> replanCandidateOrder(bool allow_reuse)
+  {
+    std::vector<ReplanInitMode> order;
+    if (allow_reuse)
+      order.push_back(ReplanInitMode::kReuse);
+    order.push_back(ReplanInitMode::kGuide);
+    order.push_back(ReplanInitMode::kRandom);
+    return order;
+  }
+
   // Fast Planner Manager
   // Key algorithms of mapping and planning are called
 
@@ -49,10 +84,10 @@ namespace scan_planner
 
     /* main planning interface */
     // 【核心函数】重新规划一条局部轨迹（replan = 重新规划）。
-    // 输入：起点位置/速度/加速度、局部目标位置/速度，外加两个开关标志。
+    // 输入：起点位置/速度/加速度、局部目标位置/速度，以及本轮的初始路径候选来源。
     // 返回：true 表示成功（随后会把这条轨迹发出去），false 表示失败。
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
-                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj);
+                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, ReplanInitMode init_mode);
     // 紧急停止：把轨迹收缩成一个“停在原地”的点（原地刹住）。
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     // 【P22】低速后撤：直接生成一条固定时长的直线 B 样条，不走普通优化/可行性检查。
@@ -138,8 +173,11 @@ namespace scan_planner
     bool sampleGlobalGuidePath(const Eigen::Vector3d &start, double ts,
                                std::vector<Eigen::Vector3d> &points);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
-    // 并在每次重规划前刷新到 A*。失败时清空，绝不沿用上一轮。
+    // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
+    // 供 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
     bool updateAStarHeightReference(const Eigen::Vector3d &start);
+    // 最近一次重规划使用的当前局部高度参考（world 系），由上面的函数刷新。
+    std::vector<Eigen::Vector3d> current_height_reference_;
     // 把刚算出来的轨迹记录进 local_data_（开始时间、时长、轨迹本体等）
     void updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now);
     // 检查轨迹的速度/加速度有没有超出物理限制（超了说明这条轨迹不安全）

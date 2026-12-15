@@ -20,6 +20,7 @@
 #include <plan_manage/scan_replan_fsm.h>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/reference_frame_utils.h>
+#include <plan_manage/trajectory_reuse_utils.h>
 #include <plan_manage/replan_retry.h>
 #include <plan_manage/fsm_param_utils.h>
 #include <plan_manage/local_target_utils.h>
@@ -3689,16 +3690,14 @@ namespace scan_planner
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
       // start_yaw_(1) = start_yaw_(2) = 0.0;
 
-      // 第一次调用用普通多项式；反复失败后改用“插随机点”的方式
-      bool flag_random_poly_init;
-      // 判断是不是本状态的第一次调用
-      if (timesOfConsecutiveStateCalls().first == 1)
-        flag_random_poly_init = false;
-      else
-        flag_random_poly_init = true;
+      // 状态连续调用：首次生成新轨迹用 guide；guide 候选失败后，
+      // 后续重试改用真正独立的 random 候选（random 不会再被 guide 分支拦截）。
+      const ReplanInitMode init_mode =
+          timesOfConsecutiveStateCalls().first == 1 ? ReplanInitMode::kGuide
+                                                   : ReplanInitMode::kRandom;
 
       // 交给规划总管规划，返回是否成功
-      bool success = callReboundReplan(true, flag_random_poly_init);
+      bool success = callReboundReplan(init_mode);
       // 成功 → 失败计数清零，进入“执行轨迹”状态
       if (success)
       {
@@ -3743,7 +3742,7 @@ namespace scan_planner
         start_pt_ = odom_pos_;
         start_vel_ = odom_vel_;
         start_acc_.setZero();
-        success = callReboundReplan(true, false);
+        success = callReboundReplan(ReplanInitMode::kGuide);
       }
       else
       {
@@ -4280,17 +4279,10 @@ namespace scan_planner
         setStatusReason(ReplanFailure::TARGET_OCCUPIED);
         return false;
       }
-      bool success = callReboundReplan(false, false);
-      if (!success)
-      {
-        success = callReboundReplan(true, false);
-        if (!success)
-        {
-          success = callReboundReplan(true, true);
-          if (!success)
-            return false;
-        }
-      }
+      // 候选顺序：同一目标下先 reuse（若可用），再 guide，最后 random。
+      // reuse 不可用时直接跳过，不产生无意义的优化失败。
+      if (!tryReplanCandidates(reuseCandidateAvailable()))
+        return false;
 
       return true;
     }
@@ -4337,18 +4329,10 @@ namespace scan_planner
       return false;
     }
 
-    // 优先沿用上一段轨迹的剩余部分；失败后再退化到多项式初值/随机初值。
-    bool success = callReboundReplan(false, false);
-    if (!success)
-      success = callReboundReplan(true, false);
-    // 仍然失败 → 用“带随机点”的方式试一次（有助于跳出卡死）
-    if (!success)
-    {
-      success = callReboundReplan(true, true);
-      if (!success)
-        // 都失败 → 放弃本轮
-        return false;
-    }
+    // 候选顺序：同一目标下先 reuse（若可用），再 guide，最后 random。
+    // reuse 不可用时直接跳过；random 只有前两个候选都失败才会执行。
+    if (!tryReplanCandidates(reuseCandidateAvailable()))
+      return false;
 
     // 规划成功
     return true;
@@ -4615,9 +4599,8 @@ namespace scan_planner
 
   // 调用规划总管做一次规划（先取局部目标点，再交给总管）。
   // 成功后把算出的轨迹打包成 Bspline 消息发布出去。
-  // flag_use_poly_init：是否用多项式作为初始猜测；
-  // flag_randomPolyTraj：是否在初始猜测里插一个随机点（用来跳出卡死）。
-  bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
+  // init_mode 明确指定本次初始路径候选来源。
+  bool SCANReplanFSM::callReboundReplan(ReplanInitMode init_mode)
   {
     // 已经确认内存状态不可信：本轮不再尝试分配，交由 finishProcess() 转急停。
     if (memory_error_latched_)
@@ -4625,7 +4608,7 @@ namespace scan_planner
     const auto plan_t0 = std::chrono::steady_clock::now();
     try
     {
-      return callReboundReplanImpl(flag_use_poly_init, flag_randomPolyTraj);
+      return callReboundReplanImpl(init_mode);
     }
     catch (const std::bad_alloc &)
     {
@@ -4634,6 +4617,27 @@ namespace scan_planner
       handleReplanMemoryError(plan_ms);
       return false;
     }
+  }
+
+  bool SCANReplanFSM::reuseCandidateAvailable()
+  {
+    if (!planner_manager_ || have_new_target_)
+      return false;
+    if (!planner_manager_->pp_.reuse_previous_traj_)
+      return false;
+    const auto &info = planner_manager_->local_data_;
+    if (info.traj_id_ <= 0)
+      return false;
+    const double t_cur = (node_->now() - info.start_time_).seconds();
+    return scan_planner::canReusePreviousTrajectory(t_cur, info.duration_);
+  }
+
+  bool SCANReplanFSM::tryReplanCandidates(bool allow_reuse)
+  {
+    for (const ReplanInitMode mode : replanCandidateOrder(allow_reuse))
+      if (callReboundReplan(mode))
+        return true;
+    return false;
   }
 
   void SCANReplanFSM::handleReplanMemoryError(double plan_ms)
@@ -4653,7 +4657,7 @@ namespace scan_planner
     flag_escape_emergency_ = true;
   }
 
-  bool SCANReplanFSM::callReboundReplanImpl(bool flag_use_poly_init, bool flag_randomPolyTraj)
+  bool SCANReplanFSM::callReboundReplanImpl(ReplanInitMode init_mode)
   {
     const auto plan_t0 = std::chrono::steady_clock::now();
     auto plan_ms = [&]() {
@@ -4696,7 +4700,7 @@ namespace scan_planner
     // 第二步：让规划总管真正规划一条局部轨迹
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-                                        (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+                                        init_mode);
     // 明确禁止“本地全局兜底”：局部规划失败时不得用“当前位置 → 终点”的直线
     // 覆盖 global_data_。mode3 的外部 /global_path 始终是唯一权威全局参考；
     // 失败按正常重试/全局重规划处理，不再在这里改写全局轨迹。
