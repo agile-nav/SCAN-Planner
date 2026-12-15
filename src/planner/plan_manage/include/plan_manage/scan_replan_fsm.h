@@ -93,20 +93,6 @@ namespace scan_planner
       EMERGENCY_STOP
     };
     // 三种“目标来源”模式。= 1/2/3 与参数 fsm.navi_mode 对应。
-    enum class GlobalWaitKind
-    {
-      None,
-      TaskFailure,
-      Degrade,
-    };
-    enum class DegradePhase
-    {
-      None,
-      RequestOriginal,
-      RequestDegraded,
-      LocalRebuild,
-      Truncate,
-    };
 
     enum NAVI_MODE
     {
@@ -128,13 +114,6 @@ namespace scan_planner
     std::vector<Eigen::Vector3d> preset_waypoints_;
     int waypoint_num_;
     double planning_horizon_;
-    // 局部目标被占时的 fallback 搜索限制（A2/A3/A4）：
-    //   fallback_max_arc_    沿全局路径的 3D 弧长上限(m)，0=关闭 fallback
-    //   fallback_max_z_span_ 候选点相对原目标的 z 差上限(m)，0=不限制
-    //   fallback_max_z_step_ 相邻路径采样点的 z 跳变上限(m)，0=不限制
-    double fallback_max_arc_{1.5};
-    double fallback_max_z_span_{0.8};
-    double fallback_max_z_step_{0.30};
     double emergency_time_;
     double rviz_goal_height_;
     double self_inflation_z_up_, self_inflation_z_down_;
@@ -372,40 +351,6 @@ namespace scan_planner
     //   end_pt_ 会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写，
     //   用它判到达会在"目标点被占、截断到半路"时误报 goal_reached。
     Eigen::Vector3d mission_goal_pt_{Eigen::Vector3d::Zero()};
-    // 目标点因被占据而被截断（到不了原目标）：用于上报 target_occupied
-    bool mission_goal_truncated_{false};
-    // 被截断后"实际可达的最后一个自由点"（world 系）。
-    //   planFromCurrentTraj 重建全局轨迹时用它作终点，否则会把轨迹重新拉回
-    //   真实目标（那里是障碍）→ 又截断一次 → 每轮重复"规划-截断"。
-    Eigen::Vector3d truncated_reachable_pt_{Eigen::Vector3d::Zero()};
-    bool have_truncated_reachable_pt_{false};
-    // 目标不可达时的"降级落点"：由 findNearestReachableGoal 搜出的最近可达点。
-    //   任务语义是"走到尽可能靠近目标的可行位置并正常结束"，而不是判失败。
-    bool mission_goal_degraded_{false};
-    // 降级搜索半径上限（米）：<=0 关闭降级，退回"沿轨迹截断"的旧行为。
-    //   1.0 m 覆盖"目标落在最大障碍块中心"的最坏情况（膨胀后需外移约 0.65 m）。
-    double goal_degrade_radius_{1.0};
-    // 降级时先请求外部全局路径
-    bool degrade_external_enable_{true};
-    int degrade_external_max_attempts_{3};
-    int degrade_original_attempts_{2};
-    double degrade_external_timeout_{1.0};
-    double degrade_endpoint_tolerance_{0.5};
-    bool degrade_request_original_first_{true};
-    bool degrade_external_pending_{false};
-    bool degrade_external_skip_{false};
-    bool degrade_external_exhausted_{false};
-    bool degrade_original_tried_{false};
-    int degrade_external_attempts_{0};
-    rclcpp::Time degrade_external_deadline_{0, 0, RCL_ROS_TIME};
-    GlobalWaitKind wait_kind_{GlobalWaitKind::None};
-    DegradePhase degrade_phase_{DegradePhase::None};
-    Eigen::Vector3d degrade_external_goal_{Eigen::Vector3d::Zero()};
-    Eigen::Vector3d degrade_external_candidate_{Eigen::Vector3d::Zero()};
-    // 目标格空闲（occ==0）时，连续失败多少次才升级为「圆盘 + A*」完整验证。
-    //   0 = 每次都验证（最严格，但对正常目标有白花开销）；
-    //   默认 5：先按普通路径重试几次，仍失败才怀疑「站得住但去不了」。
-    int degrade_verify_after_fails_{5};
     // 当前是否已判为 goal_reached（锁存，直到收到新目标）
     bool status_is_stop_{false};
     // 是否已有"上一次目标点"，用于重复路径去重
@@ -479,14 +424,14 @@ namespace scan_planner
 
     // ---------- pause 期间的锁存（resume 时用来"继续原任务"） ----------
     // 锁存"本次任务实际要去的点"（world 系）。
-    //   取值与到达判定同一口径：目标被截断时用 truncated_reachable_pt_，
-    //   否则用 mission_goal_pt_（降级后它已被改写成落点）。
+    //   取值与到达判定同一口径：使用 mission_goal_pt_（adjust 后的实际终点）。
+
     //   resume 时若没有外部路径可用，就按它重新生成全局参考轨迹。
     Eigen::Vector3d resume_goal_pt_{Eigen::Vector3d::Zero()};
     bool have_resume_goal_{false};
     // 参考路径的 world 系快照（仅 mode3）。用于 resume 时参考 TF 已不可用的兜底：
     //   直接用它拟合全局轨迹，不再依赖 TF。参考系跳变时作废。
-    //   若路径曾被截断，这里只保存到可达点的前缀（与 resume 目标同口径）。
+
     std::vector<Eigen::Vector3d> resume_waypoints_;
     // global_data_ 里存的轨迹是否是 world 系（由 resume_waypoints_ 拟合而来）。
     //   true 时 getLocalTarget / monitorReferenceTransform 跳过参考系变换，
@@ -588,8 +533,6 @@ namespace scan_planner
     bool planNextWaypoint();
     bool isWaypointSequenceMode() const;
     bool adjustGlobalTargetIfOccupied();
-    // 【目标降级】目标不可达时在 goal_degrade_radius_ 内找最近可行点并改写
-    //   end_pt_/mission_goal_pt_。true=已处理，false=没找到可用点。
     //   mode1/mode2 与 mode3 共用（后者需再把结果写回 reference_end_pt_）。
     // 重置"任务级目标状态"（截断/降级标记与可达点缓存）。
     //   三个目标入口在确认"这是新目标"后、且必须在
@@ -614,9 +557,6 @@ namespace scan_planner
     bool rebuildTaskTarget();
     // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
     bool resumeAsArrivalIfAtGoal();
-    bool tryDegradeTarget(const Eigen::Vector3d &goal_pt);
-    bool publishGoalRequest(const Eigen::Vector3d &goal, const char *reason);
-    void handleDegradeExternalWait();
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
     // 原子地更新本轮局部目标：point / t / is_traj_end / last_progress_time_。

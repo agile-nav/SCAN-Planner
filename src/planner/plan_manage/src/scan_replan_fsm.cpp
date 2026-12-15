@@ -133,19 +133,6 @@ namespace scan_planner
     no_replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_no_replan", -1.0);
     // 规划视野：每次只规划前方这么远（米）
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
-    // 局部目标被占时的 fallback 搜索限制（A2/A3/A4）。0 分别表示
-    // “关闭 fallback”/“不限制 z 差”/“不限制 z 跳变”。
-    fallback_max_arc_ =
-        load_parameter<double>(node_, "fsm.local_target_fallback_max_distance", 1.5);
-    fallback_max_z_span_ =
-        load_parameter<double>(node_, "fsm.local_target_fallback_max_z_span", 0.8);
-    fallback_max_z_step_ =
-        load_parameter<double>(node_, "fsm.local_target_fallback_max_z_step", 0.30);
-    if (!std::isfinite(fallback_max_arc_) || fallback_max_arc_ < 0.0 ||
-        !std::isfinite(fallback_max_z_span_) || fallback_max_z_span_ < 0.0 ||
-        !std::isfinite(fallback_max_z_step_) || fallback_max_z_step_ < 0.0)
-      throw std::runtime_error(
-          "fsm.local_target_fallback_max_distance/max_z_span/max_z_step must be non-negative finite numbers");
     // 预计在这个时间(秒)内会撞上障碍 → 判为紧急
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     // 是否允许自动从急停恢复
@@ -164,28 +151,6 @@ namespace scan_planner
     max_escape_total_ = load_parameter<int>(node_, "fsm.max_escape_total", 6);
     if (max_escape_total_ < 0)
       max_escape_total_ = 0;
-    // 目标不可达时的降级搜索半径：0=关闭（退回"沿轨迹截断"的旧行为）
-    goal_degrade_radius_ = load_parameter<double>(node_, "fsm.goal_degrade_radius", 1.0);
-    degrade_external_enable_ =
-        load_parameter<bool>(node_, "fsm.degrade_external_enable", true);
-    degrade_external_max_attempts_ =
-        load_parameter<int>(node_, "fsm.degrade_external_max_attempts", 3);
-    degrade_original_attempts_ =
-        load_parameter<int>(node_, "fsm.degrade_original_attempts", 2);
-    degrade_external_timeout_ =
-        load_parameter<double>(node_, "fsm.degrade_external_timeout", 1.0);
-    degrade_endpoint_tolerance_ =
-        load_parameter<double>(node_, "fsm.degrade_endpoint_tolerance", 0.5);
-    degrade_request_original_first_ =
-        load_parameter<bool>(node_, "fsm.degrade_request_original_first", true);
-    if (degrade_external_max_attempts_ < 1) degrade_external_max_attempts_ = 1;
-    if (degrade_original_attempts_ < 1) degrade_original_attempts_ = 1;
-    degrade_verify_after_fails_ =
-        load_parameter<int>(node_, "fsm.degrade_verify_after_fails", 5);
-    if (degrade_verify_after_fails_ < 0)
-      degrade_verify_after_fails_ = 0;
-    if (goal_degrade_radius_ < 0.0)
-      goal_degrade_radius_ = 0.0;
     // 连续规划失败上限：0=不限制（关掉这个兜底）
     max_consecutive_plan_fail_ =
         load_parameter<int>(node_, "fsm.max_consecutive_plan_fail", 30);
@@ -318,12 +283,12 @@ namespace scan_planner
     if (replan_retry_min_ < 0.0 || replan_retry_max_ < replan_retry_min_)
       throw std::runtime_error("fsm.replan_retry_min/max must be non-negative and min <= max");
     // 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
-    //   关闭后撤/全局重规划/目标降级/严格验收。
+    //   关闭后撤/全局重规划/严格验收。
     reactive_mode_ = load_parameter<bool>(node_, "fsm.reactive_mode", false);
     if (reactive_mode_)
       RCLCPP_WARN(node_->get_logger(),
                   "[fsm] reactive_mode=1: immediate in-callback replan, no backoff, "
-                  "backup/global-replan/degrade disabled");
+                  "backup/global-replan disabled");
     // 起点脱困：起点落在膨胀层里时，沿"起点→局部目标"方向最多前推的距离 [m]
     start_escape_max_offset_ = load_parameter<double>(node_, "fsm.start_escape_max_offset", 1.0);
     // [replan-geom] 节流(ms)；0=不节流
@@ -532,11 +497,11 @@ namespace scan_planner
                 planner_manager_->grid_map_->getResolution());
     RCLCPP_INFO(node_->get_logger(),
                 "[sys] event=startup_recovery stuck=%.1fs retry_max=%d max_escape=%d "
-                "escape=%.2fm/%.1fs degrade=%.2fm consecutive_fail=%d "
+                "escape=%.2fm/%.1fs consecutive_fail=%d "
                 "retry_backoff=%.2f-%.2fs traj_lead=%.2fs start_escape=%.2fm "
                 "diag_verbose=%d motion_enabled=%d",
                 stuck_window_, max_stuck_retry_, max_escape_total_,
-                escape_distance_, escape_duration_, goal_degrade_radius_,
+                escape_distance_, escape_duration_,
                 max_consecutive_plan_fail_, replan_retry_min_, replan_retry_max_,
                 traj_clock_max_lead_, start_escape_max_offset_,
                 static_cast<int>(diag_verbose_), static_cast<int>(motion_enabled_));
@@ -615,7 +580,7 @@ namespace scan_planner
     resume_waypoints_.clear();  // 新目标是新任务：上一个任务的 world 路径快照作废
     // 新目标不能继承上一个任务的“已降级/已截断”标记：
     //   否则 resume 后 planGlobalFromWorldGoal() 会保留旧 mission_goal_pt_，
-    //   tryDegradeTarget() 又会复用旧的 truncated_reachable_pt_，新目标被旧落点覆盖。
+    //   新目标必须清掉上一任务的锁存，避免沿用旧落点。
     resetMissionGoalState();
     RCLCPP_INFO(node_->get_logger(),
                 "%s: goal cached (%.2f,%.2f,%.2f), not planning",
@@ -675,9 +640,9 @@ namespace scan_planner
     //   避免规划失败时 updatePlannerStatus 仍拿旧 mission_goal_pt_ 判到达。
     invalidateTaskTarget();
     // 【降级幂等】只有"真正的新目标"才重置任务级目标状态，且必须在
-    //   adjustGlobalTargetIfOccupied（会写降级/截断标记）之前做。
-    //   原来这三个标记在 adjust 之后被无条件清零，等于把刚算出的降级/截断
-    //   结果全部抹掉：mode1 下目标被占时截断标记丢失 → 到达判定仍指向
+    //   adjustGlobalTargetIfOccupied（会调整任务终点）之前做。
+    //   原来目标级状态在 adjust 之后被无条件清零，等于把刚算出的结果（旧逻辑）
+    //   全部抹掉；现在由 adjust 更新实际终点，不再依赖这些标记。
     //   障碍点 → 永远到不了，最终只能按连续失败放弃。
     const bool is_new_goal = status_is_stop_ || !status_goal_valid_ ||
                              (end_pt_ - status_goal_ref_).norm() > status_goal_change_eps_;
@@ -692,7 +657,7 @@ namespace scan_planner
     //   不能沿用上一次 mode3 遗留的 reference_to_world（会有双重变换）。
     //
     // 同时把 start_pt_/start_vel_/start_acc_ 对齐到当前实测状态：
-    //   adjustGlobalTargetIfOccupied() 触发目标降级时，tryDegradeTarget()
+    //   adjustGlobalTargetIfOccupied() 回退终点时，
     //   内部会用 start_pt_ 重建全局轨迹；如果不更新，它会从上一个任务的
     //   起点（首次任务时甚至是 0,0,0）重建，而不是从机器人当前位置出发。
     start_pt_ = odom_pos_;
@@ -739,10 +704,9 @@ namespace scan_planner
       // mode1/mode2 的目标点直接就是 world 系坐标，无需等参考 TF
       status_target_valid_ = true;
       // 到达判定基准 = 本次任务的真实最终目标。
-      //   降级成功时 end_pt_ 已是降级点、mission_goal_pt_ 也已由 tryDegradeTarget
+      //   终点被占时 end_pt_ 已被 adjust 改为可达点，
       //   写成同一个点，这里不能覆盖；截断/降级的标记同样不能在这里清零
       //   （重置已在 adjustGlobalTargetIfOccupied 之前按"是否新目标"做过）。
-      if (!mission_goal_degraded_)
         mission_goal_pt_ = end_pt_;
       // 新目标 → 新逻辑任务（重复收到同一目标不增加 task_id）
       if (is_new_goal)
@@ -824,6 +788,10 @@ namespace scan_planner
       return false;
     }
 
+    // 【原始策略】任务终点被占：沿全局轨迹回退并直接改写 end_pt_。
+    reference_end_pt_ = new_reference_end;
+    if (!adjustGlobalTargetIfOccupied())
+      return false;
     // 采样全局轨迹（每 0.1 秒一个点）用于显示
     constexpr double step_size_t = 0.1;
     int i_end = floor(planner_manager_->global_data_.global_duration_ / step_size_t);
@@ -834,7 +802,6 @@ namespace scan_planner
     }
 
     // 成功 → 此时才把终点写进 reference_end_pt_，保证它与 global_data_ 同源
-    reference_end_pt_ = new_reference_end;
 
     // 终点速度设为 0；标记有目标、有新目标
     end_vel_.setZero();
@@ -865,7 +832,7 @@ namespace scan_planner
     // 新航点 = 新目标：旧 target_valid 与旧到达候选先失效，成功后再置 true。
     invalidateTaskTarget();
     // 每个航点都是新的任务目标：任务级目标状态必须在这里重置，
-    //   而且要在 adjustGlobalTargetIfOccupied（会写降级/截断标记）之前。
+    //   而且要在 adjustGlobalTargetIfOccupied（会调整任务终点）之前。
     if (status_is_stop_ || !status_goal_valid_ ||
         (end_pt_ - status_goal_ref_).norm() > status_goal_change_eps_)
     {
@@ -919,7 +886,6 @@ namespace scan_planner
     status_target_valid_ = true;
     // 航点模式下每个航点本身就是"本段真实目标"。
     //   降级时 end_pt_/mission_goal_pt_ 已指向降级点，不要覆盖。
-    if (!mission_goal_degraded_)
       mission_goal_pt_ = end_pt_;
     // 显示全局路径与当前航点
     visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
@@ -941,7 +907,7 @@ namespace scan_planner
     return navi_mode_ == NAVI_MODE::PRESET_TARGET;
   }
 
-  // 目标不可达时，在 goal_degrade_radius_ 内找最近的可行点替代它。
+  // 目标级状态复位：不再包含目标降级的落点/截断缓存。
   //   目标还没进滑动地图（occ=-1）→ 什么都不做，等走近了再判。
   //   目标在膨胀层里（occ>0）  → 四周由近到远搜一个能站的点。
   // 返回 true = 无需处理 / 已处理；false = 搜了但没找到（调用方兜底）。
@@ -952,10 +918,6 @@ namespace scan_planner
   void SCANReplanFSM::resetMissionGoalState()
   {
     close_to_goal_waiting_ = false;
-    mission_goal_truncated_ = false;
-    have_truncated_reachable_pt_ = false;
-    mission_goal_degraded_ = false;
-    truncated_reachable_pt_ = Eigen::Vector3d::Zero();
   }
 
   void SCANReplanFSM::resetArrivalCandidate()
@@ -1008,355 +970,71 @@ namespace scan_planner
     status_goal_valid_ = false;
   }
 
-  bool SCANReplanFSM::publishGoalRequest(const Eigen::Vector3d &goal, const char *reason)
-  {
-    if (!goal_request_pub_)
-      return false;
-    try
-    {
-      geometry_msgs::msg::PoseStamped msg;
-      msg.header.stamp = node_->now();
-      msg.header.frame_id = global_goal_frame_;
-      msg.pose.position.x = goal.x();
-      msg.pose.position.y = goal.y();
-      msg.pose.position.z = odom_pos_.z();
-      msg.pose.orientation.w = 1.0;
-      goal_request_pub_->publish(msg);
-      RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=degrade_goal_request reason=%s goal=(%.2f,%.2f,%.2f) attempt=%d/%d",
-                  reason, goal.x(), goal.y(), goal.z(),
-                  degrade_external_attempts_, degrade_external_max_attempts_);
-      return true;
-    }
-    catch (const std::bad_alloc &)
-    {
-      return false;
-    }
-  }
-
-  void SCANReplanFSM::handleDegradeExternalWait()
-  {
-    if (!degrade_external_pending_)
-      return;
-    const rclcpp::Time now = node_->now();
-    if (degrade_external_deadline_.nanoseconds() != 0 &&
-        (now - degrade_external_deadline_).seconds() < 0.0)
-      return;
-
-    if (degrade_phase_ == DegradePhase::RequestOriginal &&
-        degrade_external_attempts_ >= degrade_original_attempts_)
-    {
-      degrade_phase_ = DegradePhase::RequestDegraded;
-      degrade_original_tried_ = true;
-      degrade_external_goal_ = degrade_external_candidate_;
-      degrade_external_attempts_ = 1;
-      degrade_external_deadline_ = now + rclcpp::Duration::from_seconds(degrade_external_timeout_);
-      if (publishGoalRequest(degrade_external_goal_, "degrade_retry_degraded"))
-        return;
-    }
-
-    if (degrade_external_attempts_ < degrade_external_max_attempts_)
-    {
-      ++degrade_external_attempts_;
-      degrade_external_deadline_ = now + rclcpp::Duration::from_seconds(degrade_external_timeout_);
-      if (publishGoalRequest(degrade_external_goal_, "degrade_retry"))
-        return;
-    }
-
-    degrade_phase_ = DegradePhase::LocalRebuild;
-    degrade_external_pending_ = false;
-    degrade_external_skip_ = true;
-    degrade_external_exhausted_ = true;
-    wait_kind_ = GlobalWaitKind::None;
-    if (degrade_external_candidate_.head<2>().squaredNorm() > 1e-6)
-    {
-      const Eigen::Vector3d candidate = degrade_external_candidate_;
-      mission_goal_degraded_ = true;
-      mission_goal_truncated_ = false;
-      mission_goal_pt_ = candidate;
-      truncated_reachable_pt_ = candidate;
-      have_truncated_reachable_pt_ = true;
-      end_pt_ = candidate;
-      reference_end_pt_ = candidate;
-      if (degrade_count_ == 0) ++degrade_count_;
-      RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=goal_degraded rid=%llu to=(%.2f,%.2f,%.2f) reason=local_fallback",
-                  static_cast<unsigned long long>(replan_rid_), candidate.x(), candidate.y(),
-                  candidate.z());
-      resetArrivalCandidate();
-      planner_manager_->planGlobalTraj(start_pt_, start_vel_, start_acc_, end_pt_,
-                                       Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
-      global_frame_is_world_ = true;
-      planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
-      if (have_odom_) callEmergencyStop(odom_pos_);
-      changeFSMExecState(GEN_NEW_TRAJ, "DEGRADE_LOCAL");
-    }
-    else
-    {
-      degrade_phase_ = DegradePhase::Truncate;
-      changeFSMExecState(GEN_NEW_TRAJ, "DEGRADE_TRUNCATE");
-    }
-  }
-
-  bool SCANReplanFSM::tryDegradeTarget(const Eigen::Vector3d &goal_pt)
-  {
-    auto map = planner_manager_ ? planner_manager_->grid_map_ : nullptr;
-    if (!map || goal_degrade_radius_ <= 0.0)
-      return false;
-    // 已在等外部降级路径：不要重复发起新一轮请求。
-    if (degrade_external_pending_)
-      return false;
-
-    // 已降级过就直接复用，否则每轮都会把目标再往外挪一点
-    if (mission_goal_degraded_ && have_truncated_reachable_pt_)
-    {
-      end_pt_ = truncated_reachable_pt_;
-      return true;
-    }
-
-    const double yaw = estimateYawFromSegment(odom_pos_, goal_pt);
-    const int occ = map->getInflateOccupancy(goal_pt, yaw);
-
-    // -1 = 目标不在滑动地图内，属于「还不知道」，不是「不可达」：
-    //   滑动地图会随机器人移动而覆盖到目标，等到那时再判断。
-    if (occ < 0)
-      return true;
-
-    // occ == 0（目标格本身空闲）**不能**直接放行。
-    //   "格子空闲"只说明这里没有障碍，既不保证站得住（该判据只看朝向
-    //   前后两点，侧向不查），也不保证走得到（目标可能在一片被封死的
-    //   空腔里：格子是空的、8 邻居也空，但与机器人不连通）。
-    //   实测（enclosed_goal 场景）：目标在四面墙内的空腔正中，occ=0，
-    //   原实现直接 return true → 降级从不触发 → 机器人反复重试直到
-    //   "连续失败上限"把任务判成 failed。
-    //
-    // 但也不能无条件验证：occ==0 在绝大多数情况下就是正常可达的目标，
-    //   每次都跑圆盘+A* 是白花开销，还可能因 A* 的瞬时失败把好目标误降级。
-    //   所以只在「已经为这个目标连续失败过若干次」时才升级为完整验证——
-    //   这时才有证据怀疑是"站得住但去不了"。
-    if (occ == 0 && replan_fail_count_ < degrade_verify_after_fails_)
-      return true;
-
-    // 这里**故意不做失败退避**。
-    //   调用频率本来就受 REPLAN_TRAJ 的 planAttemptAllowed() 控制（实测间隔
-    //   1.22~1.23 s），单次 A* 约 17 ms 只占 1.4%，不构成性能问题。
-    //   更重要的是：目标可达性会随滑动地图更新而改变（障碍被清除、或被新建），
-    //   "上一次失败"不代表"这一次也失败"。加静默期会让降级在可达性恢复后
-    //   仍然被锁住，破坏"边走边判"这个设计前提。
-    Eigen::Vector3d degraded;
-    // 让降级验证里的 A* 日志携带本次规划 rid（否则会沿用旧值）
-    planner_manager_->setDiagContext(replan_rid_, diag_verbose_);
-    if (!planner_manager_->findNearestReachableGoal(odom_pos_, goal_pt,
-                                                    goal_degrade_radius_, degraded))
-      return false;
-
-    const double shift = (degraded - goal_pt).head<2>().norm();
-    if (shift <= 1e-3)
-    {
-      mission_goal_truncated_ = false;
-      return true;
-    }
-
-    const bool external_request_phase =
-        degrade_external_enable_ && !degrade_external_skip_ &&
-        !degrade_external_exhausted_ && goal_request_pub_ &&
-        goal_request_pub_->get_subscription_count() > 0;
-    if (!external_request_phase)
-      RCLCPP_INFO(node_->get_logger(),
-                "[fsm] event=goal_degraded rid=%llu from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f) shift=%.2fm",
-                static_cast<unsigned long long>(replan_rid_),
-                goal_pt(0), goal_pt(1), goal_pt(2),
-                degraded(0), degraded(1), degraded(2), shift);
-
-    if (degrade_external_enable_ && !degrade_external_skip_ &&
-        !degrade_external_exhausted_ && goal_request_pub_ &&
-        goal_request_pub_->get_subscription_count() > 0)
-    {
-      degrade_external_candidate_ = degraded;
-      if (degrade_request_original_first_ && !degrade_original_tried_)
-      {
-        degrade_phase_ = DegradePhase::RequestOriginal;
-        degrade_external_goal_ = goal_pt;
-      }
-      else
-      {
-        degrade_phase_ = DegradePhase::RequestDegraded;
-        degrade_external_goal_ = degraded;
-      }
-      wait_kind_ = GlobalWaitKind::Degrade;
-      degrade_external_pending_ = true;
-      degrade_external_attempts_ = 1;
-      degrade_external_deadline_ =
-          node_->now() + rclcpp::Duration::from_seconds(degrade_external_timeout_);
-      const char *why = (degrade_phase_ == DegradePhase::RequestOriginal)
-                            ? "degrade_original" : "degrade";
-      if (publishGoalRequest(degrade_external_goal_, why))
-      {
-        if (have_odom_) callEmergencyStop(odom_pos_);
-        return false;
-      }
-      degrade_external_pending_ = false;
-      wait_kind_ = GlobalWaitKind::None;
-      degrade_phase_ = DegradePhase::None;
-    }
-
-    // 降级点成为新目标：规划、到达判定都以它为准。
-    //   先保存旧任务目标状态：下面任一重建步骤失败时必须整体回滚，
-    //   否则 mission_goal_pt_ 会停留在降级点，而 mission_goal_degraded_ 已回滚为
-    //   false，到达判定会拿一个"并未真正采用的降级点"做基准。
-    const Eigen::Vector3d saved_end_pt = end_pt_;
-    const Eigen::Vector3d saved_reference_end_pt = reference_end_pt_;
-    const Eigen::Vector3d saved_mission_goal_pt = mission_goal_pt_;
-    const bool saved_degraded = mission_goal_degraded_;
-    const bool saved_truncated = mission_goal_truncated_;
-    const bool saved_have_truncated_pt = have_truncated_reachable_pt_;
-    const Eigen::Vector3d saved_truncated_pt = truncated_reachable_pt_;
-    end_pt_ = degraded;
-    mission_goal_pt_ = degraded;
-    mission_goal_degraded_ = true;
-    mission_goal_truncated_ = false;
-    truncated_reachable_pt_ = degraded;
-    have_truncated_reachable_pt_ = true;
-
-    auto rollback_goal_state = [&]() {
-      end_pt_ = saved_end_pt;
-      reference_end_pt_ = saved_reference_end_pt;
-      mission_goal_pt_ = saved_mission_goal_pt;
-      mission_goal_degraded_ = saved_degraded;
-      mission_goal_truncated_ = saved_truncated;
-      have_truncated_reachable_pt_ = saved_have_truncated_pt;
-      truncated_reachable_pt_ = saved_truncated_pt;
-    };
-
-    // 【必须在降级点确定后立刻重建全局轨迹】
-    //   否则 getLocalTarget 仍从旧轨迹取样，前视点还指着原障碍终点，
-    //   于是降级成功后紧接着就报 no_free_target（实测 go2 在同一毫秒内
-    //   连续失败、直到任务被放弃）。
-    //   放在这里而不是调用方，是因为这条路径有两个入口：
-    //     · callReboundReplan 入口（会自己重建，但只在首次降级时走到）
-    //     · adjustGlobalTargetIfOccupied（原本完全不重建）
-    //   统一到这里，两处都正确。
-    // mode3 的终点每 tick 由 getLocalTarget / monitorReferenceTransform 从
-    //   reference_end_pt_ 重算。必须同步写回，否则降级点立刻被覆盖回原目标
-    //   （实测 go2：降级成功后同一毫秒内 getLocalTarget 报 no_free_target）。
-    //
-    //   写回失败时**必须整体回滚**，不能只跳过写回：
-    //     end_pt_ 已是降级点、mission_goal_degraded_ 也已置 true，
-    //     但到下个 tick monitorReferenceTransform() 会做
-    //       end_pt_ = current * reference_end_pt_   （reference_end_pt_ 仍是原目标）
-    //       mission_goal_pt_ = end_pt_              （连任务目标也一起打回）
-    //     于是到达判定指向原目标、而 mission_goal_degraded_ 让
-    //     goal_is_final 成立 → 既到不了、也不会重新降级，任务卡死。
-    //   global_data_ 已是 world 系（resume 的 world 快照）时，没有"参考系"可写回，
-    //   end_pt_ 本身就是 world 系，直接写 reference_end_pt_ 即可。
-    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !global_frame_is_world_)
-    {
-      Eigen::Isometry3d ref_to_world;
-      if (!lookupReferenceTransform(ref_to_world))
-      {
-        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                             "[fsm] event=goal_degrade_rollback rid=%llu reason=tf_unavailable to=(%.2f,%.2f)",
-                             static_cast<unsigned long long>(replan_rid_), degraded(0), degraded(1));
-        rollback_goal_state();
-        return false;
-      }
-      reference_end_pt_ = ref_to_world.inverse() * end_pt_;
-    }
-    else
-    {
-      // world 系（或非 mode3）：参考系就是 world，目标即 end_pt_
-      reference_end_pt_ = end_pt_;
-    }
-
-    const bool rebuilt = planner_manager_->planGlobalTraj(
-        start_pt_, start_vel_, start_acc_, end_pt_,
-        Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
-    if (!rebuilt)
-    {
-      // 重建失败（典型：起点还在膨胀层里）。此时不能宣称降级成功，
-      //   否则 getLocalTarget 会用旧轨迹取样并报 no_free_target。
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "[fsm] event=goal_degrade_rollback rid=%llu reason=global_traj_failed to=(%.2f,%.2f)",
-                           static_cast<unsigned long long>(replan_rid_), degraded(0), degraded(1));
-      rollback_goal_state();
-      return false;
-    }
-    // 这次重建用的是 world 系的 start_pt_/end_pt_，global_data_ 现在是 world 轨迹。
-    //   必须同步口径，否则 mode3 下 getLocalTarget() 会再乘一次 reference_to_world，
-    //   局部目标被二次变换到错误位置。
-    global_frame_is_world_ = true;
-    reference_end_pt_ = end_pt_;
-    planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
-    // 判定基准变了，已进入的"到达候选"要重新计
-    resetArrivalCandidate();
-    // 降级成功是"已修复"的事件，不是待处理故障：
-    //   status_reasons_ 的语义是"当前还有哪些未解决的问题"，供上层诊断。
-    //   这里若记 TARGET_OCCUPIED，会在"同轮规划仍失败"时被累积，
-    //   超时后上报成 failed；更糟的是它属硬错误，一旦打开
-    //   fsm.status_latch_hard_error 就会把一次成功的降级锁存成 error，直到重启节点。
-    ++degrade_count_;
-    return true;
-  }
-
   bool SCANReplanFSM::adjustGlobalTargetIfOccupied()
   {
-    // 取出地图和全局轨迹数据
     auto map = planner_manager_->grid_map_;
     auto &global_data = planner_manager_->global_data_;
     const double duration = global_data.global_duration_;
-    // 没有地图、或轨迹太短 → 无需调整，直接当成功
     if (!map || duration < 1e-3)
       return true;
 
-    // 从轨迹末端开始，按 0.05 秒间隔采样
+    // mode3 的 global_data_ 在参考系，必须先换算到 world 再查地图。
+    // TF 暂时不可用时不在这里判障，交给 getLocalTarget() 的 TF 保护；
+    // 下次 REPLAN 再判断，避免把暂时没 TF 误判成目标不可达。
+    bool tf_ok = true;
+    Eigen::Isometry3d reference_to_world = Eigen::Isometry3d::Identity();
+    if (!global_frame_is_world_)
+      reference_to_world = effectiveReferenceTransform(tf_ok);
+    if (!tf_ok)
+      return true;
+    auto toWorld = [&](const Eigen::Vector3d &pt) {
+      return scan_planner::referencePointToWorld(
+          reference_to_world, pt, global_frame_is_world_);
+    };
+
     constexpr double sample_dt = 0.05;
     const int sample_num = std::max(1, static_cast<int>(std::ceil(duration / sample_dt)));
-    // 轨迹最后一个点（原始终点）
-    const Eigen::Vector3d final_pt = global_data.global_traj_.evaluate(duration);
-    // 终点的前一个采样点（用来估计朝向）
-    const Eigen::Vector3d final_prev = global_data.global_traj_.evaluate(duration * (sample_num - 1) / sample_num);
+    const Eigen::Vector3d final_pt_ref = global_data.global_traj_.evaluate(duration);
+    const Eigen::Vector3d final_prev_ref =
+        global_data.global_traj_.evaluate(duration * (sample_num - 1) / sample_num);
+    const Eigen::Vector3d final_pt = toWorld(final_pt_ref);
+    const Eigen::Vector3d final_prev = toWorld(final_prev_ref);
 
-    // 先在目标四周搜（tryDegradeTarget 内部判定是否需要）
-    // 【快速验证】反应模式关闭目标降级，保持原有配置值不变。
-    if (!reactive_mode_ && tryDegradeTarget(final_pt))
+    // 原始策略：终点不在滑动地图内(-1)或本身空闲(0)都不处理。
+    if (map->getInflateOccupancy(final_pt, estimateYawFromSegment(final_prev, final_pt)) <= 0)
       return true;
 
-    // 四周搜不到 → 沿轨迹往回退，找最后一个能站的点
-    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-                         "[fsm] event=goal_degrade_fallback rid=%llu reason=no_reachable_point radius=%.1fm",
-                         static_cast<unsigned long long>(replan_rid_), goal_degrade_radius_);
-    const int final_occ = map->getInflateOccupancy(final_pt, estimateYawFromSegment(final_prev, final_pt));
-    if (final_occ <= 0)
-      return true;
-
+    // 原始策略：沿全局轨迹从末端向前回退，找最后一个自由点，直接改 end_pt_。
     for (int i = sample_num; i >= 0; --i)
     {
       const double t = duration * i / sample_num;
       const double prev_t = duration * std::max(0, i - 1) / sample_num;
-      const Eigen::Vector3d pt = global_data.global_traj_.evaluate(t);
-      const Eigen::Vector3d prev_pt = global_data.global_traj_.evaluate(prev_t);
+      const Eigen::Vector3d pt_ref = global_data.global_traj_.evaluate(t);
+      const Eigen::Vector3d prev_ref = global_data.global_traj_.evaluate(prev_t);
+      const Eigen::Vector3d pt = toWorld(pt_ref);
+      const Eigen::Vector3d prev_pt = toWorld(prev_ref);
+      if (map->getInflateOccupancy(pt, estimateYawFromSegment(prev_pt, pt)) != 0)
+        continue;
 
-      if (map->getInflateOccupancy(pt, estimateYawFromSegment(prev_pt, pt)) == 0)
-      {
-        // 只截断轨迹时长，不改 end_pt_：
-        //   end_pt_ 被就地改成半路点后再没人还原，getLocalTarget 会一直返回它，
-        //   靠近 0.2 m 就必然报 CLOSE_TO_GOAL（确定性失败）。
-        mission_goal_truncated_ = true;
-        setStatusReason(ReplanFailure::TARGET_OCCUPIED);
-        // 记住这个可达点：重建全局轨迹时用它当终点，否则又会回到障碍处
-        truncated_reachable_pt_ = pt;
-        have_truncated_reachable_pt_ = true;
-        global_data.global_duration_ = t;
-        global_data.last_progress_time_ = std::min(global_data.last_progress_time_, t);
-        RCLCPP_INFO(node_->get_logger(),
-                    "[fsm] event=goal_truncated rid=%llu from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f)",
-                    static_cast<unsigned long long>(replan_rid_),
-                    end_pt_(0), end_pt_(1), end_pt_(2), pt(0), pt(1), pt(2));
-        return true;
-      }
+      end_pt_ = pt;
+      // 当前状态机和到达判定读 mission_goal_pt_，必须与新 end_pt_ 同步；
+      // status_goal_ref_ 仍保留"下发的原始目标"，用于重复路径/新目标判定。
+      mission_goal_pt_ = pt;
+      // mode3 由 monitorReferenceTransform 每拍从 reference_end_pt_ 重算 end_pt_，
+      //   不回写参考系终点就会被下一拍覆盖回被占原点。
+      reference_end_pt_ = pt_ref;
+      global_data.global_duration_ = t;
+      global_data.last_progress_time_ = std::min(global_data.last_progress_time_, t);
+      resetArrivalCandidate();
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=goal_endpoint_adjusted rid=%llu from=(%.2f,%.2f,%.2f) "
+                  "to=(%.2f,%.2f,%.2f) t=%.2f",
+                  static_cast<unsigned long long>(replan_rid_),
+                  final_pt(0), final_pt(1), final_pt(2),
+                  pt(0), pt(1), pt(2), t);
+      return true;
     }
 
-    // 整条轨迹都找不到可用点 → 报错返回失败
     RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
                           "[fsm] event=goal_unreachable rid=%llu reason=no_free_point",
                           static_cast<unsigned long long>(replan_rid_));
@@ -1430,34 +1108,6 @@ namespace scan_planner
     }
     // 走到这里说明这条路径马上要被正式消费，之前挂起的 pending 到此结束
     pending_path_ = false;
-    // 降级请求的响应：不能当成新任务，只校验终点/坐标系。
-    const bool is_degrade_response = degrade_external_pending_;
-    const bool degrade_response_original =
-        (degrade_phase_ == DegradePhase::RequestOriginal);
-    if (is_degrade_response)
-    {
-      if (msg->header.frame_id != global_goal_frame_)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "[fsm] event=degrade_path_rejected reason=frame frame=%s expect=%s",
-                    msg->header.frame_id.c_str(), global_goal_frame_.c_str());
-        return;
-      }
-      const double endpoint_err = (waypoints.back() - degrade_external_goal_).norm();
-      if (endpoint_err > degrade_endpoint_tolerance_)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "[fsm] event=degrade_path_rejected reason=endpoint err=%.2fm tol=%.2fm",
-                    endpoint_err, degrade_endpoint_tolerance_);
-        return;
-      }
-      status_goal_ref_ = waypoints.back();
-      status_goal_valid_ = true;
-      degrade_external_pending_ = false;
-      degrade_phase_ = DegradePhase::None;
-      wait_kind_ = GlobalWaitKind::None;
-    }
-
     // 运行状态：目标变了、重复路径、或"已到达(idle)"后又来路径 → 都算新目标事件。
     //   goal_changed 单独记：它是"任务级目标状态（截断/降级标记）要不要重置"的唯一依据。
     const bool goal_moved =
@@ -1535,14 +1185,14 @@ namespace scan_planner
       // 【V3】到达判定基准 = 任务的真实最终目标（参考系下记录，换到 world 后再用）。
       //   end_pt_ 之后会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写。
       //
-      // 【降级幂等】只有"目标真的换了"才清降级/截断标记。
+      // 【目标幂等】只有目标真的换了才重置任务级目标状态。
       //   外部全局规划器会周期性重发同一条路径（见本函数上方注释），
-      //   若无条件清零，每收到一次就会重新降级一次 —— 实测同一目标被降级
-      //   3~5 次，且落点在小范围内漂移（-5.58,7.13 / -5.42,7.18 …）。
+      //   若无条件清零会反复重置任务级状态（旧逻辑下曾出现重复降级）。
+      //   现在目标被占由 adjust 沿轨迹回退，不再做目标附近搜索。
       //
       //   这里**不能**用 is_resume 一刀切：resume 第 1 级重放的 last_global_path_
       //   可能正是"暂停期间换过的新目标"，此时旧任务的 truncated/degraded 标记会
-      //   带进新任务，而到达判定读的正是 truncated_reachable_pt_（见 updatePlannerStatus）
+      //   带进新任务，而到达判定读的仍是旧目标。
       //   → 机器人还在旧截断点附近时会对新目标误报 goal_reached。
       //   "目标是否变了"比"是不是 resume"更本质，因此只认 goal_changed。
       if (goal_changed)
@@ -1559,30 +1209,6 @@ namespace scan_planner
         // 任务的真实最终目标（world 系），到达判定只看它
         mission_goal_pt_ = end_pt_;
         status_target_valid_ = true;
-        if (is_degrade_response && !degrade_response_original)
-        {
-          const bool first_degrade = !mission_goal_degraded_;
-          mission_goal_degraded_ = true;
-          mission_goal_truncated_ = false;
-          truncated_reachable_pt_ = end_pt_;
-          have_truncated_reachable_pt_ = true;
-          degrade_external_attempts_ = 0;
-          degrade_external_skip_ = false;
-          degrade_external_exhausted_ = false;
-          if (first_degrade) ++degrade_count_;
-          RCLCPP_INFO(node_->get_logger(),
-                      "[fsm] event=goal_degraded rid=%llu to=(%.2f,%.2f,%.2f) reason=external_applied",
-                      static_cast<unsigned long long>(replan_rid_), end_pt_.x(), end_pt_.y(),
-                      end_pt_.z());
-          resetArrivalCandidate();
-        }
-        else if (is_degrade_response && degrade_response_original)
-        {
-          degrade_original_tried_ = true;
-          degrade_external_attempts_ = 0;
-          degrade_external_skip_ = false;
-          degrade_external_exhausted_ = false;
-        }
       }
       else
       {
@@ -1591,7 +1217,7 @@ namespace scan_planner
 
       // 【world 系路径快照】供 resume 时参考 TF 已不可用的兜底。
       //   这里保存**完整**路径的 world 坐标；若之后发生截断，
-      //   applyExternalStop() 锁存时会按截断点裁剪（那时截断标记才是最终值）。
+      //   目标回退后的实际终点以 mission_goal_pt_ 为准。
       //   （global_frame_is_world_ 已在本函数开头置 false，此处不再重复。）
       if (have_ref)
       {
@@ -2258,9 +1884,7 @@ namespace scan_planner
     {
       const double speed_now = odom_vel_.norm();
       // 与 task_status 的到达基准保持一致：截断时看可达点，否则看任务真实终点。
-      const Eigen::Vector3d &arrival_ref =
-          (mission_goal_truncated_ && have_truncated_reachable_pt_) ? truncated_reachable_pt_
-                                                                   : mission_goal_pt_;
+      const Eigen::Vector3d &arrival_ref = mission_goal_pt_;
       bool candidate_active = status_hold_since_.nanoseconds() != 0;
 
       // 目标在 world 系里被修正/降级/截断后移动了明显距离：旧候选作废。
@@ -2707,7 +2331,7 @@ namespace scan_planner
     if (have_odom_)
       callEmergencyStop(odom_pos_);
     // 【锁存任务目标】必须在清 end_pt_/global_data_ 之前取，且与到达判定同一口径：
-    //   目标被截断时用 truncated_reachable_pt_（原目标不可达），
+    //   目标被 adjust 回退后，resume 使用更新后的 mission_goal_pt_。
     //   否则用 mission_goal_pt_（降级后它已被改写成落点）。
     //   没有任务目标时必须清掉旧锁存，否则 resume 会把上一个已完成的任务重新拉起来。
     // 只有"目标真的换算到 world 系"过才锁存：mission_goal_pt_ 在 TF 从未就绪时
@@ -2716,9 +2340,7 @@ namespace scan_planner
     {
       if (status_target_valid_)
       {
-        resume_goal_pt_ = (mission_goal_truncated_ && have_truncated_reachable_pt_)
-                              ? truncated_reachable_pt_
-                              : mission_goal_pt_;
+        resume_goal_pt_ = mission_goal_pt_;
         // 只校验有限性：世界原点 (0,0,0) 是合法目标，不能拿坐标值当"有没有目标"的标志
         have_resume_goal_ = resume_goal_pt_.allFinite();
       }
@@ -2744,23 +2366,6 @@ namespace scan_planner
     }
     // 【裁剪 world 快照】路径若曾被截断，快照只保留到可达点的前缀，
     //   否则 resume 第 2 级会把轨迹重新拉回不可达的原终点。
-    if (mission_goal_truncated_ && have_truncated_reachable_pt_ &&
-        resume_waypoints_.size() >= 2)
-    {
-      size_t cut = 0;
-      double best = std::numeric_limits<double>::max();
-      for (size_t i = 0; i < resume_waypoints_.size(); ++i)
-      {
-        const double d = (resume_waypoints_[i] - truncated_reachable_pt_).norm();
-        if (d < best)
-        {
-          best = d;
-          cut = i;
-        }
-      }
-      resume_waypoints_.resize(cut + 1);
-      resume_waypoints_.back() = truncated_reachable_pt_;  // 精确对齐到可达点
-    }
     if (!status_fatal_)
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
     // 清全局参考轨迹
@@ -2905,7 +2510,7 @@ namespace scan_planner
     if (path_belongs_to_task && last_global_path_ && !last_global_path_->poses.empty() && ref_tf_ok)
     {
       RCLCPP_INFO(node_->get_logger(), "External RESUME: rebuilding from cached /global_path");
-      // is_resume=true：同一个任务继续；是否重置降级/截断标记由 goal_changed 决定
+      // is_resume=true：同一个任务继续；是否重置任务级目标状态由 goal_changed 决定
       pathCallback(last_global_path_, /*is_resume=*/true);
       // 必须同时确认"参考轨迹可用"且"目标已换算到 world 系"，
       // 否则 getLocalTarget 会在 duration<=0 或 TF 不可用时退化。
@@ -2991,7 +2596,7 @@ namespace scan_planner
       return false;
 
     // 起点用机器人当前实测位置，并且必须写回成员：随后的
-    //   adjustGlobalTargetIfOccupied → tryDegradeTarget 会用 start_pt_/start_vel_/
+    //   adjustGlobalTargetIfOccupied 会用 start_pt_/start_vel_/
     //   start_acc_ 重建全局轨迹，留着上一个任务的起点会造出一条从旧起点出发的路径。
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
@@ -3012,7 +2617,6 @@ namespace scan_planner
     reference_end_pt_ = end_pt_;  // world 系即参考系
     have_target_ = true;
     have_new_target_ = true;
-    if (!mission_goal_degraded_)
       mission_goal_pt_ = end_pt_;
 
     // 目标仍可能落在障碍里 → 走一遍既有的降级/截断处理。
@@ -3038,7 +2642,7 @@ namespace scan_planner
     invalidateTaskTarget();
 
     // 起点用当前实测状态（暂停期间机器人可能已经动过/被推过），并且必须写回成员：
-    //   随后的 adjustGlobalTargetIfOccupied → tryDegradeTarget 会用
+    //   随后的 adjustGlobalTargetIfOccupied 会用
     //   start_pt_/start_vel_/start_acc_ 重建全局轨迹。
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
@@ -3057,7 +2661,6 @@ namespace scan_planner
 
     have_target_ = true;
     have_new_target_ = true;
-    if (!mission_goal_degraded_)
       mission_goal_pt_ = end_pt_;
 
     // 目标仍可能落在障碍里 → 走一遍既有的降级/截断处理；
@@ -3535,7 +3138,7 @@ namespace scan_planner
     }
 
     // 【重置任务级目标状态】必须放在 requestGlobalReplan 之后：
-    //   它靠 mission_goal_truncated_ 判断"截断任务不该再请求全局重规划"，
+    //   目标状态在失败收尾时清理。
     //   提前清掉会改变这条既有行为。
     clearMissionGoalState();
   }
@@ -3645,13 +3248,6 @@ namespace scan_planner
     //   结果不会变（地图没变），只会白白消耗请求额度。
     //   注意与降级区分：降级时 mission_goal_pt_ 已改写成**可达**的落点，
     //   此时请求是合理的；截断时它仍是原始不可达目标，请求必然失败。
-    if (mission_goal_truncated_)
-    {
-      RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=global_replan_skip reason=%s cause=goal_truncated rid=%llu",
-                  reason, static_cast<unsigned long long>(replan_rid_));
-      return false;
-    }
     // 同一目标的请求次数上限：用尽后停手，等人工介入
     if (global_replan_requests_ >= global_replan_max_requests_)
     {
@@ -3781,11 +3377,6 @@ namespace scan_planner
     //   超宽限时切 EMERGENCY_STOP，而那个状态的 TF 恢复分支必须能继续跑到。
     (void)reference_ok;
 
-    if (degrade_external_pending_)
-    {
-      handleDegradeExternalWait();
-      return;
-    }
 
     // 【到达统一收口】goal_reached 一旦发出（status_is_stop_），就结束本段任务。
     //   不能只在 EXEC_TRAJ 里消费：到达时 FSM 可能停在 GEN_NEW_TRAJ / REPLAN_TRAJ
@@ -3981,11 +3572,9 @@ namespace scan_planner
       //   （status_goal_tol_exit_），或者先被急停打断过（本分支在急停期间整体跳过，
       //   而 updatePlannerStatus 会把候选计时清零）。继续空等只能等到超时，
       //   然后按 STUCK_GIVEUP 报 failed——但"回到规划/重建"才是正确动作。
-      //   判定基准与到达判定同口径：截断时用 truncated_reachable_pt_。
+      //   判定基准与到达判定同口径：使用 mission_goal_pt_。
       {
-        const Eigen::Vector3d arrival_ref =
-            (mission_goal_truncated_ && have_truncated_reachable_pt_) ? truncated_reachable_pt_
-                                                                     : mission_goal_pt_;
+        const Eigen::Vector3d arrival_ref = mission_goal_pt_;
         const double d_goal = (arrival_ref.head<2>() - odom_pos_.head<2>()).norm();
         if (status_hold_since_.nanoseconds() == 0 && d_goal > status_goal_tol_exit_)
         {
@@ -4527,11 +4116,10 @@ namespace scan_planner
     //   停在截断点就是**正常完成**（本来就去不了原目标），不能当失败无限重试。
     const bool close_to_goal_case = (std::string(reason) == "CLOSE_TO_GOAL");
     // 【问题1修正】这两类情形走到尽头就是**正常完成**，不能当成"局部目标退化"：
-    //   - mission_goal_degraded_  ：目标已不可达，走到了最近的可行点；
-    //   - mission_goal_truncated_ ：轨迹已沿原路截断到最后一个可达点。
+    //   目标被 adjust 调整后，mission_goal_pt_ 已是实际终点；
+    //   不再把 CLOSE_TO_GOAL 当作“局部目标退化”失败。
     //   原写法 `!truncated || degraded` 会把 degraded 送进失败分支（注释与语义相反）。
-    const bool goal_is_final = mission_goal_degraded_ || mission_goal_truncated_;
-    if (close_to_goal_case && status_target_valid_ && !goal_is_final &&
+    if (close_to_goal_case && status_target_valid_ &&
         (mission_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() > status_goal_tol_exit_)
     {
       ++replan_fail_count_;
@@ -4553,8 +4141,7 @@ namespace scan_planner
       close_to_goal_waiting_ = true;
       // 记录等待起点：主循环的该分支会每拍提前 return，必须靠超时兜底防止停摆。
       close_to_goal_wait_since_ = node_->now();
-      const char *wait_reason = mission_goal_degraded_ ? "goal_degraded" :
-                                (mission_goal_truncated_ ? "goal_truncated" : "goal_final");
+      const char *wait_reason = "goal_final";
       RCLCPP_INFO(node_->get_logger(),
                   "[fsm] event=close_to_goal_wait_arrival rid=%llu reason=%s dist=%.2fm",
                   static_cast<unsigned long long>(replan_rid_), wait_reason,
@@ -4686,9 +4273,13 @@ namespace scan_planner
       start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
       start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
-      // 【问题3修正】mode3 的降级已统一放在 callReboundReplan() 入口处
-      //   （在 getLocalTarget 之前，否则前视点被围时根本走不到降级）。
-      //   这里不再重复调用。
+      // 【原始策略】每次 mode3 REPLAN 前先检查任务终点；末端被占则沿轨迹回退，
+      //   直接改 end_pt_；不再在这里做目标附近降级。
+      if (!adjustGlobalTargetIfOccupied())
+      {
+        setStatusReason(ReplanFailure::TARGET_OCCUPIED);
+        return false;
+      }
       bool success = callReboundReplan(false, false);
       if (!success)
       {
@@ -4723,9 +4314,7 @@ namespace scan_planner
     // 重新生成一条“从当前位置到终点”的全局参考轨迹
     // 若目标此前被判为"不可达、轨迹已截断"，则重建到那个可达点，
     // 避免每轮都把轨迹重新拉回真实目标（障碍处）→ 重复截断。
-    const Eigen::Vector3d replan_end_pt =
-        (mission_goal_truncated_ && have_truncated_reachable_pt_) ? truncated_reachable_pt_
-                                                                 : end_pt_;
+    const Eigen::Vector3d replan_end_pt = end_pt_;
     if (!planner_manager_->planGlobalTraj(
             start_pt_,
             start_vel_,
@@ -5084,30 +4673,9 @@ namespace scan_planner
                            planner_manager_ ? planner_manager_->local_data_.traj_id_ : -1,
                            replanFailureToString(r), replan_fail_count_, max_replan_fail_count_);
     };
-    // 目标不可达时换成附近能站的点（必须在 getLocalTarget 之前：
-    //   目标被围死时前视点往往也被围，getLocalTarget 会先失败返回）
-    if (!reactive_mode_ && !mission_goal_degraded_ && goal_degrade_radius_ > 0.0 &&
-        tryDegradeTarget(end_pt_) && mission_goal_degraded_)
-    {
-      // mode3 的终点由 monitorReferenceTransform 每 tick 从 reference_end_pt_ 重算，
-      //   写回参考系后才不会被覆盖回原目标。
-      //   global_frame_is_world_ 时参考系就是 world，直接写 end_pt_（与 tryDegradeTarget 一致），
-      //   否则会把已经是 world 系的目标再做一次逆变换。
-      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
-      {
-        if (global_frame_is_world_)
-        {
-          reference_end_pt_ = end_pt_;
-        }
-        else
-        {
-          Eigen::Isometry3d ref_to_world;
-          if (lookupReferenceTransform(ref_to_world))
-            reference_end_pt_ = ref_to_world.inverse() * end_pt_;
-        }
-      }
-      // 全局轨迹的重建已在 tryDegradeTarget 内部完成（两个入口统一处理）
-    }
+    // 【原始策略】不再在每次重规划里做目标附近降级；任务终点被占由
+    //   adjustGlobalTargetIfOccupied() 沿全局轨迹回退并改 end_pt_。
+    //   getLocalTarget() 的局部目标 fallback 走原始内联前后搜索。
 
     // 第一步：从全局轨迹上取“前方 planning_horizon 处”的点作为局部目标；
     // 参考路径模式下若拿不到参考系变换会返回 false，本轮规划直接放弃
@@ -5155,7 +4723,7 @@ namespace scan_planner
       // 与 updateExecutionProgress 使用同一把尺子：局部目标距离
       const Eigen::Vector3d goal0 = (local_target_pt_.head<2>().squaredNorm() > 1e-6)
                                         ? local_target_pt_
-                                        : end_pt_;
+                                     : end_pt_;
       exec_best_dist_ = (goal0.head<2>() - odom_pos_.head<2>()).norm();
       exec_best_tproj_ = 0.0;
       exec_no_progress_ = false;
@@ -5793,7 +5361,7 @@ namespace scan_planner
     }
     auto toWorld = [&](const Eigen::Vector3d &reference_point) {
       // global_frame_is_world_ 为 true 时 global_data_ 已经是 world 快照
-      //   （目标降级后重建），不能再乘一次 reference_to_world。
+      //   （目标被 adjust 调整后重建），不能再乘一次 reference_to_world。
       return scan_planner::referencePointToWorld(
           reference_to_world, reference_point, global_frame_is_world_);
     };
@@ -5866,55 +5434,66 @@ namespace scan_planner
       return planner_manager_->grid_map_->getInflateOccupancy(pt, estimateYawFromSegment(odom_pos_, pt));
     };
 
-    // 替代点不能贴着机器人：否则 reboundReplan 会按 CLOSE_TO_GOAL 早退，
-    // 形成“目标太近 → 不规划 → 目标仍太近”的自锁。
-    // 全局终点本身即使很近也是合法到达，不受这个下限约束。
-    const double min_target_dist =
-        std::max(0.30, 2.0 * planner_manager_->pp_.ctrl_pt_dist);
-    auto acceptableTarget = [&](const Eigen::Vector3d &pt, double t) {
-      if (targetOccupancy(pt) != 0)
-        return false;
-      return scan_planner::targetFarEnough(
-          pt, t, duration, start_pt_, min_target_dist);
-    };
-
-    // 如果局部目标恰好落在障碍里 → 在受限窗口内找一个“能站人”的替代点
+    // 【原始策略】局部目标被占：沿全局轨迹从 target_t 开始前/后搜索第一个自由点。
+    //   不限制 1.5m 弧长、不限制 z span/z step、不做“离机器人太近”过滤；
+    //   找不到自由点时保留原局部目标继续规划（不返回 NO_FREE_TARGET）。
     if (targetOccupancy(local_target_pt_) != 0)
     {
       const Eigen::Vector3d original_target = local_target_pt_;
       const double original_target_t = target_t;
-      scan_planner::FallbackLimits fallback_limits;
-      fallback_limits.max_arc_distance = fallback_max_arc_;
-      fallback_limits.max_z_span = fallback_max_z_span_;
-      fallback_limits.max_z_step = fallback_max_z_step_;
-      const auto fallback = scan_planner::findFallbackTarget(
-          world_path, duration, t_proj, target_t, t_step,
-          acceptableTarget, traj_end_pt, fallback_limits);
-      if (fallback.found)
+      bool found = false;
+      double adjusted_t = target_t;
+      Eigen::Vector3d adjusted_target = original_target;
+      const double backward_limit = std::max(0.0, t_proj);
+      for (double dt = 0.0; dt <= duration; dt += t_step)
       {
-        setLocalTarget(fallback.point, fallback.t,
-                       fallback.t >= duration - 1e-3, target_t);
-        const double jump = (fallback.point - original_target).norm();
-        const double dz = fallback.point.z() - original_target.z();
+        const double t_forward = target_t + dt;
+        if (t_forward <= duration)
+        {
+          const Eigen::Vector3d pt = world_path(t_forward);
+          if (targetOccupancy(pt) == 0)
+          {
+            found = true;
+            adjusted_t = t_forward;
+            adjusted_target = pt;
+            break;
+          }
+        }
+        const double t_backward = target_t - dt;
+        if (t_backward >= backward_limit)
+        {
+          const Eigen::Vector3d pt = world_path(t_backward);
+          if (targetOccupancy(pt) == 0)
+          {
+            found = true;
+            adjusted_t = t_backward;
+            adjusted_target = pt;
+            break;
+          }
+        }
+      }
+      if (found)
+      {
+        setLocalTarget(adjusted_target, adjusted_t,
+                       adjusted_t >= duration - 1e-3, target_t);
+        const double jump = (adjusted_target - original_target).norm();
+        const double dz = adjusted_target.z() - original_target.z();
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
                              "[fsm] event=local_target_fallback rid=%llu from=(%.2f,%.2f,%.2f) "
                              "to=(%.2f,%.2f,%.2f) jump=%.2fm dz=%.2fm t=%.2f->%.2f",
                              static_cast<unsigned long long>(replan_rid_),
                              original_target(0), original_target(1), original_target(2),
-                             fallback.point(0), fallback.point(1), fallback.point(2),
-                             jump, dz, original_target_t, fallback.t);
+                             adjusted_target(0), adjusted_target(1), adjusted_target(2),
+                             jump, dz, original_target_t, adjusted_t);
       }
       else
       {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                             "[fsm] event=local_target_no_fallback rid=%llu "
-                             "from=(%.2f,%.2f,%.2f) max_arc=%.2fm max_z_span=%.2fm "
-                             "max_z_step=%.2fm",
+                             "[fsm] event=local_target_no_fallback rid=%llu target=(%.2f,%.2f,%.2f) "
+                             "reason=no_free_point (original forward/back search, keep occupied target)",
                              static_cast<unsigned long long>(replan_rid_),
-                             original_target(0), original_target(1), original_target(2),
-                             fallback_max_arc_, fallback_max_z_span_, fallback_max_z_step_);
-        last_target_failure_ = ReplanFailure::NO_FREE_TARGET;
-        return false;
+                             original_target(0), original_target(1), original_target(2));
+        // 原始仓库行为：保留被占的 local_target_pt_，继续交给优化器。
       }
       // 局部目标只影响“这一轮往哪走”，不改全局路径与最终终点。
     }
