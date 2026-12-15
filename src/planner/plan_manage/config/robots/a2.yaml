@@ -35,8 +35,8 @@ scan_planner_node:
     # 硬上限：给地形档的平地 1.0 留空间；关闭档由 fsm.speed_off=0.75 控制。
     manager.max_vel: 1.0
     optimization.max_vel: 1.0
-    manager.max_acc: 1.5
-    optimization.max_acc: 1.5
+    manager.max_acc: 0.5
+    optimization.max_acc: 0.5
     # 局部滑动地图尺寸(米)与更新范围(米)
     grid_map.sliding_map_size_x: 12.0
     grid_map.sliding_map_size_y: 12.0
@@ -67,12 +67,12 @@ scan_planner_node:
 closed_loop_controller:
   ros__parameters:
     # 闭环控制器的前进速度上限(米/秒)
-    # 硬上限 1.0；关闭地形限速时由 speed_limit=0.75 收窄。
-    max_vx: 1.0
+    # 硬上限 2.5；关闭地形限速时由运行时 speed_limit（fsm.speed_off=0.75）收窄。
+    max_vx: 2.5
     # 关闭档 vy 使用绝对上限；地形档按 vx_limit/max_vx 缩放。
-    max_vy: 0.30
+    max_vy: 0.35
     # 转向角速度上限(弧度/秒)：不随地形速度缩放
-    max_vyaw: 0.80
+    max_vyaw: 1.0
 
 # 以下不是节点参数，由 run.launch.py 读取使用
 robot_topics:
