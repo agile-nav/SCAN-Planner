@@ -137,6 +137,9 @@ namespace scan_planner
     // 供“初始路径主段/剩余轨迹连接段”共用。
     bool sampleGlobalGuidePath(const Eigen::Vector3d &start, double ts,
                                std::vector<Eigen::Vector3d> &points);
+    // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
+    // 并在每次重规划前刷新到 A*。失败时清空，绝不沿用上一轮。
+    bool updateAStarHeightReference(const Eigen::Vector3d &start);
     // 把刚算出来的轨迹记录进 local_data_（开始时间、时长、轨迹本体等）
     void updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now);
     // 检查轨迹的速度/加速度有没有超出物理限制（超了说明这条轨迹不安全）

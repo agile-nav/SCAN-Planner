@@ -151,6 +151,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_escape_backup Eigen3::Eigen)
   endif()
 
+  # A* 高度参考：必须取当前全局参考轨迹的 world z，且不做起点混合。
+  ament_add_gtest(test_astar_height_reference test/test_astar_height_reference.cpp src/planner_manager.cpp)
+  if(TARGET test_astar_height_reference)
+    target_include_directories(test_astar_height_reference PRIVATE include)
+    ament_target_dependencies(test_astar_height_reference ${scan_planner_dependencies})
+    target_link_libraries(test_astar_height_reference Eigen3::Eigen)
+  endif()
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")

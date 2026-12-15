@@ -59,10 +59,6 @@ namespace scan_planner
     if (!node->has_parameter("optimization.astar_nearest_direction_enable"))
       node->declare_parameter<bool>("optimization.astar_nearest_direction_enable", true);
     astar_nearest_direction_enable_ = node->get_parameter("optimization.astar_nearest_direction_enable").as_bool();
-    // 【2.5D】优先 8 邻域 XY + 参考高度；失败自动回退 3D
-    if (!node->has_parameter("optimization.astar_2d_enable"))
-      node->declare_parameter<bool>("optimization.astar_2d_enable", true);
-    astar_2d_enable_ = node->get_parameter("optimization.astar_2d_enable").as_bool();
     // 【z 冻结】显式关闭优化器对 z 的兜底改写（默认 false，可用参数恢复）
     if (!node->has_parameter("optimization.z_lift_enable"))
       node->declare_parameter<bool>("optimization.z_lift_enable", false);
@@ -450,7 +446,6 @@ namespace scan_planner
       Eigen::Vector3d in(init_points.col(segment_ids[i].first)), out(init_points.col(segment_ids[i].second));
       // 开始 A* 搜索
       a_star_->setDiagContext(diag_rid_, static_cast<int>(i), diag_verbose_);
-      a_star_->setSearch2D(astar_2d_enable_);
       ASTAR_RET ret = a_star_->AstarSearch(grid_map_->getResolution(), in, out);
         if (ret != ASTAR_RET::SUCCESS)
         {
@@ -1297,7 +1292,6 @@ namespace scan_planner
           const std::pair<int, int> seg = queue[head++];
           const Eigen::Vector3d in(cps_.points.col(seg.first)), out(cps_.points.col(seg.second));
           a_star_->setDiagContext(diag_rid_, seg.first, diag_verbose_);
-          a_star_->setSearch2D(astar_2d_enable_);
           const ASTAR_RET ret = a_star_->AstarSearch(grid_map_->getResolution(), in, out);
           if (ret != ASTAR_RET::SUCCESS)
           {
