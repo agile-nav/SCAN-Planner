@@ -71,6 +71,20 @@ TEST(AstarHeightReference, ManagerUsesCurrentGlobalReferenceInWorld)
   EXPECT_LT(ref.front().x(), ref.back().x());
 }
 
+TEST(ReplanInitMode, CandidateOrderKeepsReuseGuideRandom)
+{
+  const auto with_reuse = scan_planner::replanCandidateOrder(true);
+  ASSERT_EQ(with_reuse.size(), 3u);
+  EXPECT_EQ(with_reuse[0], scan_planner::ReplanInitMode::kReuse);
+  EXPECT_EQ(with_reuse[1], scan_planner::ReplanInitMode::kGuide);
+  EXPECT_EQ(with_reuse[2], scan_planner::ReplanInitMode::kRandom);
+
+  const auto without_reuse = scan_planner::replanCandidateOrder(false);
+  ASSERT_EQ(without_reuse.size(), 2u);
+  EXPECT_EQ(without_reuse[0], scan_planner::ReplanInitMode::kGuide);
+  EXPECT_EQ(without_reuse[1], scan_planner::ReplanInitMode::kRandom);
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);

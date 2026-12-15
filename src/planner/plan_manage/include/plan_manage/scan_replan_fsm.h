@@ -494,8 +494,12 @@ namespace scan_planner
 
     // ---------- 辅助函数（内部使用） ----------
     /* helper functions */
-    bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
-    bool callReboundReplanImpl(bool flag_use_poly_init, bool flag_randomPolyTraj);
+    bool callReboundReplan(ReplanInitMode init_mode); // front-end and back-end method
+    bool callReboundReplanImpl(ReplanInitMode init_mode);
+    // 顺序尝试显式候选：reuse（若允许）→ guide → random；任一成功即停止。
+    bool tryReplanCandidates(bool allow_reuse);
+    // 同一目标下，当前是否存在可复用的上一条局部轨迹。
+    bool reuseCandidateAvailable();
     void handleReplanMemoryError(double plan_ms);
     bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
     bool planFromCurrentTraj();
