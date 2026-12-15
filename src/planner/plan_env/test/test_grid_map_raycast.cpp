@@ -15,6 +15,10 @@
 
 #include <Eigen/Eigen>
 
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/point_field.hpp>
+
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +33,26 @@ public:
     map.md_.ray_pos_ = ray_pos;
     map.md_.proj_points_.assign(points.begin(), points.end());
     map.md_.proj_points_cnt = static_cast<int>(points.size());
+  }
+
+  static void setSensorPose(GridMap &map, const Eigen::Vector3d &ray_pos)
+  {
+    map.md_.ray_pos_ = ray_pos;
+    map.md_.ray_q_.setIdentity();
+    map.md_.has_ray_pose_ = true;
+  }
+
+  static void cloud(GridMap &map,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg)
+  {
+    map.cloudCallback(msg);
+  }
+
+  static int projCount(GridMap &map) { return map.md_.proj_points_cnt; }
+
+  static Eigen::Vector3d projPoint(GridMap &map, int i)
+  {
+    return map.md_.proj_points_[static_cast<std::size_t>(i)];
   }
 
   static void raycast(GridMap &map) { map.raycastProcess(); }
@@ -107,6 +131,37 @@ struct Fixture
   }
 };
 
+// 构造一个最简 PointCloud2，供 cloudCallback 的过滤测试使用。
+sensor_msgs::msg::PointCloud2::SharedPtr makeCloud(
+    const std::vector<Eigen::Vector3d> &points)
+{
+  auto msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
+  msg->header.frame_id = "world";
+  msg->height = 1;
+  msg->width = static_cast<uint32_t>(points.size());
+  msg->point_step = 3 * sizeof(float);
+  msg->row_step = msg->point_step * msg->width;
+  msg->is_dense = true;
+  msg->fields.resize(3);
+  const char *names[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i)
+  {
+    msg->fields[i].name = names[i];
+    msg->fields[i].offset = static_cast<uint32_t>(i * sizeof(float));
+    msg->fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+    msg->fields[i].count = 1;
+  }
+  msg->data.resize(msg->row_step);
+  for (std::size_t i = 0; i < points.size(); ++i)
+  {
+    float xyz[3] = {static_cast<float>(points[i].x()),
+                    static_cast<float>(points[i].y()),
+                    static_cast<float>(points[i].z())};
+    std::memcpy(msg->data.data() + i * msg->point_step, xyz, sizeof(xyz));
+  }
+  return msg;
+}
+
 // B1：局部范围外的 hit 格，最终必须是 min，而不是 min+hit。
 TEST(GridMapRaycast, OutOfLocalHitEndsAtMin)
 {
@@ -150,6 +205,31 @@ TEST(GridMapRaycast, NoSkipFor300Frames)
     EXPECT_LT(after, kMid - 1e-6)
         << "frame " << frame << "：新途经格没有被标记为 miss（射线被跳过了）";
   }
+}
+
+
+// 局部范围外的高点：它自己不在 local range 内，但传感器到它的射线会穿过地图。
+// 这种点不能因为“不在 local range”就丢弃，否则 z 较高的背景点无法给地图内
+// 的格子提供 miss 证据（会留下人走过后的残留障碍）。
+TEST(GridMapCloudFilter, KeepsHighPointWhoseRayCrossesMap)
+{
+  Fixture fx("grid_map_cloud_filter_high");
+  const Eigen::Vector3d sensor(0.05, 0.05, 0.55);
+  const Eigen::Vector3d high(0.05, 0.05, 4.05);  // local z 之外，但在地图和 max_ray 内
+
+  GridMapTestAccess::setSensorPose(*fx.map, sensor);
+  GridMapTestAccess::cloud(*fx.map, makeCloud({high}));
+
+  ASSERT_EQ(GridMapTestAccess::projCount(*fx.map), 1)
+      << "射线会穿过地图的局部范围外高点应被保留";
+  EXPECT_NEAR(GridMapTestAccess::projPoint(*fx.map, 0).z(), 4.05, 1e-6);
+
+  // 这条保留下来的射线还必须真的能给路径上的格子提供 miss。
+  const Eigen::Vector3d probe(0.05, 0.05, 1.05);
+  GridMapTestAccess::setBuffer(*fx.map, probe, 0.0);
+  GridMapTestAccess::raycast(*fx.map);
+  EXPECT_LT(GridMapTestAccess::buffer(*fx.map, probe), -0.5)
+      << "高处背景点应沿射线给低处格子提供 miss 证据";
 }
 
 }  // namespace

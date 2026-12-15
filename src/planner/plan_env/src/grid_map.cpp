@@ -35,6 +35,37 @@ void load_parameter(rclcpp::Node *node, const std::string &name, T &value, const
     node->declare_parameter<T>(name, default_value);
   node->get_parameter(name, value);
 }
+
+// 判断射线段 start→end 是否与地图盒子相交。
+//   用于 cloudCallback 的“局部范围外点”过滤：
+//   - 传感器在地图内时，指向地图内的射线会返回 true；
+//   - 传感器在地图外时，只有真正穿过盒子的方向才返回 true；
+//   - 只在起点处擦到盒子（tmax≈0）不算，避免保留无效点。
+bool raySegmentIntersectsBox(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
+                             const Eigen::Vector3d &box_min, const Eigen::Vector3d &box_max)
+{
+  const Eigen::Vector3d d = end - start;
+  double tmin = 0.0;
+  double tmax = 1.0;
+  for (int i = 0; i < 3; ++i)
+  {
+    if (std::fabs(d(i)) < 1e-12)
+    {
+      if (start(i) < box_min(i) || start(i) > box_max(i))
+        return false;
+      continue;
+    }
+    double t1 = (box_min(i) - start(i)) / d(i);
+    double t2 = (box_max(i) - start(i)) / d(i);
+    if (t1 > t2)
+      std::swap(t1, t2);
+    tmin = std::max(tmin, t1);
+    tmax = std::min(tmax, t2);
+    if (tmin > tmax)
+      return false;
+  }
+  return tmax > 0.0 && tmin <= 1.0;
+}
 }  // namespace
 
 // ==========================================================================
@@ -1352,8 +1383,14 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
     const bool in_local_range =
         fabs(devi(0)) <= mp_.local_update_range_(0) && fabs(devi(1)) <= mp_.local_update_range_(1) &&
         fabs(devi(2)) <= mp_.local_update_range_(2);
-    // 既不在局部范围内、又没超出射程的点用不上 → 丢弃
-    if (!in_local_range && ray_length <= mp_.max_ray_length_)
+    // 不在局部更新范围内、但射线会穿过地图的点仍然有用：
+    //   例如 z 较高的背景点可能超出 local_update_range_z，但传感器到它的
+    //   射线会穿过地图；保留它可以给地图内的格子提供空闲(miss)证据，
+    //   用于清除“后面的背景点被 local range 过滤后留下的”残留。
+    //   只有射线完全不经过地图时才丢弃，避免无效点云开销。
+    if (!in_local_range && ray_length <= mp_.max_ray_length_ &&
+        !raySegmentIntersectsBox(ray_pos, pt_world,
+                                 mp_.map_min_boundary_, mp_.map_max_boundary_))
       continue;
 
     // 预分配的数组满了就自动扩容
