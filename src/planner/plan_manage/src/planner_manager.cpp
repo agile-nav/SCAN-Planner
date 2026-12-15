@@ -228,14 +228,14 @@ namespace scan_planner
                   "[opt] failure_debug enabled, publish on /planning/failure_debug");
     bspline_optimizer_rebound_->a_star_.reset(new AStar);
     bspline_optimizer_rebound_->a_star_->setLogger(node->get_logger());
-    // A* 搜索池按 XY 边长 + Z 深度参数化，默认保持本分支原来的 160×160×100。
+    // A* 搜索池按 XY 边长 + Z 深度参数化，默认 100×100×100。
     // 池子以"当前这一段的中点"为中心，物理覆盖 = 边长 × 分辨率：
-    //   160 格 × 0.05 m = 8 m（XY 每侧 ±4.0 m）；100 格 × 0.05 m = 5 m（Z 每侧 ±2.5 m）。
+    //   100 格 × 0.05 m = 5 m（XY 每侧 ±2.5 m）；100 格 × 0.05 m = 5 m（Z 每侧 ±2.5 m）。
     // 池子偏小时 A* 会以 SEARCH_ERR 搜不到路（日志里 "A-star failed ... (ret=2)"）。
-    // 内存 ≈ XY² × Z × 48 B：160×160×100 ≈ 123 MB；160×160×160 ≈ 197 MB。
+    // 内存 ≈ XY² × Z × 48 B：100×100×100 ≈ 48 MB。
     {
       if (!node->has_parameter("manager.a_star_pool_size"))
-        node->declare_parameter<int>("manager.a_star_pool_size", 160);
+        node->declare_parameter<int>("manager.a_star_pool_size", 100);
       if (!node->has_parameter("manager.a_star_pool_z"))
         node->declare_parameter<int>("manager.a_star_pool_z", 100);
       const int pool_xy = std::max(32, static_cast<int>(node->get_parameter("manager.a_star_pool_size").as_int()));
@@ -469,6 +469,78 @@ namespace scan_planner
     return points.size() >= 7;
   }
 
+  // 给 A* 提供当前局部视野对应的参考高度。
+  //   - 数据来自当前 global_data_.global_traj_（mode3 时就是外部 /global_path 生成的参考），
+  //     先经当前 reference_to_world_ 转到 world；
+  //   - 只用全局参考本身的 z，不做起点混合、不做拟合/优化；
+  //   - 取 [start 投影时刻, 当前局部目标时刻] 这一段，避免整条长路径折返时按 XY 误匹配。
+  //   - 失败时清空 A* 的参考高度，A* 搜索会按缺失参考明确失败，不复用上一轮数据。
+  bool SCANPlannerManager::updateAStarHeightReference(const Eigen::Vector3d &start)
+  {
+    if (!bspline_optimizer_rebound_ || !bspline_optimizer_rebound_->a_star_)
+      return false;
+
+    auto &a_star = bspline_optimizer_rebound_->a_star_;
+    auto fail = [&](const char *reason) -> bool {
+      a_star->clearHeightReference();
+      if (node_)
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                             "[Astar] height reference unavailable reason=%s duration=%.3f "
+                             "last_progress=%.3f start=(%.2f,%.2f,%.2f)",
+                             reason, global_data_.global_duration_,
+                             global_data_.last_progress_time_, start(0), start(1), start(2));
+      }
+      return false;
+    };
+
+    const double duration = global_data_.global_duration_;
+    if (!(duration > 1e-3) || !std::isfinite(duration) || !start.allFinite())
+      return fail("invalid_global_trajectory");
+
+    auto to_world = [&](const Eigen::Vector3d &reference_point) {
+      return reference_to_world_ * reference_point;
+    };
+
+    // 与 sampleGlobalGuidePath() 用同一套起点投影选择方式，保证 A* 与 guide 看向同一段全局参考。
+    constexpr double project_step = 0.05;
+    double t_start = 0.0;
+    double min_dist = std::numeric_limits<double>::infinity();
+    for (double gt = 0.0; gt <= duration; gt += project_step)
+    {
+      const double d = (to_world(global_data_.global_traj_.evaluate(gt)) - start).norm();
+      if (d < min_dist)
+      {
+        min_dist = d;
+        t_start = gt;
+      }
+    }
+
+    const double t_target =
+        std::clamp(global_data_.last_progress_time_, 0.0, duration);
+    const double t_lo = std::min(t_start, t_target);
+    const double t_hi = std::max(t_start, t_target);
+    if (t_hi - t_lo <= 1e-3)
+      return fail("too_short_local_reference");
+
+    const int steps = std::max(1, static_cast<int>(std::ceil((t_hi - t_lo) / project_step)));
+    std::vector<Eigen::Vector3d> height_reference;
+    height_reference.reserve(static_cast<size_t>(steps) + 1);
+    for (int i = 0; i <= steps; ++i)
+    {
+      const double t = t_lo + (t_hi - t_lo) * static_cast<double>(i) / static_cast<double>(steps);
+      const Eigen::Vector3d pt = to_world(global_data_.global_traj_.evaluate(t));
+      if (!pt.allFinite())
+        return fail("non_finite_reference_height");
+      height_reference.push_back(pt);
+    }
+    if (height_reference.size() < 2)
+      return fail("insufficient_height_reference_points");
+
+    a_star->setHeightReference(height_reference);
+    return true;
+  }
+
   bool SCANPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
                                         Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj)
@@ -496,6 +568,10 @@ namespace scan_planner
       continuous_failures_count_++;
       return false;
     }
+
+    // A* 的碰撞查询高度必须跟随当前全局参考路径。每轮都刷新，
+    // 失败时由 A* 按缺失参考明确失败，不能用上一轮或旧的线性平面高度。
+    updateAStarHeightReference(start_pt);
 
     // 开始计时（分别统计 准备/优化/细化 三个阶段）
     auto t_start = std::chrono::steady_clock::now();

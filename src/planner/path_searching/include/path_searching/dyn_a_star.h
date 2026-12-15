@@ -31,7 +31,7 @@
 // 【哨兵值】grid 节点 gScore/fScore 的“未赋值”初值。
 //   原写法 `1 >> 20` 是整数右移，结果恒为 0（不是 2^20），令默认代价等于
 //   最小值——任何依赖“代价 >= inf 表示未访问”的判断都会失效。
-//   这里改成 1e9：远大于真实代价（搜索池满打满算 160×160×100 格，
+//   这里改成 1e9：远大于真实代价（搜索池满打满算 100×100×100 格，
 //   单步 ≤ √3，总代价 < 3e4），语义上等价于“无穷”，且不会像
 //   std::numeric_limits<double>::infinity() 那样在 inf-inf 时产生 NaN。
 //
@@ -141,8 +141,9 @@ private:
 	uint64_t diag_rid_{0};
 	int diag_seg_{-1};
 	bool diag_verbose_{false};
-	// 【2.5D】true = 8 邻域 XY + 起终点线性插值 z；失败时 wrapper 回退 3D。
-	bool search_2d_{false};
+	// 世界系参考折线；A* 节点的 z 按 XY 从这条折线查询。每个规划周期由 planner_manager 刷新。
+	// 只影响 A* 搜索/碰撞查询，不改变最终 B 样条轨迹的 z。
+	std::vector<Eigen::Vector3d> height_reference_;
 	ASTAR_RET runSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
 	rclcpp::Logger logger_{rclcpp::get_logger("path_searching")};
 	const double tie_breaker_ = 1.0 + 1.0 / 10000;
@@ -158,7 +159,7 @@ private:
 	//   记录"本格本轮曾从某个方向被障碍挡住"，与 rounds（表示"本轮已通过
 	//   障碍检查"）是两个独立语义。若某格先被挡、后又被通过，那就是旧实现
 	//   会永久丢弃的可达格 —— 这里据实计数，不改任何搜索行为。
-	//   用扁平 uint16 数组而不是 unordered_set：搜索池 256 万格，blocked
+	//   用扁平 uint16 数组而不是 unordered_set：当前搜索池 100 万格，blocked
 	//   可达数千次/轮，哈希分配开销不可接受；数组按"指针线性索引 + 轮次低
 	//   16 位"判重，O(1) 且无内存分配（每 65536 轮才需回绕风险，实际进程
 	//   寿命内不可能达到）。
@@ -176,14 +177,16 @@ public:
 	AStar(){};
 	~AStar();
 
-// 初始化：关联地图，并分配一块 pool_size 大小的搜索空间（由 planner_manager 传入，当前为 160x160x100 格）。
+// 初始化：关联地图，并分配一块 pool_size 大小的搜索空间（由 planner_manager 传入，当前为 100x100x100 格）。
 	void initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size);
 
 // 【核心】开始搜索。step_size 是格子边长（这里直接用地图像素分辨率），
 // start_pt / end_pt 是世界坐标里的起点和终点。
+// 只扩展 XY 8 邻域；除起终点外，节点 z 由 height_reference_ 查询。
 	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
-	// 【2.5D】true = 先跑 8 邻域 XY + 线性参考高度；失败再回退 3D。
-	void setSearch2D(bool enable) { search_2d_ = enable; }
+	void setHeightReference(const std::vector<Eigen::Vector3d> &path) { height_reference_ = path; }
+	void clearHeightReference() { height_reference_.clear(); }
+	const std::vector<Eigen::Vector3d> &heightReference() const { return height_reference_; }
 
 	void setDiagContext(uint64_t rid, int seg, bool verbose) { diag_rid_ = rid; diag_seg_ = seg; diag_verbose_ = verbose; }
 	void setLogger(const rclcpp::Logger &logger) { logger_ = logger; }

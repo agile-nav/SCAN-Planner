@@ -7,13 +7,14 @@
 //   然后顺着“我是从哪来的”倒推出一条路径。
 //
 // 【本项目特有的两点】
-//   1. 只在水平面 XY 上做八方向搜索，高度 z 由起点到终点的连线插值决定；
+//   1. 只在水平面 XY 上做八方向搜索，节点高度 z 由调用方传入的参考折线按 XY 查询；
 //   2. 查障碍时带朝向 yaw（因为机器人是前后两个圆柱）。
 //
 // 【建议阅读顺序】
 //   initGridMap → AstarSearch（核心）→ retrievePath（倒推路径）
 // ============================================================================
 #include "path_searching/dyn_a_star.h"
+#include "path_searching/reference_height.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -69,8 +70,8 @@ void AStar::initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size)
 
 // 【verify-2039d24】确保影子标记数组足够大。幂等，可重复调用。
 //   语义：blocked_stamp_[线性索引] 存"本格最近一次被障碍挡住时的轮次低 16 位"。
-//   与 rounds_ 的低 16 位相等 ⇒ 本格本轮被挡过。用 uint16 是为了让 256 万格
-//   只占 5 MB；轮次每 65536 次回绕一次，回绕后可能把"很旧的一次挡"误当成
+//   与 rounds_ 的低 16 位相等 ⇒ 本格本轮被挡过。用 uint16 是为了让 100 万格
+//   只占 2 MB；轮次每 65536 次回绕一次，回绕后可能把"很旧的一次挡"误当成
 //   本轮，但那只影响计数、不影响搜索行为，且需 65536 轮才会发生一次。
 void AStar::ensureBlockedStampCapacity(int n)
 {
@@ -351,28 +352,18 @@ bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d en
 // ==========================================================================
 // 【核心】AstarSearch：真正执行搜索的地方。
 //   1. 把起点/终点转成格子坐标（必要时从障碍里挪出来）
-//   2. 建立一个“只看起点到终点这条连线附近”的搜索平面（z 由插值决定）
+//   2. 节点高度 z 由 height_reference_ 按 XY 查询，搜索只在 XY 平面扩展
 //   3. 把起点放进待扩展队列
 //   4. 循环：每次取出 fScore 最小的格子，向周围 8 个方向扩展
 //   5. 碰到终点 → 倒推路径返回 SUCCESS；超过 0.2 秒或搜完 → 返回失败
 // ==========================================================================
 ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d end_pt)
 {
-    // 【2.5D】先跑 8 邻域 XY + 线性参考高度；失败再回退 3D。
-    if (!search_2d_)
-        return runSearch(step_size, start_pt, end_pt);
-    ASTAR_RET ret = runSearch(step_size, start_pt, end_pt);
-    if (ret == ASTAR_RET::SUCCESS)
-        return ret;
-    search_2d_ = false;
-    ret = runSearch(step_size, start_pt, end_pt);
-    search_2d_ = true;
-    return ret;
+    return runSearch(step_size, start_pt, end_pt);
 }
 
 ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d end_pt)
 {
-    const bool two_d = search_2d_;
     // 记下开始时间（用于后面的超时判断）
     const auto time_1 = std::chrono::steady_clock::now();
     // 轮次 +1：用来区分本次和上次搜索，避免每次都清空所有节点
@@ -388,6 +379,17 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
     //   还会直接误判 SUCCESS 并沿旧 cameFrom 链倒推出错误路径。
     //   节点结构体自带 rounds_ 机制（无需 O(pool) 清零），但队列必须显式清空。
     openSet_ = std::priority_queue<GridNodePtr, std::vector<GridNodePtr>, NodeComparator>();
+
+    // 没有参考高度就无法按当前全局参考路径确定碰撞查询层。这里必须显式失败，
+    // 不能静默退回旧的起终点线性插值或固定 z。
+    if (height_reference_.size() < 2)
+    {
+        gridPath_.clear();
+        RCLCPP_ERROR(logger_,
+                     "[astar] event=missing_height_reference rid=%llu seg=%d points=%zu",
+                     static_cast<unsigned long long>(diag_rid_), diag_seg_, height_reference_.size());
+        return ASTAR_RET::INIT_ERR;
+    }
 
     // 记录格子边长、其倒数，以及搜索中心（起点与终点的中点）
     step_size_ = step_size;
@@ -409,35 +411,25 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
         return ASTAR_RET::INIT_ERR;
     }
 
-    // z 搜索范围：以起点/终点的 z 为中心，允许上下一定范围。
-    //   这里不再把 z 锁死在线性搜索平面上；楼梯/桌面需要 z 方向自由度。
-    constexpr double kZBand = 1.5;          // [m] 相对起终点 z 的上下搜索范围
-    constexpr double kMaxPitchTan = 0.70;   // ~35 deg，z 变化边允许的最大坡度
+    // 只保留 XY 扩展；z 是查询量，不是搜索自由度。
+    // 高度参考由 planner_manager 每个规划周期从当前全局参考轨迹采样后传入。
     constexpr double kZStepWeight = 0.5;    // 每走一格 z 的额外代价
     constexpr double kSlopeWeight = 0.5;    // 坡度平方惩罚
-    const int z_band_cells = std::max(1, static_cast<int>(std::ceil(kZBand / step_size_)));
-    int z_min_idx = 1;
-    int z_max_idx = POOL_SIZE_(2) - 2;
-    if (!two_d)
-    {
-      z_min_idx = std::max(1, std::min(start_idx(2), end_idx(2)) - z_band_cells);
-      z_max_idx = std::min(POOL_SIZE_(2) - 2,
-                           std::max(start_idx(2), end_idx(2)) + z_band_cells);
-    }
 
-    // 【2.5D】参考平面：z 沿起终点连线线性插值。
-    //   XY 只走 8 邻域，z 由该平面决定，不再做 z 方向扩展。
-    const Eigen::Vector3d plane_start = Index2Coord(start_idx);
-    const Eigen::Vector3d plane_end = Index2Coord(end_idx);
-    const Eigen::Vector2d plane_s_xy = plane_start.head<2>();
-    const Eigen::Vector2d plane_d_xy = plane_end.head<2>() - plane_s_xy;
-    const double plane_len2 = plane_d_xy.squaredNorm();
-    auto planeZ = [&](const Eigen::Vector2d &q) -> double {
-      if (plane_len2 < 1e-9)
-        return plane_start(2);
-      double r = (q - plane_s_xy).dot(plane_d_xy) / plane_len2;
-      r = std::max(0.0, std::min(1.0, r));
-      return plane_start(2) + r * (plane_end(2) - plane_start(2));
+    // 每个搜索节点的 z：起终点用实际输入 z，其余节点按 XY 查参考高度。
+    // 这样 A* 的碰撞查询高度与当前全局参考轨迹一致，同时不扩大搜索维度。
+    auto heightIndexAtXY = [&](int x_idx, int y_idx) -> int {
+      if (x_idx == end_idx(0) && y_idx == end_idx(1))
+        return end_idx(2);
+      if (x_idx == start_idx(0) && y_idx == start_idx(1))
+        return start_idx(2);
+
+      const Eigen::Vector3d sample =
+          Index2Coord(Eigen::Vector3i(x_idx, y_idx, start_idx(2)));
+      const double z = referenceHeightAtXY(height_reference_, sample.head<2>());
+      const int z_idx =
+          static_cast<int>(std::floor((z - center_(2)) * inv_step_size_ + 0.5)) + CENTER_IDX_(2);
+      return std::max(1, std::min(POOL_SIZE_(2) - 2, z_idx));
     };
 
     // if ( start_pt(0) > -1 && start_pt(0) < 0 )
@@ -558,43 +550,18 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
         // 否则标记为“已扩展”，以后不再重复考虑
         current->state = GridNode::CLOSEDSET; //move current node from open set to closed set.
 
-        // XY 邻域扩大到 ±2 格，z 邻域为 ±1 格。
-        //   z 变化必须跨足够长的水平距离才能满足坡度限制，
-        //   所以不能只在相邻的 5 cm 格上直接改 z。
-        for (int dx = -2; dx <= 2; dx++)
-            for (int dy = -2; dy <= 2; dy++)
-                for (int dz = -1; dz <= 1; dz++)
+        // 只扩展 XY 8 邻域；z 由参考高度按 XY 查询，不提供 z 方向自由度。
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++)
             {
                 // 跳过“原地不动”的情况
-                if (dx == 0 && dy == 0 && dz == 0)
-                    continue;
-                // 【2.5D】只扩展 XY 8 邻域，z 由参考平面给出
-                if (two_d && (dx < -1 || dx > 1 || dy < -1 || dy > 1 || dz != 0))
-                    continue;
-                const double horizontal_ds = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
-                if (horizontal_ds < 1e-9)
-                    continue;
-                // 坡度约束：|dz|*step / (horizontal_ds*step) <= tan(max_pitch)
-                if (!two_d && std::abs(dz) / horizontal_ds > kMaxPitchTan)
+                if (dx == 0 && dy == 0)
                     continue;
 
                 Vector3i neighborIdx;
                 neighborIdx(0) = (current->index)(0) + dx;
                 neighborIdx(1) = (current->index)(1) + dy;
-                neighborIdx(2) = (current->index)(2) + dz;
-                if (two_d)
-                {
-                  const Eigen::Vector3d nb_xy = Index2Coord(
-                      Eigen::Vector3i((current->index)(0) + dx,
-                                      (current->index)(1) + dy,
-                                      (current->index)(2)));
-                  const double z_ref = planeZ(nb_xy.head<2>());
-                  int nz = static_cast<int>(std::floor(
-                      (z_ref - center_(2)) * inv_step_size_ + 0.5)) + CENTER_IDX_(2);
-                  neighborIdx(2) = std::max(1, std::min(POOL_SIZE_(2) - 2, nz));
-                }
-                if (!two_d && (neighborIdx(2) < z_min_idx || neighborIdx(2) > z_max_idx))
-                    continue;
+                neighborIdx(2) = heightIndexAtXY(neighborIdx(0), neighborIdx(1));
 
                 // 越界检查（四周各留一圈，避免数组越界）
                 if (neighborIdx(0) < 1 || neighborIdx(0) >= POOL_SIZE_(0) - 1 || neighborIdx(1) < 1 || neighborIdx(1) >= POOL_SIZE_(1) - 1 || neighborIdx(2) < 1 || neighborIdx(2) >= POOL_SIZE_(2) - 1)
@@ -672,8 +639,8 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
                 neighborPtr->rounds = rounds_;
 
                 // 三维欧氏距离 + z 变化惩罚 + 坡度平方惩罚
-                //  2.5D 时 dz 取“参考平面 z”与当前格的实际差，而不是循环变量 dz。
-                const int dz_actual = two_d ? (neighborIdx(2) - (current->index)(2)) : dz;
+                //  dz 取当前节点与邻居节点（由参考高度查询得到的）实际格层差。
+                const int dz_actual = neighborIdx(2) - (current->index)(2);
                 const double static_cost =
                     std::sqrt(static_cast<double>(dx * dx + dy * dy + dz_actual * dz_actual)) +
                     kZStepWeight * std::abs(dz_actual) +
@@ -735,22 +702,17 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
         last_dump_s = now_s;
         const double diag_yaw = std::atan2(end_pt(1) - start_pt(1), end_pt(0) - start_pt(0));
         const Eigen::Vector2d s_xy = start_pt.head<2>(), e_xy = end_pt.head<2>();
-        const Eigen::Vector2d d_xy = e_xy - s_xy;
-        const double len2 = d_xy.squaredNorm();
-        auto plane_z = [&](const Eigen::Vector2d &q) -> double {
-          if (len2 < 1e-8)
-            return start_pt(2);
-          double r = (q - s_xy).dot(d_xy) / len2;
-          r = std::max(0.0, std::min(1.0, r));
-          return start_pt(2) + r * (end_pt(2) - start_pt(2));
+        auto reference_z = [&](const Eigen::Vector2d &q) -> double {
+          return referenceHeightAtXY(height_reference_, q);
         };
         int ring_occ = 0;
         for (int dy = -1; dy <= 1; ++dy)
           for (int dx = -1; dx <= 1; ++dx)
             if (dx != 0 || dy != 0)
             {
-              const Eigen::Vector3d q =
+              Eigen::Vector3d q =
                   end_pt + Eigen::Vector3d(dx * step_size_, dy * step_size_, 0.0);
+              q(2) = reference_z(q.head<2>());
               if (checkOccupancy(q, std::atan2(static_cast<double>(dy), static_cast<double>(dx))) != 0)
                 ++ring_occ;
             }
@@ -812,7 +774,7 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
             for (int ix = -NR; ix <= NR; ++ix)
             {
               Eigen::Vector3d q(mid(0) + ix * CELL, mid(1) + iy * CELL, 0.0);
-              q(2) = plane_z(q.head<2>());
+              q(2) = reference_z(q.head<2>());
               const int o = checkOccupancy(q, diag_yaw);
               char c = (o < 0) ? 'o' : ((o > 0) ? '#' : '.');
               if ((q.head<2>() - s_xy).norm() < CELL * 0.5)

@@ -331,6 +331,9 @@ TEST(ReboundDirections, InitControlPointsKeepsInvariants)
 
   fx.opt->a_star_.reset(new AStar);
   fx.opt->a_star_->initGridMap(fx.map, Eigen::Vector3i(64, 64, 32));
+  // A* 碰撞查询 z 需要参考高度；这里测试的是平面场景。
+  fx.opt->a_star_->setHeightReference(
+      {Eigen::Vector3d(-5.0, 0.0, 0.30), Eigen::Vector3d(15.0, 0.0, 0.30)});
 
   Eigen::MatrixXd pts = straightLine(9, 0.0, 0.30, 1.0);  // x = 0..8
   const auto paths = fx.opt->initControlPoints(pts, true);

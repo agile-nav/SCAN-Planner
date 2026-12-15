@@ -45,6 +45,7 @@
 
 #include <Eigen/Core>
 #include <path_searching/dyn_a_star.h>
+#include <path_searching/reference_height.h>
 #include <plan_env/grid_map.h>
 
 namespace
@@ -125,6 +126,12 @@ void markFreeRegion(GridMap &map, double x0, double x1, double y0, double y1, do
   for (double x = x0; x <= x1 + 1e-9; x += res)
     for (double y = y0; y <= y1 + 1e-9; y += res)
       map.setOccupancy(Eigen::Vector3d(x, y, z), 0);
+}
+
+// A* 现在必须由调用方提供参考高度；这些单测的路径都是平面，注入一条水平参考线即可。
+void setFlatHeightReference(AStar &astar, double z)
+{
+  astar.setHeightReference({Eigen::Vector3d(-5.0, 0.0, z), Eigen::Vector3d(5.0, 0.0, z)});
 }
 
 // ---------------------------------------------------------------------------
@@ -226,6 +233,7 @@ TEST(AstarNodeState, PassableFromAnotherDirection)
   auto astar = std::make_shared<AStar>();
   astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
   astar->setLogger(node->get_logger());
+  setFlatHeightReference(*astar, z);
   astar->setDiagContext(1, 0, true);
 
   const Eigen::Vector3d start(-1.5, 0.0, z);
@@ -281,6 +289,7 @@ TEST(AstarNodeState, RepeatedSearchStaysCorrect)
   auto astar = std::make_shared<AStar>();
   astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
   astar->setLogger(node->get_logger());
+  setFlatHeightReference(*astar, z);
 
   const Eigen::Vector3d start(-1.5, 0.0, z);
   const Eigen::Vector3d end(1.5, 0.0, z);
@@ -311,9 +320,9 @@ TEST(AstarNodeState, BlockedCorridorFails)
   map->resetBuffer();
   markFreeRegion(*map, -3.0, 3.0, -3.0, 3.0, z);
 
-  // 用一道横贯、且覆盖 z 搜索范围的厚墙把地图彻底隔断。
+  // 用一道横贯、且覆盖当前高度层的厚墙把地图彻底隔断。
   //   - 纵向必须铺满整个搜索池（pool=160 格 × 0.05 = ±4.0m）；
-  //   - z 方向也必须铺满搜索带，否则 3D A* 会从墙顶绕过去。
+  //   - 搜索不再扩展 z；这里仍铺满若干 z 层，避免测试地图未定区域影响判断。
   for (double x = -0.10; x <= 0.10; x += 0.05)
     for (double y = -4.2; y <= 4.2; y += 0.05)
       for (double zz = -2.0; zz <= 2.0; zz += 0.05)
@@ -322,6 +331,7 @@ TEST(AstarNodeState, BlockedCorridorFails)
   auto astar = std::make_shared<AStar>();
   astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
   astar->setLogger(node->get_logger());
+  setFlatHeightReference(*astar, z);
   astar->setDiagContext(7, 0, false);
 
   const Eigen::Vector3d start(-1.5, 0.0, z);
@@ -332,9 +342,9 @@ TEST(AstarNodeState, BlockedCorridorFails)
 }
 
 // ===========================================================================
-// 测试 3b：局部墙只挡住一个 z 层时，3D A* 应允许从 z 方向绕行
+// 测试 3b：A* 固定为 XY 8 邻域、无 z 方向搜索；只挡当前 z 层的墙现在必须失败
 // ===========================================================================
-TEST(AstarNodeState, PartialWallAllowsZDetour)
+TEST(AstarNodeState, PartialWallFailsWithoutZSearch)
 {
   const std::string name = "astar_partial_wall";
   auto node = makeMapNode(name, 0.05, 0.18);
@@ -345,7 +355,8 @@ TEST(AstarNodeState, PartialWallAllowsZDetour)
   map->resetBuffer();
   markFreeRegion(*map, -3.0, 3.0, -3.0, 3.0, z);
 
-  // 只挡住 z=0.30 这一层，3D 搜索应能从上方/下方绕过去。
+  // 只挡住当前参考高度这一层。旧 3D 回退可以从上/下绕行；
+  // 新实现只搜索 XY 8 邻域，因此这里必须明确失败。
   for (double x = -0.10; x <= 0.10; x += 0.05)
     for (double y = -4.2; y <= 4.2; y += 0.05)
       map->setOccupied(Eigen::Vector3d(x, y, z));
@@ -353,22 +364,13 @@ TEST(AstarNodeState, PartialWallAllowsZDetour)
   auto astar = std::make_shared<AStar>();
   astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
   astar->setLogger(node->get_logger());
+  setFlatHeightReference(*astar, z);
   astar->setDiagContext(8, 0, false);
 
   const Eigen::Vector3d start(-1.5, 0.0, z);
   const Eigen::Vector3d end(1.5, 0.0, z);
   const ASTAR_RET ret = astar->AstarSearch(map->getResolution(), start, end);
-  ASSERT_EQ(ret, ASTAR_RET::SUCCESS) << "局部墙应允许 3D 绕行";
-
-  const auto path = astar->getPath();
-  ASSERT_GE(path.size(), 2u);
-  double zmin = 1e9, zmax = -1e9;
-  for (const auto &p : path)
-  {
-    zmin = std::min(zmin, p.z());
-    zmax = std::max(zmax, p.z());
-  }
-  EXPECT_GT(zmax - zmin, 0.05) << "路径应出现 z 方向绕行";
+  EXPECT_EQ(ret, ASTAR_RET::SEARCH_ERR) << "只搜索 XY 时，单层 z 墙不应被绕开";
 }
 
 // ===========================================================================
@@ -401,6 +403,7 @@ TEST(AstarNodeState, StaleClosedSetDoesNotLatchNode)
   auto astar = std::make_shared<AStar>();
   astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
   astar->setLogger(node->get_logger());
+  setFlatHeightReference(*astar, z);
 
   const Eigen::Vector3d start(-1.5, 0.0, z);
   const Eigen::Vector3d end(1.5, 0.0, z);
@@ -432,6 +435,81 @@ TEST(AstarNodeState, StaleClosedSetDoesNotLatchNode)
   EXPECT_TRUE(passes_gap)
       << "路径未穿过缺口 (0,0)：该格被上一轮残留的 CLOSEDSET 锁死"
          "（flag_explored 为真 + state 仍是旧 CLOSEDSET → 直接 continue）";
+}
+
+// ===========================================================================
+// 参考高度回归：
+//   1) 无参考时 fail-closed，不退回旧的起终点线性插值；
+//   2) 中间节点按参考高度查询，而不是起终点连线平面；
+//   3) 参考高度查询本身是“最近参考段内”的分段线性插值。
+// ===========================================================================
+TEST(AstarNodeState, MissingHeightReferenceFailsClosed)
+{
+  auto node = makeMapNode("astar_no_height_ref", 0.05, 0.18);
+  auto map = std::make_shared<GridMap>();
+  map->initMap(node.get());
+  map->resetBuffer();
+
+  auto astar = std::make_shared<AStar>();
+  astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
+  astar->setLogger(node->get_logger());
+  astar->setDiagContext(11, 0, false);
+
+  const Eigen::Vector3d start(-1.5, 0.0, 0.30);
+  const Eigen::Vector3d end(1.5, 0.0, 0.30);
+  const ASTAR_RET ret = astar->AstarSearch(map->getResolution(), start, end);
+  EXPECT_EQ(ret, ASTAR_RET::INIT_ERR) << "没有参考高度时应明确失败";
+}
+
+TEST(AstarNodeState, HeightReferenceDrivesCollisionQueryZ)
+{
+  auto node = makeMapNode("astar_height_ref", 0.05, 0.18);
+  auto map = std::make_shared<GridMap>();
+  map->initMap(node.get());
+
+  const double z_endpoints = 0.30;
+  const double z_reference = 0.70;
+  map->resetBuffer();
+  markFreeRegion(*map, -3.0, 3.0, -3.0, 3.0, z_endpoints);
+  markFreeRegion(*map, -3.0, 3.0, -3.0, 3.0, z_reference);
+
+  // 只在端点平面（0.30）上横贯一面墙；参考高度（0.70）没有障碍。
+  // A* 的中间节点必须按参考高度查询，否则会撞上这面墙而失败。
+  for (double x = -0.10; x <= 0.10; x += 0.05)
+    for (double y = -4.2; y <= 4.2; y += 0.05)
+      map->setOccupied(Eigen::Vector3d(x, y, z_endpoints));
+
+  auto astar = std::make_shared<AStar>();
+  astar->initGridMap(map, Eigen::Vector3i(160, 160, 100));
+  astar->setLogger(node->get_logger());
+  astar->setDiagContext(12, 0, false);
+  astar->setHeightReference({Eigen::Vector3d(-5.0, 0.0, z_reference),
+                             Eigen::Vector3d(5.0, 0.0, z_reference)});
+
+  const Eigen::Vector3d start(-1.5, 0.0, z_endpoints);
+  const Eigen::Vector3d end(1.5, 0.0, z_endpoints);
+  const ASTAR_RET ret = astar->AstarSearch(map->getResolution(), start, end);
+  ASSERT_EQ(ret, ASTAR_RET::SUCCESS)
+      << "中间节点应使用参考高度 0.70，而不能使用端点连线平面 0.30";
+
+  const auto path = astar->getPath();
+  ASSERT_GE(path.size(), 3u);
+  double zmax = -1e9;
+  for (const auto &p : path)
+    zmax = std::max(zmax, p.z());
+  EXPECT_GT(zmax, 0.5) << "A* 搜索层应包含参考高度";
+}
+
+TEST(ReferenceHeight, NearestSegmentInterpolation)
+{
+  const std::vector<Eigen::Vector3d> path = {
+      Eigen::Vector3d(0.0, 0.0, 0.0),
+      Eigen::Vector3d(2.0, 0.0, 1.0),
+      Eigen::Vector3d(2.0, 2.0, 2.0)};
+
+  EXPECT_NEAR(referenceHeightAtXY(path, Eigen::Vector2d(1.0, 0.1)), 0.5, 1e-9);
+  EXPECT_NEAR(referenceHeightAtXY(path, Eigen::Vector2d(2.1, 1.0)), 1.5, 1e-9);
+  EXPECT_NEAR(referenceHeightAtXY(path, Eigen::Vector2d(3.0, 2.0)), 2.0, 1e-9);
 }
 
 int main(int argc, char **argv)

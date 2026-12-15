@@ -168,6 +168,15 @@ REQUIRED_COMMON_SECTIONS = (
 )
 
 
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_astar_pool_and_height_query_policy(robot):
+    """A* 只用全局参考高度查询，并统一 100×100×100 搜索池。"""
+    params = effective_params(robot)
+    assert int(params["manager.a_star_pool_size"]) == 100
+    assert int(params["manager.a_star_pool_z"]) == 100
+    assert "optimization.astar_2d_enable" not in params
+
+
 def test_common_has_required_node_sections():
     """common.yaml 必须包含所有真机节点的默认段，避免合并时漏节。"""
     with open(COMMON_YAML, "r", encoding="utf-8") as handle:
