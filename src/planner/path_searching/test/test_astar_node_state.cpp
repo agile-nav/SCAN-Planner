@@ -512,6 +512,41 @@ TEST(ReferenceHeight, NearestSegmentInterpolation)
   EXPECT_NEAR(referenceHeightAtXY(path, Eigen::Vector2d(3.0, 2.0)), 2.0, 1e-9);
 }
 
+TEST(ReferenceHeight, AppliesReferenceZToInitialPath)
+{
+  const std::vector<Eigen::Vector3d> ref = {
+      Eigen::Vector3d(0.0, 0.0, 0.5),
+      Eigen::Vector3d(2.0, 0.0, 1.0),
+      Eigen::Vector3d(2.0, 2.0, 1.5)};
+
+  std::vector<Eigen::Vector3d> points = {
+      Eigen::Vector3d(0.0, 0.0, 9.0),
+      Eigen::Vector3d(0.5, 0.0, 9.0),
+      Eigen::Vector3d(1.0, 0.0, 9.0),
+      Eigen::Vector3d(2.0, 1.0, 9.0),
+      Eigen::Vector3d(2.4, 0.9, 9.0)};
+  const auto original_xy = points;
+  const Eigen::Vector3d start(0.0, 0.0, 0.55);
+  const Eigen::Vector3d target(2.4, 0.9, 1.6);
+
+  ASSERT_TRUE(applyReferenceHeightToInitialPath(points, ref, start, target));
+
+  EXPECT_NEAR(points.front().z(), start.z(), 1e-12);
+  EXPECT_NEAR(points.front().x(), original_xy.front().x(), 1e-12);
+  EXPECT_NEAR(points.front().y(), original_xy.front().y(), 1e-12);
+  EXPECT_NEAR(points.back().x(), target.x(), 1e-12);
+  EXPECT_NEAR(points.back().y(), target.y(), 1e-12);
+  EXPECT_NEAR(points.back().z(), target.z(), 1e-12);
+  for (size_t i = 1; i + 1 < points.size(); ++i)
+  {
+    EXPECT_NEAR(points[i].z(), referenceHeightAtXY(ref, points[i].head<2>()), 1e-9);
+    EXPECT_NEAR(points[i].x(), original_xy[i].x(), 1e-12);
+    EXPECT_NEAR(points[i].y(), original_xy[i].y(), 1e-12);
+  }
+
+  EXPECT_FALSE(applyReferenceHeightToInitialPath(points, {}, start, target));
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
