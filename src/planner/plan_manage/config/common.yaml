@@ -269,7 +269,7 @@ scan_planner_node:
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
     manager.max_vel: 1.0
     # 物理限制：最大加速度(米/秒²)
-    manager.max_acc: 1.5
+    manager.max_acc: 0.5
     manager.max_jerk: 4.0
     # B 样条相邻控制点的间距(米)：越小轨迹越灵活，但计算量越大
     manager.control_points_distance: 0.2
@@ -322,8 +322,8 @@ scan_planner_node:
     # dist0：期望的安全距离(米)——离障碍至少留这么远才开始“不惩罚”
     optimization.dist0: 0.2
     optimization.max_vel: 1.0
-    optimization.max_acc: 1.5
-    # 动态可行性闸门的加速度容差：名义 1.5 + 1.2 = 2.7 m/s²。
+    optimization.max_acc: 0.5
+    # 动态可行性闸门的加速度容差：名义 0.5 + 1.2 = 1.7 m/s²。
     #   TF 跳变/重规划瞬间会有短时加速度尖峰，留一点余量避免误判失败；
     #   控制器不直接使用该容差，轨迹仍由优化器按名义值约束。
     optimization.acc_tolerance: 1.2
@@ -383,7 +383,7 @@ closed_loop_controller:
     kp_pos: 0.8
     # 转向的比例增益：朝向误差 → 转向角速度。
     kp_yaw: 1.5
-    max_vx: 1.0
+    max_vx: 2.5
     max_vy: 0.35
     max_vyaw: 1.0
     # 距离终点小于这个值(米)且已走完轨迹，就发“停下”。
