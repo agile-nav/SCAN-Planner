@@ -520,20 +520,24 @@ TEST(ReferenceHeight, AppliesReferenceZToInitialPath)
       Eigen::Vector3d(2.0, 2.0, 1.5)};
 
   std::vector<Eigen::Vector3d> points = {
-      Eigen::Vector3d(0.0, 0.0, 9.0),
+      Eigen::Vector3d(0.4, 0.3, 9.0),
       Eigen::Vector3d(0.5, 0.0, 9.0),
       Eigen::Vector3d(1.0, 0.0, 9.0),
       Eigen::Vector3d(2.0, 1.0, 9.0),
       Eigen::Vector3d(2.4, 0.9, 9.0)};
   const auto original_xy = points;
-  const Eigen::Vector3d start(0.0, 0.0, 0.55);
+  const Eigen::Vector3d start(0.4, 0.3, 0.55);
   const Eigen::Vector3d target(2.4, 0.9, 1.6);
 
   ASSERT_TRUE(applyReferenceHeightToInitialPath(points, ref, start, target));
 
-  EXPECT_NEAR(points.front().z(), start.z(), 1e-12);
-  EXPECT_NEAR(points.front().x(), original_xy.front().x(), 1e-12);
-  EXPECT_NEAR(points.front().y(), original_xy.front().y(), 1e-12);
+  // 首点 XY 取起点在参考路径上的投影，z 也取该投影点的参考高度。
+  Eigen::Vector3d projected_start;
+  ASSERT_TRUE(projectPointOntoReferencePathXY(ref, start.head<2>(), projected_start));
+  EXPECT_NEAR(points.front().x(), projected_start.x(), 1e-12);
+  EXPECT_NEAR(points.front().y(), projected_start.y(), 1e-12);
+  EXPECT_NEAR(points.front().z(), projected_start.z(), 1e-12);
+  EXPECT_NEAR(points.front().y(), 0.0, 1e-12);
   EXPECT_NEAR(points.back().x(), target.x(), 1e-12);
   EXPECT_NEAR(points.back().y(), target.y(), 1e-12);
   EXPECT_NEAR(points.back().z(), target.z(), 1e-12);
