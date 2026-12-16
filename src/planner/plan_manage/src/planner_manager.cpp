@@ -1938,7 +1938,16 @@ namespace scan_planner
       point_set.push_back(bspline.evaluateDeBoorT(time));
     }
     // 第三步：用这些点重新拟合出新的控制点
-    UniformBspline::parameterizeToBspline(dt, point_set, start_end_derivative, ctrl_pts,
+    // 时间轴拉长后，末端是未来目标，速度/加速度应随同一次时间缩放一起降低：
+    //   end_vel /= ratio, end_acc /= ratio^2。
+    // 起点来自机器人当前真实状态，保持不变，避免切换轨迹时速度跳变。
+    vector<Eigen::Vector3d> refit_derivative = start_end_derivative;
+    if (refit_derivative.size() == 4)
+    {
+      refit_derivative[1] /= ratio;
+      refit_derivative[3] /= (ratio * ratio);
+    }
+    UniformBspline::parameterizeToBspline(dt, point_set, refit_derivative, ctrl_pts,
                                           node_->get_logger());
   }
 
