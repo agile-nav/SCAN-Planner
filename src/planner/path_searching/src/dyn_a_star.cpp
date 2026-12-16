@@ -392,6 +392,24 @@ ASTAR_RET AStar::runSearch(const double step_size, Vector3d start_pt, Vector3d e
     }
 
     // 记录格子边长、其倒数，以及搜索中心（起点与终点的中点）
+    // 【z 端点诊断】A* 起终点使用传入 z，其余节点按 XY 查参考高度。
+    //   对比端点 z 与该 XY 的参考高度，用于确认候选控制点是否来自另一高度层。
+    {
+      const double start_ref_z =
+          referenceHeightAtXY(height_reference_, start_pt.head<2>());
+      const double end_ref_z =
+          referenceHeightAtXY(height_reference_, end_pt.head<2>());
+      RCLCPP_INFO(logger_,
+                  "[astar] event=z_endpoint rid=%llu seg=%d "
+                  "start=(%.3f,%.3f,%.3f) start_ref_z=%.3f start_dz=%+.3f "
+                  "end=(%.3f,%.3f,%.3f) end_ref_z=%.3f end_dz=%+.3f",
+                  static_cast<unsigned long long>(diag_rid_), diag_seg_,
+                  start_pt(0), start_pt(1), start_pt(2), start_ref_z,
+                  start_pt(2) - start_ref_z,
+                  end_pt(0), end_pt(1), end_pt(2), end_ref_z,
+                  end_pt(2) - end_ref_z);
+    }
+
     step_size_ = step_size;
     inv_step_size_ = 1 / step_size;
     center_ = (start_pt + end_pt) / 2;
