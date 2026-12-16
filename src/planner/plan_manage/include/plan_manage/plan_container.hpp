@@ -240,6 +240,8 @@ namespace scan_planner
     int guide_max_points_{40};
     double guide_min_step_{0.05};
     double guide_max_step_{0.50};
+    // guide 起点 0.5 m 偏移混合开关；false = 直接取全局路径投影点作为起点。
+    bool guide_start_blend_enable_{false};
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
     bool local_poly_fallback_{true};

@@ -278,6 +278,10 @@ scan_planner_node:
     manager.guide_max_points: 40
     manager.guide_min_step: 0.05
     manager.guide_max_step: 0.50
+    # guide 起点 0.5 m 偏移混合开关：
+    #   false = 起点直接取当前起点在全局路径上的投影 XYZ；
+    #   true  = 使用 local_planner 式 0.5 m 起点混合。
+    manager.guide_start_blend_enable: false
     # mode3 局部初始路径策略
     fsm.reuse_previous_traj: true
     fsm.local_poly_fallback: true
