@@ -3859,7 +3859,13 @@ namespace scan_planner
       const double wall_since_commit = (traj_commit_wall_.nanoseconds() == 0)
                                            ? 0.0
                                            : (node_->now() - traj_commit_wall_).seconds();
-      const bool no_progress_valid = exec_no_progress_ && wall_since_commit >= stuck_window_;
+      // 【临时止血】reactive 非航点模式下不使用“无进展”作为段结束条件：
+      //   局部轨迹起步阶段期望速度可能很低，3 s 无进展会在机器人还没真正起步时
+      //   直接 reset 到 GEN_NEW_TRAJ。先只保留 hard_cap / 航点 time_done / 安全回调；
+      //   reactive 的失败恢复策略另行设计后再恢复该看门狗。
+      const bool reactive_direct_retry = reactive_mode_ && !isWaypointSequenceMode();
+      const bool no_progress_valid =
+          !reactive_direct_retry && exec_no_progress_ && wall_since_commit >= stuck_window_;
       // 【V12】hard_cap 必须用墙钟：t_cur 被 P4 夹在 (t_proj + max_lead)，
       //   永远到不了 duration + finish_timeout_extra_，原判据是死代码。
       const bool hard_cap =
@@ -3890,7 +3896,9 @@ namespace scan_planner
         exec_no_progress_ = false;
 
         // 【快速验证】反应模式不做卡住重试/后撤/放弃：本段结束就直接重新规划。
-        if (reactive_mode_ && !isWaypointSequenceMode())
+        //   注意：上面的 no_progress_valid 在 reactive 非航点模式下已被临时屏蔽，
+        //   因此这里目前只会在 hard_cap 等兜底条件成立时触发，不再由“3 s 无进展”触发。
+        if (reactive_direct_retry)
         {
           changeFSMExecState(GEN_NEW_TRAJ, "REACTIVE_RETRY");
           return;
