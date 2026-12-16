@@ -174,7 +174,7 @@ namespace scan_planner
                                std::vector<Eigen::Vector3d> &points);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
     // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
-    // 供 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
+    // 供 guide 兜底与 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
     bool updateAStarHeightReference(const Eigen::Vector3d &start);
     // 最近一次重规划使用的当前局部高度参考（world 系），由上面的函数刷新。
     std::vector<Eigen::Vector3d> current_height_reference_;
