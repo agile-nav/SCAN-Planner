@@ -50,7 +50,7 @@ scan_planner_node:
     # 必须 <= 滑动地图半宽 - 圆柱半径（默认 10 m 图 → 半宽 5 m）；
     # 7.5 m 会落到局部地图外，前视点被 getInflateOccupancy 当成障碍。
     # getLocalTarget 里还会按 local_update_range 再夹一次，这里是配置层的默认。
-    fsm.planning_horizon: 2.5
+    fsm.planning_horizon: 3.0
     # 若“撞上障碍”预计发生在这个时间(秒)之内，且来不及重规划，就紧急停止
     fsm.emergency_time: 1.0
     # 是否允许紧急停止后自动恢复（速度降到很低时重新尝试规划）
@@ -249,21 +249,21 @@ scan_planner_node:
     grid_map.p_occ: 0.80
     # 一条光束算多远(米)。超过这个距离的点不参与建图。
     grid_map.max_ray_length: 5.0
-    grid_map.vis_height: 0.3
+    grid_map.vis_height: 2.0
     grid_map.show_occ_time: false
 
     # ---- 地图可视化点云降采样（只影响新话题，不影响规划/原话题） ----
     # 原 /grid_map/occupancy 与 /grid_map/occupancy_inflate 保持 5cm、20Hz 不变；
     # 新话题 /grid_map/occupancy_inflate_downsampled 只发降采样后的膨胀点云。
     # 规划器直接读内存中的 5cm 膨胀层做碰撞检测，不订阅这些话题。
-    # publish_voxel_size：0=新话题也发全分辨率；0.10=每 10cm 大块只发一个质心点。
+    # publish_voxel_size：0=新话题也发全分辨率；0.15=每 15cm 大块只发一个质心点。
     #   块内只要有一个被占的 5cm 格子，就发一个点；不会漏掉薄墙。
-    grid_map.publish_voxel_size: 0.10
+    grid_map.publish_voxel_size: 0.15
     # 只发外皮：六个邻居都被占的内部格不输出。显示轮廓不变，点数更少。
     grid_map.publish_surface_only: true
     # 新话题的发布频率；原话题的 bbox/TF/点云仍保持 20Hz。
-    grid_map.publish_rate: 20.0
-    # 前端订阅新话题时，把点大小设为 0.10m，才能和降采样块大小匹配；
+    grid_map.publish_rate: 10.0
+    # 前端订阅新话题时，把点大小设为 0.15m，才能和降采样块大小匹配；
     # 想在新话题上恢复 5cm 全量点云，把上面两项改成 0.0 / false。
 
     # 物理限制：最大速度(米/秒)。规划出的轨迹不允许超过它。
@@ -297,18 +297,18 @@ scan_planner_node:
     # 拐角/楼梯要求高时调到 0.10~0.15；普通走廊 0.25 足够。
     fsm.global_path_simplify_deviation: 0.25
     # ---- 全局参考轨迹实现（灰度开关）----
-    # polynomial = min-jerk 分段五次多项式（默认，行为不变）
-    # spline     = 插值型三次样条（C²、严格过所有点、O(N) 构建、微秒级）
+    # polynomial = min-jerk 分段五次多项式（兼容回退）
+    # spline     = 插值型三次样条（C²、严格过所有点、O(N) 构建、微秒级，当前默认）
     #   spline 模式下会跳过上面的点数预算（样条是 O(N)，不需要抽稀），
     #   因此长路径的几何信息不会被 Douglas-Peucker 丢掉。
-    manager.global_traj_type: polynomial
+    manager.global_traj_type: spline
     # spline 首尾速度斜坡长度(m)：速度从 0.5*nominal 平滑升到 nominal；
     # 0 = 匀速。平滑斜坡保证节点处速度连续（不会出现分段 ×2 的 0.5 m/s 跳变）。
     manager.global_traj_ramp_length: 1.0
     manager.feasibility_tolerance: 0.5
     # 规划视野(米)：用于判断"初始路径是否异常过长"。必须与 fsm.planning_horizon 一致，
     # 否则两者的"视野"语义不同，行为难以预期。
-    manager.planning_horizon: 2.5
+    manager.planning_horizon: 3.0
     # A* 搜索池：100×100×100，池子以每段中点为中心
     #   100×0.05=5 m（XY ±2.5 m）；100×0.05=5 m（Z ±2.5 m）；约 48 MB
     #   节点 z 由当前全局参考路径提供的 height reference 查询，搜索只在 XY 8 邻域扩展

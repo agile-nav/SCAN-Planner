@@ -26,8 +26,8 @@ scan_planner_node:
   ros__parameters:
     # 目标来源由 launch 参数 navi_mode:=1|2|3 决定，不写进机型档案
     # 规划视野(米)：局部与全局各用一个值（实机 A2 实测取值）
-    fsm.planning_horizon: 2.5
-    manager.planning_horizon: 2.5
+    fsm.planning_horizon: 3.0
+    manager.planning_horizon: 3.0
     # 速度上限(米/秒)
     # A* 搜索池统一 100×100×100：XY ±2.5 m、Z ±2.5 m，约 48 MB
     # 碰撞查询高度由当前全局参考路径（mode3 即外部 /global_path）提供，搜索只做 XY 8 邻域
