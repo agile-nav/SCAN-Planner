@@ -1,10 +1,11 @@
-"""fsm.speed_limit 运行时修改的启动测试。
+"""外部输入话题 /local_planner/set_speed_limit 的启动测试。
 
-只启动规划器节点（不启动控制器、不接真机）：
-  1. 启动时 /planning/speed_limit 等于配置默认值；
-  2. 通过参数服务把 fsm.speed_limit 下调，节点无需重启，话题立即变化；
-  3. 再下调到另一个合法值，话题再次变化；
-  4. 非正值会被参数回调拒绝，旧限速保持不变。
+只启动规划器和控制器（不接真机）：
+  1. 启动时 /planning/speed_limit 等于启动初值；
+  2. 向 /local_planner/set_speed_limit 发布 Float64（默认 QoS）后，
+     规划器无需重启，输出话题和控制器诊断立即更新；
+  3. 再下发另一个合法值，话题和控制器再次更新；
+  4. 非正值会被忽略，旧限速保持不变。
 
 【怎么跑】
   colcon test --packages-select scan_planner --ctest-args -R speed_limit_runtime
@@ -21,8 +22,6 @@ import launch_testing
 import launch_testing.actions
 import pytest
 import rclpy
-from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import SetParameters
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Float64, String
@@ -95,41 +94,16 @@ class TestSpeedLimitRuntime(unittest.TestCase):
             String, "/closed_loop_controller/diagnostics",
             diagnostics.append, SPEED_QOS,
         )
-        client = node.create_client(SetParameters, "/scan_planner_node/set_parameters")
+        # 外部输入话题：std_msgs/Float64，默认 QoS（RELIABLE + VOLATILE）。
+        set_speed_pub = node.create_publisher(
+            Float64, "/local_planner/set_speed_limit", 10
+        )
 
         def spin_until(predicate, timeout=8.0):
             deadline = time.monotonic() + timeout
             while not predicate() and time.monotonic() < deadline:
                 executor.spin_once(timeout_sec=0.05)
             return predicate()
-
-        def set_speed(value):
-            request = SetParameters.Request()
-            request.parameters = [
-                Parameter(
-                    name="fsm.speed_limit",
-                    value=ParameterValue(
-                        type=ParameterType.PARAMETER_DOUBLE,
-                        double_value=float(value),
-                    ),
-                )
-            ]
-            future = client.call_async(request)
-            deadline = time.monotonic() + 8.0
-            while not future.done() and time.monotonic() < deadline:
-                executor.spin_once(timeout_sec=0.05)
-            self.assertTrue(future.done(), "parameter service call timed out")
-            return future.result().results[0]
-
-        self.assertTrue(
-            spin_until(lambda: len(speeds) > 0),
-            "no initial /planning/speed_limit received",
-        )
-        self.assertAlmostEqual(speeds[-1].data, 1.0, places=6)
-        self.assertTrue(
-            spin_until(lambda: client.service_is_ready()),
-            "parameter service not available",
-        )
 
         def controller_runtime_limit():
             for msg in reversed(diagnostics):
@@ -141,12 +115,20 @@ class TestSpeedLimitRuntime(unittest.TestCase):
             return None
 
         self.assertTrue(
+            spin_until(lambda: len(speeds) > 0),
+            "no initial /planning/speed_limit received",
+        )
+        self.assertAlmostEqual(speeds[-1].data, 1.0, places=6)
+        self.assertTrue(
             spin_until(lambda: controller_runtime_limit() == 1.0),
             "controller did not receive the initial speed limit",
         )
+        self.assertTrue(
+            spin_until(lambda: set_speed_pub.get_subscription_count() > 0),
+            "/local_planner/set_speed_limit subscriber not discovered",
+        )
 
-        result = set_speed(0.5)
-        self.assertTrue(result.successful, result.reason)
+        set_speed_pub.publish(Float64(data=0.5))
         self.assertTrue(
             spin_until(lambda: len(speeds) > 0 and abs(speeds[-1].data - 0.5) < 1e-6),
             "speed limit topic did not update to 0.5",
@@ -156,8 +138,7 @@ class TestSpeedLimitRuntime(unittest.TestCase):
             "controller did not receive the updated 0.5 speed limit",
         )
 
-        result = set_speed(0.8)
-        self.assertTrue(result.successful, result.reason)
+        set_speed_pub.publish(Float64(data=0.8))
         self.assertTrue(
             spin_until(lambda: len(speeds) > 0 and abs(speeds[-1].data - 0.8) < 1e-6),
             "speed limit topic did not update to 0.8",
@@ -167,8 +148,7 @@ class TestSpeedLimitRuntime(unittest.TestCase):
             "controller did not receive the updated 0.8 speed limit",
         )
 
-        result = set_speed(0.0)
-        self.assertFalse(result.successful)
+        set_speed_pub.publish(Float64(data=0.0))
         # 不合法值不应发布新的限速；短暂推进一次执行器，确认仍保持 0.8。
         spin_until(lambda: False, timeout=0.2)
         self.assertAlmostEqual(speeds[-1].data, 0.8, places=6)

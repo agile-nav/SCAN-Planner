@@ -126,7 +126,8 @@ namespace scan_planner
     double reference_tf_jump_vertical_{1.0};
     double reference_tf_jump_yaw_{30.0 * 3.14159265358979323846 / 180.0};
 
-    // 运行时限速：启动时由 fsm.speed_limit 设置，运行时参数只能将其下调。
+    // 运行时限速：启动时由 fsm.speed_limit 设置，运行时由外部话题
+    // /local_planner/set_speed_limit 下调。
     //   <=0 表示尚未初始化（仅启动前短暂存在）。
     double current_speed_limit_{-1.0};
     // 限速变化后，主循环在安全的 EXEC_TRAJ 状态下触发一次重规划。
@@ -236,7 +237,6 @@ namespace scan_planner
     uint64_t replan_rid_{0};
     bool diag_verbose_{false};
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr diag_param_cb_;
-    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr speed_limit_param_cb_;
     // ---------- 运行统计（health / 诊断话题 / 退出摘要） ----------
     uint64_t replan_total_{0}, replan_ok_{0};
     std::array<uint64_t, static_cast<size_t>(ReplanFailure::UNKNOWN) + 1> failure_counts_{};
@@ -457,6 +457,8 @@ namespace scan_planner
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
     // 运行时限速：控制器订阅，保证执行层与规划层用同一个上限
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr speed_limit_pub_;
+    // 外部速度上限输入：标准 Float64、默认 QoS；由 applyRuntimeSpeedLimit() 统一应用。
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_input_sub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
     // 倾斜双圆柱 + 姿态轴线 + 角度文字（独立话题/命名空间）
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr body_pose_visual_pub_;
@@ -541,10 +543,9 @@ namespace scan_planner
     void setLocalTarget(const Eigen::Vector3d &point, double t, bool is_traj_end,
                         double &target_t);
 
-    // 参数回调 fsm.speed_limit：更新 manager/optimizer 的运行时速度上限并发布。
-    rcl_interfaces::msg::SetParametersResult speedLimitParametersCallback(
-        const std::vector<rclcpp::Parameter> &params);
-    // 按 fsm.speed_limit 的值写入运行时限速；有效值变化时置重规划标记。
+    // 外部输入话题 /local_planner/set_speed_limit 的回调：校验后更新运行时限速。
+    void speedLimitInputCallback(const std_msgs::msg::Float64::ConstSharedPtr msg);
+    // 按请求值写入运行时限速；有效值变化时置重规划标记。
     void applyRuntimeSpeedLimit(double requested, const char *source);
     // 发布当前限速到 planning/speed_limit（控制器订阅）。
     void publishSpeedLimit();
