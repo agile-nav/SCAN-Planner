@@ -304,6 +304,7 @@ namespace scan_planner
       planner_manager_->setRuntimeLimits(initial_speed_limit,
                                         planner_manager_->baseMaxAcc());
       current_speed_limit_ = planner_manager_->currentMaxVel();
+      speed_replan_pending_ = false;
     }
 
     /* callback */
@@ -379,6 +380,9 @@ namespace scan_planner
     last_diag_pub_time_ = start_wall_time_;
     // 启动时发布当前运行时限速，控制器不必等第一次变化。
     publishSpeedLimit();
+    speed_limit_param_cb_ = node_->add_on_set_parameters_callback(
+        std::bind(&SCANReplanFSM::speedLimitParametersCallback, this,
+                  std::placeholders::_1));
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -2812,6 +2816,8 @@ namespace scan_planner
     static string state_str[7] = {"INIT", "WAIT_TARGET", "GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ", "EMERGENCY_STOP"};
     int pre_s = int(exec_state_);
     exec_state_ = new_state;
+    if (new_state != EXEC_TRAJ)
+      speed_replan_pending_ = false;
     RCLCPP_INFO(node_->get_logger(), "[fsm] event=state from=%s to=%s trigger=%s",
                 state_str[pre_s].c_str(), state_str[int(new_state)].c_str(), pos_call.c_str());
   }
@@ -3367,7 +3373,6 @@ namespace scan_planner
       }
     }
 
-
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
     //   按重试退避（planAttemptAllowed）反复重建，成功即接回任务。
     //   这样 failed 的判定点在"任务进行中"，而不是 resume 那一瞬间；
@@ -3720,6 +3725,14 @@ namespace scan_planner
         }
         have_new_target_ = true;
         changeFSMExecState(GEN_NEW_TRAJ, "ESCAPE_DONE");
+        return;
+      }
+
+      // 速度上限变化后，在当前执行状态下触发一次重规划，让轨迹按新上限生成。
+      if (speed_replan_pending_)
+      {
+        speed_replan_pending_ = false;
+        changeFSMExecState(REPLAN_TRAJ, "SPEED_LIMIT");
         return;
       }
 
@@ -4630,6 +4643,7 @@ namespace scan_planner
       // 新轨迹已经生成：清掉旧轨迹上的安全请求，避免刚避完又因旧请求急停。
       safety_stop_requested_ = false;
       safety_replan_requested_ = false;
+      speed_replan_pending_ = false;
       exec_progress_time_ = node_->now();
       // 与 updateExecutionProgress 使用同一把尺子：局部目标距离
       const Eigen::Vector3d goal0 = (local_target_pt_.head<2>().squaredNorm() > 1e-6)
@@ -5023,8 +5037,73 @@ namespace scan_planner
   }
 
   // ==========================================================================
+  // 运行时限速
+  //
+  // fsm.speed_limit 在启动时设置 manager/optimizer 的运行时上限，并发布
+  // planning/speed_limit 供控制器限幅；启动硬顶仍然由 manager/optimizer 的
+  // base 上限和控制器自己的 max_vx 保证。
+  // 运行时参数只改动运行时限速，不改启动硬顶。
+  // ==========================================================================
+  rcl_interfaces::msg::SetParametersResult
+  SCANReplanFSM::speedLimitParametersCallback(
+      const std::vector<rclcpp::Parameter> &params)
+  {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+
+    for (const auto &p : params)
+    {
+      if (p.get_name() != "fsm.speed_limit")
+        continue;
+
+      const double requested = p.as_double();
+      if (!std::isfinite(requested) || requested <= 0.0)
+      {
+        result.successful = false;
+        result.reason = "fsm.speed_limit must be positive and finite";
+        return result;
+      }
+      applyRuntimeSpeedLimit(requested, "parameter");
+    }
+    return result;
+  }
+
+  void SCANReplanFSM::applyRuntimeSpeedLimit(double requested, const char *source)
+  {
+    if (!planner_manager_)
+      return;
+
+    const double old_effective = current_speed_limit_;
+    planner_manager_->setRuntimeLimits(requested, planner_manager_->baseMaxAcc());
+    const double effective = planner_manager_->currentMaxVel();
+    current_speed_limit_ = effective;
+    publishSpeedLimit();
+
+    RCLCPP_INFO(node_->get_logger(),
+                "[speed] event=limit_change requested=%.2f effective=%.2f hard=%.2f source=%s",
+                requested, effective, planner_manager_->baseMaxVel(),
+                source ? source : "unknown");
+
+    if (exec_state_ == EXEC_TRAJ &&
+        std::fabs(effective - old_effective) > 1e-3)
+      speed_replan_pending_ = true;
+  }
+
   void SCANReplanFSM::publishSpeedLimit()
-  {    if (!speed_limit_pub_)      return;    std_msgs::msg::Float64 msg;    msg.data = current_speed_limit_ > 0.0 ? current_speed_limit_ : 0.0;    speed_limit_pub_->publish(msg);  }
+  {
+    if (!speed_limit_pub_)
+      return;
+    std_msgs::msg::Float64 msg;
+    msg.data = current_speed_limit_ > 0.0 ? current_speed_limit_ : 0.0;
+    speed_limit_pub_->publish(msg);
+  }
+
+  // 原子地写入本轮局部目标。四个值必须同进同退：
+  //   local_target_pt_            本轮目标点
+  //   target_t                    本轮目标在全局轨迹上的时刻（调用方局部变量）
+  //   local_target_is_traj_end_   是否就是全局轨迹末端（到达判定豁免）
+  //   global_data_.last_progress_time_  初始引导的采样终点
+  // 根因 B 就是 target_t 改了、last_progress_time_ 没改；统一入口后不会再漏。
   void SCANReplanFSM::setLocalTarget(const Eigen::Vector3d &point, double t,
                                      bool is_traj_end, double &target_t)
   {

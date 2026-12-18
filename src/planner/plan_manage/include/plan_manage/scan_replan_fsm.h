@@ -129,6 +129,9 @@ namespace scan_planner
     // 运行时限速：启动时由 fsm.speed_limit 设置，运行时参数只能将其下调。
     //   <=0 表示尚未初始化（仅启动前短暂存在）。
     double current_speed_limit_{-1.0};
+    // 限速变化后，主循环在安全的 EXEC_TRAJ 状态下触发一次重规划。
+    bool speed_replan_pending_{false};
+
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
     // 到达目标的 2D 水平距离容差(米)
     double status_goal_tol_{0.20};
@@ -233,6 +236,7 @@ namespace scan_planner
     uint64_t replan_rid_{0};
     bool diag_verbose_{false};
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr diag_param_cb_;
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr speed_limit_param_cb_;
     // ---------- 运行统计（health / 诊断话题 / 退出摘要） ----------
     uint64_t replan_total_{0}, replan_ok_{0};
     std::array<uint64_t, static_cast<size_t>(ReplanFailure::UNKNOWN) + 1> failure_counts_{};
@@ -451,7 +455,7 @@ namespace scan_planner
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr local_path_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
-// 运行时限速：控制器订阅，保证执行层与规划层用同一个上限
+    // 运行时限速：控制器订阅，保证执行层与规划层用同一个上限
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr speed_limit_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
     // 倾斜双圆柱 + 姿态轴线 + 角度文字（独立话题/命名空间）
@@ -537,9 +541,13 @@ namespace scan_planner
     void setLocalTarget(const Eigen::Vector3d &point, double t, bool is_traj_end,
                         double &target_t);
 
+    // 参数回调 fsm.speed_limit：更新 manager/optimizer 的运行时速度上限并发布。
+    rcl_interfaces::msg::SetParametersResult speedLimitParametersCallback(
+        const std::vector<rclcpp::Parameter> &params);
+    // 按 fsm.speed_limit 的值写入运行时限速；有效值变化时置重规划标记。
+    void applyRuntimeSpeedLimit(double requested, const char *source);
     // 发布当前限速到 planning/speed_limit（控制器订阅）。
     void publishSpeedLimit();
-
     // 查询“参考坐标系 → world”的变换；查不到（超时等）时返回 false
     bool lookupReferenceTransform(Eigen::Isometry3d &reference_to_world);
     // 按显式 frame_id 查 "frame -> world" 变换。
