@@ -295,6 +295,17 @@ namespace scan_planner
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
 
+    // 运行时限速：默认值应与启动硬顶一致；否则在启动时就直接下调到配置值。
+    {
+      const double initial_speed_limit =
+          load_parameter<double>(node_, "fsm.speed_limit", planner_manager_->baseMaxVel());
+      if (!std::isfinite(initial_speed_limit) || initial_speed_limit <= 0.0)
+        throw std::runtime_error("fsm.speed_limit must be a positive finite number (m/s)");
+      planner_manager_->setRuntimeLimits(initial_speed_limit,
+                                        planner_manager_->baseMaxAcc());
+      current_speed_limit_ = planner_manager_->currentMaxVel();
+    }
+
     /* callback */
     // ---------- 第5步：创建两个定时器 ----------
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
@@ -366,7 +377,7 @@ namespace scan_planner
     start_wall_time_ = node_->now();
     last_health_log_time_ = start_wall_time_;
     last_diag_pub_time_ = start_wall_time_;
-    // 先把当前（基准）限速发一次，控制器/仿真不必等第一次地形检测。
+    // 启动时发布当前运行时限速，控制器不必等第一次变化。
     publishSpeedLimit();
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------

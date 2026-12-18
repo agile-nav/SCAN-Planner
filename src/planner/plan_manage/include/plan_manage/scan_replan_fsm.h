@@ -126,7 +126,8 @@ namespace scan_planner
     double reference_tf_jump_vertical_{1.0};
     double reference_tf_jump_yaw_{30.0 * 3.14159265358979323846 / 180.0};
 
-    // 当前运行时限速（<=0 表示尚未初始化）
+    // 运行时限速：启动时由 fsm.speed_limit 设置，运行时参数只能将其下调。
+    //   <=0 表示尚未初始化（仅启动前短暂存在）。
     double current_speed_limit_{-1.0};
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
     // 到达目标的 2D 水平距离容差(米)
