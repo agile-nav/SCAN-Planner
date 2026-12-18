@@ -28,6 +28,19 @@ def test_max_replan_fail_count_default_is_valid():
     assert int(planner_params()["fsm.max_replan_fail_count"]) >= 1
 
 
+def test_speed_limit_default_matches_startup_hard_caps():
+    with open(CONFIG, "r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    planner = data["scan_planner_node"]["ros__parameters"]
+    controller = data["closed_loop_controller"]["ros__parameters"]
+    assert float(planner["manager.max_vel"]) == 1.0
+    assert float(planner["optimization.max_vel"]) == 1.0
+    assert float(planner["fsm.speed_limit"]) == 1.0
+    assert float(controller["max_vx"]) == 1.0
+    assert float(planner["manager.max_acc"]) == 1.5
+    assert float(planner["optimization.max_acc"]) == 1.5
+
+
 def test_collision_skip_from_start_default_is_zero():
     params = planner_params()
     assert float(params["fsm.collision_skip_from_start"]) == 0.0
