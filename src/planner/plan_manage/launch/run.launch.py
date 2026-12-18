@@ -15,6 +15,7 @@
 # ============================================================================
 """Main ROS 2 launch entry point for the real-robot planner."""
 
+import math
 import os
 import sys
 
@@ -45,6 +46,15 @@ def _setup(context):
     keypoints_file = LaunchConfiguration("keypoints_file").perform(context)
     reference_path_file = LaunchConfiguration("reference_path_file").perform(context)
     navi_mode = int(LaunchConfiguration("navi_mode").perform(context))
+    speed_limit_text = LaunchConfiguration("speed_limit").perform(context).strip()
+    speed_limit_override = None
+    if speed_limit_text:
+        try:
+            speed_limit_override = float(speed_limit_text)
+        except ValueError as exc:
+            raise RuntimeError("speed_limit must be a number in m/s") from exc
+        if not math.isfinite(speed_limit_override) or speed_limit_override <= 0.0:
+            raise RuntimeError("speed_limit must be a positive finite value in m/s")
     if sensor_type not in ("lidar", "depth"):
         raise RuntimeError("sensor_type must be 'lidar' or 'depth'")
     if controller_mode not in ("open_loop", "closed_loop"):
@@ -104,6 +114,8 @@ def _setup(context):
         "grid_map.cloud_is_world": cloud_is_world,
         "grid_map.need_extrinsic": need_extrinsic,
     }
+    if speed_limit_override is not None:
+        planner_overrides["fsm.speed_limit"] = speed_limit_override
 
     actions = [
         LogInfo(msg=(
@@ -210,6 +222,7 @@ def generate_launch_description():
             DeclareLaunchArgument("init_z", default_value=""),
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument("log_level", default_value="info"),
+            DeclareLaunchArgument("speed_limit", default_value=""),
             OpaqueFunction(function=_setup),
         ]
     )
