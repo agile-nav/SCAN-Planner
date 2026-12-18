@@ -380,9 +380,12 @@ namespace scan_planner
     last_diag_pub_time_ = start_wall_time_;
     // 启动时发布当前运行时限速，控制器不必等第一次变化。
     publishSpeedLimit();
-    speed_limit_param_cb_ = node_->add_on_set_parameters_callback(
-        std::bind(&SCANReplanFSM::speedLimitParametersCallback, this,
-                  std::placeholders::_1));
+    // 外部速度上限输入：标准 Float64、默认 QoS。
+    speed_limit_input_sub_ =
+        node_->create_subscription<std_msgs::msg::Float64>(
+            "/local_planner/set_speed_limit", 10,
+            std::bind(&SCANReplanFSM::speedLimitInputCallback, this,
+                      std::placeholders::_1));
 
     // ---------- 第8步：按导航模式订阅对应的“目标来源” ----------
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -5042,30 +5045,20 @@ namespace scan_planner
   // fsm.speed_limit 在启动时设置 manager/optimizer 的运行时上限，并发布
   // planning/speed_limit 供控制器限幅；启动硬顶仍然由 manager/optimizer 的
   // base 上限和控制器自己的 max_vx 保证。
-  // 运行时参数只改动运行时限速，不改启动硬顶。
+  // 运行时通过 /local_planner/set_speed_limit 只改动运行时限速，不改启动硬顶。
   // ==========================================================================
-  rcl_interfaces::msg::SetParametersResult
-  SCANReplanFSM::speedLimitParametersCallback(
-      const std::vector<rclcpp::Parameter> &params)
+  void SCANReplanFSM::speedLimitInputCallback(
+      const std_msgs::msg::Float64::ConstSharedPtr msg)
   {
-    rcl_interfaces::msg::SetParametersResult result;
-    result.successful = true;
-
-    for (const auto &p : params)
+    if (!msg || !std::isfinite(msg->data) || msg->data <= 0.0)
     {
-      if (p.get_name() != "fsm.speed_limit")
-        continue;
-
-      const double requested = p.as_double();
-      if (!std::isfinite(requested) || requested <= 0.0)
-      {
-        result.successful = false;
-        result.reason = "fsm.speed_limit must be positive and finite";
-        return result;
-      }
-      applyRuntimeSpeedLimit(requested, "parameter");
+      RCLCPP_WARN_THROTTLE(
+          node_->get_logger(), *node_->get_clock(), 2000,
+          "[speed] ignore invalid value on /local_planner/set_speed_limit; "
+          "expected a positive finite Float64");
+      return;
     }
-    return result;
+    applyRuntimeSpeedLimit(msg->data, "topic");
   }
 
   void SCANReplanFSM::applyRuntimeSpeedLimit(double requested, const char *source)

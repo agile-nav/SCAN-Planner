@@ -32,7 +32,7 @@ scan_planner_node:
     # A* 搜索池统一 100×100×100：XY ±2.5 m、Z ±2.5 m，约 48 MB
     # 碰撞查询高度由当前全局参考路径（mode3 即外部 /global_path）提供，搜索只做 XY 8 邻域
     manager.a_star_pool_size: 100
-    # 速度/加速度启动硬顶；运行时的 fsm.speed_limit 只能向下调。
+    # 速度/加速度启动硬顶；运行中通过 /local_planner/set_speed_limit 只能向下调。
     manager.max_vel: 1.0
     optimization.max_vel: 1.0
     manager.max_acc: 1.5
