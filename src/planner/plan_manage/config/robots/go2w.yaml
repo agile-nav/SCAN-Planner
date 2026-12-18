@@ -20,43 +20,43 @@ scan_planner_node:
     # 目标来源由 launch 参数 navi_mode:=1|2|3 决定，不写进机型档案
     # 规划视野(米)：必须 <= 滑动地图半宽 - 圆柱半径。
     # 通用默认 7.5 m 大于 10 m 地图的半宽 5 m，前视点会落到图外被当成障碍；
-    # 这里按 4.5 m 配置（运行时 getLocalTarget 还会按 local_update_range 再夹一次）。
-    fsm.planning_horizon: 4.5
-    manager.planning_horizon: 4.5
+    # 这里按 3.0 m 配置（运行时 getLocalTarget 还会按 local_update_range 再夹一次）。
+    fsm.planning_horizon: 3.0
+    manager.planning_horizon: 3.0
 
     # ---- 机器人外形（由官方站立尺寸换算）----
-    # 同 go2.yaml 的公式：
+    # 官方站立尺寸换算参考：
     #   前后偏移 = L/4 = 0.70/4 = 0.175
     #   半径     = hypot(L/4, W/2) = hypot(0.175, 0.215) ≈ 0.277
-    grid_map.double_cylinder_radius: 0.277
-    grid_map.double_cylinder_offset: 0.175
-    # 站立高度 0.50 m（官方机械规格）。该值会加到参考路径的 z 上
-    # （外部给的是地面高度）；若你的路径 z 已包含机身高度，改成 0.0。
-    # 注意：严格说这里应填「机身中心离地高度」，0.50 是整机高度（含轮）；
-    # 拿到实机实测值后建议替换。
-    grid_map.body_height: 0.50
+    # 当前取实机调试值：半径 0.22、前后偏移 0.18。
+    grid_map.double_cylinder_radius: 0.22
+    grid_map.double_cylinder_offset: 0.18
+    # 官方站立高度 0.50 m（整机高度，含轮）。该值会加到参考路径的 z 上；
+    # 若路径 z 已包含机身高度则取 0.0。严格说应填「机身中心离地高度」，
+    # 当前按 0.0 配置，拿到实测值后再调整。
+    grid_map.body_height: 0.0
     # RealSense 深度内参（真机标定值；如非 RealSense 请按实际相机修改）
     grid_map.cx: 317.19183349609375
     grid_map.cy: 256.4806823730469
     grid_map.fx: 609.5884399414062
     grid_map.fy: 609.22021484375
 
-    # 自身点云过滤半径(米)：轮足更容易打到自己的轮子/机身，真机必须滤掉。
-    # 0=关闭；这是初始值，请按实机点云核对。
-    grid_map.self_filter_radius: 0.45
+    # 自身点云过滤半径(米)：0=关闭；当前关闭（0.0）。
+    # 轮足若出现自身回波，再按实机点云标定后开启。
+    grid_map.self_filter_radius: 0.0
     # 竖直膨胀（参数名与论文 d_up/d_down 相反）：保护区间 [h_c-z_up, h_c+z_down]。
     # 初始沿用通用默认，需按实测传感器离地高度 + 台阶指标核对。
     grid_map.obstacles_inflation_z_up: 0.1
-    grid_map.obstacles_inflation_z_down: 0.4
+    grid_map.obstacles_inflation_z_down: 0.1
 
     # ---- 速度上限 ----
-    # 官方最高 2.5 m/s；规划速度上限按保守值取 1.0 m/s，按场地再调。
-    manager.max_vel: 1.0
-    optimization.max_vel: 1.0
+    # 官方最高 2.5 m/s；当前规划/控制上限取 0.5 m/s，按场地再调。
+    manager.max_vel: 0.5
+    optimization.max_vel: 0.5
 
 closed_loop_controller:
   ros__parameters:
-    max_vx: 1.0
+    max_vx: 0.5
 
 # 以下不是节点参数，由 run.launch.py 读取使用
 robot_topics:

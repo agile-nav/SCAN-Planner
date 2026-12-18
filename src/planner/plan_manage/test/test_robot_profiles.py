@@ -100,7 +100,7 @@ def test_geometry_is_consistent(robot):
     assert 0.0 <= offset <= radius, f"{robot}: 双圆柱必须有实体交集（offset <= radius）"
     assert z_up >= 0.0
     assert z_down > 0.0
-    assert self_filter > 0.0, f"{robot}: 真机必须配置自身点云过滤半径"
+    assert self_filter >= 0.0, f"{robot}: 自过滤半径不能为负（0=关闭）"
     assert body_height >= 0.0
 
 
@@ -111,13 +111,20 @@ def test_a2_uses_real_world_final_values():
     assert float(params["grid_map.double_cylinder_offset"]) == pytest.approx(0.18, abs=1e-6)
 
 
-@pytest.mark.parametrize("robot,length,width", (("go2", 0.70, 0.31), ("go2w", 0.70, 0.43)))
+@pytest.mark.parametrize("robot,length,width", (("go2", 0.70, 0.31),))
 def test_go2_profiles_follow_coverage_formula(robot, length, width):
-    """Go2 / Go2-W 的档案按“两圆覆盖站立矩形”换算：offset=L/4, radius=hypot(L/4,W/2)。"""
+    """Go2 的档案按“两圆覆盖站立矩形”换算：offset=L/4, radius=hypot(L/4,W/2)。"""
     params = params_of(robot)
     assert float(params["grid_map.double_cylinder_offset"]) == pytest.approx(length / 4.0, abs=1e-3)
     assert float(params["grid_map.double_cylinder_radius"]) == pytest.approx(
         math.hypot(length / 4.0, width / 2.0), abs=2e-3)
+
+
+def test_go2w_uses_real_world_final_values():
+    """Go2-W 的碰撞参数改为实机调试值，不再要求等于官方矩形覆盖公式。"""
+    params = params_of("go2w")
+    assert float(params["grid_map.double_cylinder_radius"]) == pytest.approx(0.22, abs=1e-6)
+    assert float(params["grid_map.double_cylinder_offset"]) == pytest.approx(0.18, abs=1e-6)
 
 
 @pytest.mark.parametrize("robot", ROBOTS)
