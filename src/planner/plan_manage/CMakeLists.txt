@@ -129,11 +129,6 @@ if(BUILD_TESTING)
   ament_add_gtest(test_controller_diagnostics test/test_controller_diagnostics.cpp)
   target_include_directories(test_controller_diagnostics PRIVATE include)
 
-  # 地形速度：路径坡度/台阶判定、滞回、slew
-  ament_add_gtest(test_terrain_speed_governor test/test_terrain_speed_governor.cpp)
-  target_include_directories(test_terrain_speed_governor PRIVATE include)
-  target_link_libraries(test_terrain_speed_governor Eigen3::Eigen)
-
   # A1 回归：refine 后的 z 修复必须作用在“被检查的那条曲线”上。
   #   把 planner_manager.cpp 直接编进测试目标，驱动 validateAndRepairFinalZ()。
   ament_add_gtest(test_final_z_repair test/test_final_z_repair.cpp src/planner_manager.cpp)
@@ -189,6 +184,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
   add_launch_test(test/test_controller_heading_freeze.py TIMEOUT 25)
+  add_launch_test(test/test_speed_limit_runtime.py TIMEOUT 25)
 
 endif()
 
