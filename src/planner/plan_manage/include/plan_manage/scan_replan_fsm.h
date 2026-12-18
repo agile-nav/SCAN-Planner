@@ -59,7 +59,6 @@
 #include <plan_env/grid_map.h>
 #include <plan_env/replan_failure.h>
 #include <plan_manage/task_status.h>
-#include <plan_manage/terrain_speed_governor.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
 #include <plan_manage/planner_manager.h>
@@ -127,37 +126,8 @@ namespace scan_planner
     double reference_tf_jump_vertical_{1.0};
     double reference_tf_jump_yaw_{30.0 * 3.14159265358979323846 / 180.0};
 
-    // ---------- 地形速度（平地/楼梯两档） ----------
-    // 算法与参数依据见 plan_manage/terrain_speed_governor.h：
-    //   沿全局参考路径的前方 lookahead 米采样，算坡度/最大高差；
-    //   超过阈值并持续 confirm_time 后进入 STAIR，低于退出阈值并持续 exit_time 后回 FLAT。
-    bool terrain_speed_enable_{false};
-    // 关闭地形限速时使用的原始机器人速度/加速度；与地形档分开。
-    double terrain_speed_off_{0.75};
-    double terrain_acc_off_{1.0};
-    double terrain_speed_flat_{0.0};   // <=0 = 使用 planner_manager_ 的基准 max_vel
-    double terrain_speed_stair_{0.30};
-    double terrain_acc_flat_{0.0};     // <=0 = 使用基准 max_acc
-    double terrain_acc_stair_{0.60};
-    double terrain_stair_enter_slope_{0.10};
-    double terrain_stair_exit_slope_{0.05};
-    double terrain_stair_enter_step_{0.10};
-    double terrain_stair_exit_step_{0.05};
-    double terrain_stair_lookahead_{1.5};
-    double terrain_stair_confirm_time_{0.30};
-    double terrain_stair_exit_time_{1.00};
-    double terrain_speed_slew_{0.50};
-    double terrain_check_period_{0.10};
-    TerrainSpeedGovernor terrain_governor_;
-    // 当前已经下发给规划器/控制器/仿真的限速（<=0 表示尚未初始化）
+    // 当前运行时限速（<=0 表示尚未初始化）
     double current_speed_limit_{-1.0};
-    double current_acc_limit_{-1.0};
-    bool last_speed_limit_stair_{false};
-    rclcpp::Time last_terrain_check_{0, 0, RCL_ROS_TIME};
-    rclcpp::Time last_speed_limit_pub_{0, 0, RCL_ROS_TIME};
-    // 限速变化触发的重规划节流：slew 每 0.1s 降 0.05，不能每拍都重规划。
-    rclcpp::Time last_speed_replan_time_{0, 0, RCL_ROS_TIME};
-
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
     // 到达目标的 2D 水平距离容差(米)
     double status_goal_tol_{0.20};
@@ -480,10 +450,8 @@ namespace scan_planner
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr local_path_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
-    // 地形限速：控制器/运动学仿真订阅，保证执行层与规划层用同一个上限
+// 运行时限速：控制器订阅，保证执行层与规划层用同一个上限
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr speed_limit_pub_;
-    // 地形限速是否启用：控制器据此决定 vy 是否按 speed_limit 比例缩放。
-    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr terrain_speed_enabled_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
     // 倾斜双圆柱 + 姿态轴线 + 角度文字（独立话题/命名空间）
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr body_pose_visual_pub_;
@@ -568,24 +536,9 @@ namespace scan_planner
     void setLocalTarget(const Eigen::Vector3d &point, double t, bool is_traj_end,
                         double &target_t);
 
-    // ---------- 地形速度（平地/楼梯） ----------
-    // 按 terrain_check_period_ 节流，从全局轨迹上采样机器人前方一段，
-    // 交给 TerrainSpeedGovernor 判断 FLAT/STAIR，并把限速下发给
-    // planner_manager_（内部同步优化器）、控制器/仿真（通过话题）。
-    void updateTerrainSpeedLimit();
-    // 从全局轨迹上取“当前位置 → 前方 lookahead 米”的世界系采样点。
-    // 返回 false 表示没有可用全局轨迹/参考 TF。
-    bool buildTerrainPathSamples(std::vector<Eigen::Vector3d> &points);
-    // 应用一个新的限速；变化超过阈值时触发一次重规划（提前减速/恢复）。
-    void applySpeedLimit(double v_max, double a_max, const char *source);
-    // 发布当前限速到 planning/speed_limit（控制器和运动学仿真订阅）。
+    // 发布当前限速到 planning/speed_limit（控制器订阅）。
     void publishSpeedLimit();
 
-    // 发布地形限速使能状态（true=地形档，false=原始 off 档）。
-
-    void publishTerrainSpeedEnabled();
-    // 没有任务/没有全局轨迹时恢复到基准速度，并复位调节器状态。
-    void resetTerrainSpeedLimit();
     // 查询“参考坐标系 → world”的变换；查不到（超时等）时返回 false
     bool lookupReferenceTransform(Eigen::Isometry3d &reference_to_world);
     // 按显式 frame_id 查 "frame -> world" 变换。

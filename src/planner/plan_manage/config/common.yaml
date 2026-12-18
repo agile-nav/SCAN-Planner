@@ -154,42 +154,6 @@ scan_planner_node:
     # 判定"参考系跳变"的偏航阈值(度)
     fsm.reference_tf_jump_yaw_deg: 30.0
 
-    # ==========================================================================
-    # 地形速度（平地/楼梯两档）
-    #   沿全局参考轨迹前方 stair_lookahead 米采样，算 |dz|/ds 与相邻高差；
-    #   超过进入阈值并持续 confirm_time 后切到楼梯速度，低于退出阈值并持续
-    #   exit_time 后回平地速度。
-    #   算法的唯一权威说明在 plan_manage/terrain_speed_governor.h（含 gtest），
-    #   本段注释只解释参数含义。
-    # ==========================================================================
-    # 默认关闭地形限速：使用 fsm.speed_off / fsm.acc_off（原始机器人参数）。
-    fsm.terrain_speed_enable: false
-    # 关闭地形限速时的原始速度/加速度；与平地/楼梯地形档分开。
-    fsm.speed_off: 0.75
-    fsm.acc_off: 1.0
-    # 平地速度（m/s）；0 = 沿用机型档案里的 manager.max_vel
-    fsm.speed_flat: 1.0
-    # 楼梯/台阶速度（m/s）；平地 1.0 的一半
-    fsm.speed_stair: 0.5
-    # 平地加速度（m/s²）；0 = 沿用 manager.max_acc
-    fsm.acc_flat: 1.5
-    # 楼梯加速度（m/s²）：比平地更保守，避免台阶上失稳
-    fsm.acc_stair: 1.0
-    # 进入/退出坡度阈值（|dz|/ds）
-    fsm.stair_enter_slope: 0.10
-    fsm.stair_exit_slope: 0.05
-    # 进入/退出相邻高差阈值（m），只统计水平距离 <= 0.30m 的点对
-    fsm.stair_enter_step: 0.15
-    fsm.stair_exit_step: 0.05
-    # 向前看多远（m）：要覆盖刹车距离，否则会冲上楼梯
-    fsm.stair_lookahead: 2.50
-    # 进入/退出楼梯的去抖时间（s）
-    fsm.stair_confirm_time: 0.20
-    fsm.stair_exit_time: 1.50
-    # 限速变化率（m/s²），避免阶跃
-    fsm.speed_limit_slew: 0.80
-    # 地形检测周期（s）：10ms 主循环里按此节流
-    fsm.terrain_check_period: 0.10
 
     # 地图分辨率(米/格)：越小越精细，但越占内存、越慢。0.05 = 每格 5 厘米
     grid_map.resolution: 0.05
