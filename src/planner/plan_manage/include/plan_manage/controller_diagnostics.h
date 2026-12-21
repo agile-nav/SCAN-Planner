@@ -45,10 +45,6 @@ struct ControllerDiagnostic
 
   double runtime_speed_limit{0.0};
   double heading_error_threshold{0.0};
-  double stuck_since_s{0.0};
-  double freeze_since_s{0.0};
-  bool freeze_released{false};
-  bool stuck_freeze_released{false};
 };
 
 inline const char *controllerBool(bool value)
@@ -84,11 +80,7 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"cmd_wz\":" << d.cmd_wz << ","
       << "\"odom_speed\":" << d.odom_speed << ","
       << "\"runtime_speed_limit\":" << d.runtime_speed_limit << ","
-      << "\"heading_error_threshold\":" << d.heading_error_threshold << ","
-      << "\"stuck_since_s\":" << d.stuck_since_s << ","
-      << "\"freeze_since_s\":" << d.freeze_since_s << ","
-      << "\"freeze_released\":" << controllerBool(d.freeze_released) << ","
-      << "\"stuck_freeze_released\":" << controllerBool(d.stuck_freeze_released)
+      << "\"heading_error_threshold\":" << d.heading_error_threshold
       << "}";
   return out.str();
 }

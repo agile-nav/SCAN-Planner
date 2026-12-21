@@ -320,14 +320,6 @@ closed_loop_controller:
     finish_dist: 0.15
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
-    # 轨迹整体超时：收到后超过 duration + 该值仍未被替换 → 丢弃并停车（<=0 关闭）
-    traj_timeout_extra: 3.0
-    # 卡住判定：指令想动但实测几乎不动，持续该时长(秒) → 刹停并冻结轨迹时钟
-    stuck_cmd_eps: 0.15
-    stuck_speed_eps: 0.03
-    stuck_time: 1.0
-    # 原地转向冻结的最长时间(秒)：超时后解除冻结，让 FSM 的无进展看门狗生效
-    freeze_timeout: 2.0
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
     motion_enabled_default: false
 

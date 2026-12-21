@@ -60,14 +60,6 @@ public:
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
     // 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead_ = declare_parameter<double>("time_lead", 0.2);
-    // 轨迹整体超时：收到后超过 duration + 该值仍未被替换 → 丢弃并停车（<=0 关闭）
-    traj_timeout_extra_ = declare_parameter<double>("traj_timeout_extra", 3.0);
-    // 卡住判定：指令想动(>cmd_eps)但实测几乎不动(<speed_eps)持续 stuck_time 秒 → 刹停 + 冻结
-    stuck_cmd_eps_ = declare_parameter<double>("stuck_cmd_eps", 0.15);
-    stuck_speed_eps_ = declare_parameter<double>("stuck_speed_eps", 0.03);
-    stuck_time_ = declare_parameter<double>("stuck_time", 1.0);
-    // 原地转向冻结的最长时间：超过后解除冻结，让 FSM 的无进展看门狗生效
-    freeze_timeout_ = declare_parameter<double>("freeze_timeout", 2.0);
     // 外部使能（/motion_enabled）的初始值：真机默认 false（等遥控器 START）；
     // 仿真没有遥控器，launch 把它置 true，否则控制器一直不发 /cmd_vel。
     motion_enabled_default_ = declare_parameter<bool>("motion_enabled_default", false);
@@ -223,20 +215,18 @@ private:
 
   // 把“我正在原地转向、请规划器暂停轨迹”这个信号发出去（true/false）。
   // 发布“冻结”信号（true=正在原地转向，请规划器暂停轨迹时钟）
+  //   每个控制周期都发布，保证规划器持续收到当前冻结口径。
   void publishExecutionFrozen(bool frozen)
   {
-    // 只在状态变化时发布，避免 10 ms 控制周期刷屏
-    if (execution_frozen_state_ == frozen)
-      return;
-    std_msgs::msg::Bool msg;
-    // 填入 true/false
-    msg.data = frozen;
-    // 【P19a】记下当前冻结状态（冻结期不计轨迹超时）
+    const bool changed = (execution_frozen_state_ != frozen);
     execution_frozen_state_ = frozen;
-    // 事件日志：只在 true/false 切换时打一行，不刷屏
-    RCLCPP_INFO(get_logger(), "[ctrl] event=execution_frozen frozen=%d",
-                static_cast<int>(frozen));
-    // 发布
+    if (changed)
+    {
+      RCLCPP_INFO(get_logger(), "[ctrl] event=execution_frozen frozen=%d",
+                  static_cast<int>(frozen));
+    }
+    std_msgs::msg::Bool msg;
+    msg.data = frozen;
     execution_frozen_pub_->publish(msg);
   }
 
@@ -278,11 +268,6 @@ private:
       return;
 
     const rclcpp::Time current = now();
-    auto ageSince = [&](const rclcpp::Time &stamp) {
-      if (stamp.nanoseconds() == 0)
-        return 0.0;
-      return std::max(0.0, (current - stamp).seconds());
-    };
 
     ControllerDiagnostic d;
     d.stamp = current.seconds();
@@ -307,10 +292,6 @@ private:
     d.odom_speed = odom_speed_;
     d.runtime_speed_limit = runtime_speed_limit_;
     d.heading_error_threshold = heading_error_threshold_;
-    d.stuck_since_s = ageSince(stuck_since_);
-    d.freeze_since_s = ageSince(freeze_since_);
-    d.freeze_released = freeze_released_;
-    d.stuck_freeze_released = stuck_freeze_released_;
 
     std_msgs::msg::String msg;
     msg.data = controllerDiagnosticsJson(d);
@@ -357,13 +338,9 @@ private:
     traj_duration_ = traj_[0].getTimeSum();
     // 记录轨迹编号（用来区分是不是新轨迹）
     traj_id_ = msg->traj_id;
-    // 【P2】记录收到这条轨迹的墙钟时刻（用于整体超时判定）
-    traj_recv_time_ = now();
     // 把“已执行时间”清零 —— 从新轨迹的起点重新开始跟踪
     exec_time_ = 0.0;
     last_update_time_ = now();
-    freeze_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-    freeze_released_ = false;
     // 标记“已经有轨迹可跟踪了”
     receive_traj_ = true;
     // 事件日志：每条新轨迹一条，便于和规划器的 traj_id 对齐
@@ -380,7 +357,7 @@ private:
     odom_pos_ << msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z;
     // 当前朝向（把四元数转成偏航角）
     odom_yaw_ = tf2::getYaw(msg->pose.pose.orientation);
-    // 【P5】实测平面速度（卡住判定用）
+    // 实测平面速度（供诊断使用）
     odom_speed_ = std::hypot(msg->twist.twist.linear.x, msg->twist.twist.linear.y);
     // 标记“已收到里程计”
     have_odom_ = true;
@@ -411,7 +388,6 @@ private:
       diag_state_ = "motion_disabled";
       publishExecutionFrozen(true);
       last_update_time_ = now();
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       publishStop();
       return;
     }
@@ -428,7 +404,6 @@ private:
                            static_cast<int>(motion_enabled_), static_cast<int>(paused_));
       // 发停车指令
       publishStop();
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       return;
     }
     // 当前时间
@@ -440,29 +415,6 @@ private:
       publishExecutionFrozen(true);
       publishStop();
       last_update_time_ = current_time;
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-      return;
-    }
-    // 【P19a】冻结/未使能期间“墙钟年龄”没有意义：规划器会故意冻结轨迹时钟，
-    //   控制器按墙钟算会判它超时 → drop + stop，之后规划器还在等、控制器却没轨迹了。
-    //   所以冻结期间只把基准顺延，不计入超时；解冻后重新开始计时。
-    if (execution_frozen_state_ || !motion_enabled_)
-    {
-      traj_recv_time_ = current_time;
-    }
-    else if (traj_timeout_extra_ > 0.0 && traj_recv_time_.nanoseconds() != 0 &&
-             (current_time - traj_recv_time_).seconds() > traj_duration_ + traj_timeout_extra_)
-    {
-      diag_state_ = "traj_timeout";
-      const double age = (current_time - traj_recv_time_).seconds();
-      RCLCPP_WARN(get_logger(),
-                  "[ctrl] event=traj_timeout traj_id=%lld age=%.2fs duration=%.2fs "
-                  "timeout_extra=%.2fs; drop it and stop",
-                  static_cast<long long>(traj_id_), age, traj_duration_, traj_timeout_extra_);
-      receive_traj_ = false;
-      publishExecutionFrozen(false);
-      publishStop();
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       return;
     }
 
@@ -483,67 +435,23 @@ private:
     last_pos_error_ = (pos_des - odom_pos_).head<2>().norm();
     // 用比例控制算出转向角速度，并夹在允许范围内
     const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
-    // 朝向差太多 → 先原地转向，不要往前走
+    // 朝向差太多 → 先原地转向，不要往前走；只要误差未收敛就持续冻结轨迹时钟。
     if (std::abs(yaw_error) > heading_error_threshold_)
     {
-      // 冻结超时保护：原地转不过来时不能无限屏蔽 FSM 的无进展看门狗
-      if (!freeze_released_)
-      {
-        if (freeze_since_.nanoseconds() == 0)
-        {
-          freeze_since_ = current_time;
-          RCLCPP_WARN(get_logger(),
-                      "[ctrl] event=heading_freeze_start yaw_err=%.2f desired=%.2f "
-                      "odom=%.2f threshold=%.2f",
-                      yaw_error, desired_yaw, odom_yaw_, heading_error_threshold_);
-        }
-        if ((current_time - freeze_since_).seconds() > freeze_timeout_)
-        {
-          freeze_released_ = true;
-          RCLCPP_WARN(get_logger(),
-                      "[ctrl] event=heading_freeze_timeout elapsed=%.2fs yaw_err=%.2f "
-                      "threshold=%.2f; release trajectory clock",
-                      (current_time - freeze_since_).seconds(), yaw_error,
-                      heading_error_threshold_);
-        }
-      }
-
-      if (!freeze_released_)
-      {
-        diag_state_ = "heading_freeze";
-        // 告诉规划器“我在转向，先暂停轨迹时钟”
-        publishExecutionFrozen(true);
-      }
-      else
-      {
-        diag_state_ = "heading_freeze_released";
-        // 超时后不再冻结，让 FSM 的 no_progress 能触发；仍然只转向不前进
-        publishExecutionFrozen(false);
-      }
+      diag_state_ = "heading_freeze";
+      // 告诉规划器“我在转向，先暂停轨迹时钟”
+      publishExecutionFrozen(true);
       // 只发转向、不前进
       last_cmd_wz_ = yaw_command;
       publishStop(yaw_command);
       // 记住这次的时间（注意：exec_time_ 不推进）
       last_update_time_ = current_time;
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
       return;
     }
 
-    // 朝向已对齐 → 本拍先允许推进轨迹（卡住判定在下面，可能重新冻结）
-    // 【V4】冻结信号的最终状态必须由"本拍的最后结论"决定：
-    //   原来在这里无条件 publishExecutionFrozen(false)，而下面的卡住分支又发 true，
-    //   两者以 ~100 Hz 交替，导致 FSM 的轨迹时钟被"半冻结"、
-    //   exec_no_progress_（要求 !execution_frozen_）时真时假。
-    if (freeze_since_.nanoseconds() != 0 || freeze_released_)
-    {
-      RCLCPP_INFO(get_logger(),
-                  "[ctrl] event=heading_freeze_release yaw_err=%.2f desired=%.2f odom=%.2f",
-                  yaw_error, desired_yaw, odom_yaw_);
-    }
-    freeze_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-    freeze_released_ = false;
+    // 朝向已对齐 → 允许推进轨迹
     diag_state_ = "track";
-    bool frozen_this_cycle = false;
+    publishExecutionFrozen(false);
     // 【P3】参考时刻跟随实际进度：最多只超前实测投影 time_lead_ 秒
     const double t_proj = projectOntoTrajClamped(odom_pos_, exec_time_);
     exec_time_ = std::min(traj_duration_, std::min(exec_time_ + dt, t_proj + time_lead_));
@@ -588,7 +496,7 @@ private:
       command = geometry_msgs::msg::Twist();
       diag_state_ = "finish_stop";
     }
-    // 记录本拍最终下发的速度（诊断话题用；卡住冻结时会在下面清零）
+    // 记录本拍最终下发的速度（诊断话题用）
     last_cmd_vx_ = command.linear.x;
     last_cmd_vy_ = command.linear.y;
     last_cmd_wz_ = command.angular.z;
@@ -599,69 +507,6 @@ private:
                            exec_time_, t_proj, exec_time_ - t_proj, traj_duration_,
                            pos_error.norm(), static_cast<long long>(traj_id_));
     }
-
-    // ---- 卡住检测：指令想动但实测几乎不动，持续超过 stuck_time → 判卡住 ----
-    //   处理：刹停 + 发 freeze=true，让规划器把轨迹时钟一并暂停；不再满速顶
-    //   【V4】这一分支同样要有超时释放：否则一旦判卡住就永远冻结，
-    //     而 FSM 的无进展看门狗要求 !execution_frozen_，会一起失效。
-    const bool intend_move = std::abs(command.linear.x) > stuck_cmd_eps_ ||
-                             std::abs(command.linear.y) > stuck_cmd_eps_;
-    const bool moving = odom_speed_ > stuck_speed_eps_;
-    if (intend_move && !moving)
-    {
-      if (stuck_since_.nanoseconds() == 0)
-      {
-        stuck_since_ = current_time;
-        RCLCPP_WARN(get_logger(),
-                    "[ctrl] event=stuck_detected cmd_vx=%.2f cmd_vy=%.2f "
-                    "odom_speed=%.3f stuck_time=%.2fs",
-                    command.linear.x, command.linear.y, odom_speed_, stuck_time_);
-      }
-      if ((current_time - stuck_since_).seconds() > stuck_time_)
-      {
-        if (!stuck_freeze_released_ &&
-            (current_time - stuck_since_).seconds() > stuck_time_ + freeze_timeout_)
-        {
-          stuck_freeze_released_ = true;
-          RCLCPP_WARN(get_logger(),
-                      "[ctrl] event=stuck_freeze_timeout elapsed=%.2fs odom_speed=%.3f; "
-                      "release trajectory clock so FSM can act",
-                      (current_time - stuck_since_).seconds(), odom_speed_);
-        }
-
-        if (!stuck_freeze_released_)
-        {
-          diag_state_ = "stuck_freeze";
-          frozen_this_cycle = true;
-          last_cmd_vx_ = 0.0;
-          last_cmd_vy_ = 0.0;
-          last_cmd_wz_ = 0.0;
-          publishStop();
-        }
-        else
-        {
-          // 超时后不再冻结：让 FSM 的 no_progress 看门狗能触发重试/脱困
-          diag_state_ = "stuck_freeze_released";
-          frozen_this_cycle = false;
-        }
-      }
-    }
-    else
-    {
-      if (stuck_since_.nanoseconds() != 0 || stuck_freeze_released_)
-      {
-        RCLCPP_INFO(get_logger(),
-                    "[ctrl] event=stuck_release odom_speed=%.3f released=%d",
-                    odom_speed_, static_cast<int>(stuck_freeze_released_));
-      }
-      stuck_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-      stuck_freeze_released_ = false;
-    }
-
-    // 【V4】本拍只发一次冻结状态，取值就是本拍最后结论，避免同一周期内 true/false 抖动
-    publishExecutionFrozen(frozen_this_cycle);
-    if (frozen_this_cycle)
-      return;
 
     // 发布速度指令
     cmd_vel_pub_->publish(command);
@@ -707,17 +552,9 @@ private:
   double runtime_speed_limit_{0.0};
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
   double time_lead_{0.2};
-  double traj_timeout_extra_{3.0};
-  rclcpp::Time traj_recv_time_{0, 0, RCL_ROS_TIME};
+  // 最近一次发布的冻结状态，只用于日志与诊断；每个控制周期都会重新发布。
   bool execution_frozen_state_{false};
   double odom_speed_{0.0};
-  rclcpp::Time stuck_since_{0, 0, RCL_ROS_TIME};
-  double stuck_cmd_eps_{0.15}, stuck_speed_eps_{0.03}, stuck_time_{1.0};
-  double freeze_timeout_{2.0};
-  rclcpp::Time freeze_since_{0, 0, RCL_ROS_TIME};
-  bool freeze_released_{false};
-  // 【V4】卡住冻结的超时释放标志（否则判卡住后会永久冻结）
-  bool stuck_freeze_released_{false};
 };
 }  // namespace scan_planner
 
