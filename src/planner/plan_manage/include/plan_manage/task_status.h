@@ -49,7 +49,7 @@ inline bool taskStateIsSingleShot(TaskState state)
 }
 
 // updatePlannerStatus() 的全部输入。
-//   与时间相关的部分（0.2/0.3m 滞回、1s 去抖）由 FSM 先算成布尔量，
+//   控制器确认的有效性由 FSM 校验后算成布尔量，
 //   这里只回答"同一时刻该报哪个状态"，因此是纯函数、可单测。
 struct TaskStatusInput
 {
@@ -65,8 +65,8 @@ struct TaskStatusInput
   bool reached = false;
   // 目标已换算到 world 系（status_target_valid_）
   bool target_valid = false;
-  // 到达候选已保持满 status_stop_debounce_
-  bool arrival_debounce_done = false;
+  // 控制器已确认最终到达（GoalArrival 的 goal_id/traj_id 校验通过）
+  bool arrival_confirmed = false;
 };
 
 // 判定顺序（命中即返回）：
@@ -77,7 +77,7 @@ struct TaskStatusInput
 //   ④ idle    无任务目标
 //   ⑤ idle    已到达（goal_reached 已发过一次）
 //   ⑥ running 目标尚未换算到 world 系（mode3 刚收到路径、参考 TF 未就绪）
-//   ⑦ goal_reached / running  到达判定（去抖未满时保持 running）
+//   ⑦ goal_reached / running  控制器确认最终到达（未确认时保持 running）
 inline TaskState computeTaskState(const TaskStatusInput &in)
 {
   if (in.fatal)
@@ -92,7 +92,7 @@ inline TaskState computeTaskState(const TaskStatusInput &in)
     return TaskState::Idle;
   if (!in.target_valid)
     return TaskState::Running;
-  return in.arrival_debounce_done ? TaskState::GoalReached : TaskState::Running;
+  return in.arrival_confirmed ? TaskState::GoalReached : TaskState::Running;
 }
 
 // "有问题但可自恢复"的判定：只用于 JSON 的 problem / problem_since_s 字段，

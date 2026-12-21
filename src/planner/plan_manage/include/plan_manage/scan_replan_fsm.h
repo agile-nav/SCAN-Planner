@@ -61,6 +61,8 @@
 #include <plan_manage/task_status.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
+#include <scan_planner_msgs/msg/final_goal.hpp>
+#include <scan_planner_msgs/msg/goal_arrival.hpp>
 #include <plan_manage/planner_manager.h>
 #include <traj_utils/planning_visualization.h>
 
@@ -134,17 +136,12 @@ namespace scan_planner
     bool speed_replan_pending_{false};
 
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
-    // 到达目标的 2D 水平距离容差(米)
-    double status_goal_tol_{0.20};
-    // 到达判定的退出阈值（滞回）：越小越容易掉出"到达候选"
-    double status_goal_tol_exit_{0.30};
-    // "速度为零"阈值(米/秒)
-    double status_speed_tol_{0.05};
-    // "已停"判定的退出阈值（滞回）
-    double status_speed_tol_exit_{0.10};
-    // 等待到达判定（close_to_goal_waiting_）的超时(秒)：该分支每拍提前 return，
-    //   必须有兜底才不至于让 FSM 停摆。
-    double close_to_goal_wait_timeout_{5.0};
+    // 等待控制器最终到达确认的超时(秒)。超时说明最终阶段没有形成闭环，
+    //   按任务失败收尾，不能无限停留在 running。
+    double final_arrival_timeout_{15.0};
+    // resume 时机器人已在锁存目标附近的快速保持阈值(米)。
+    //   仅用于选择"发停车轨迹并等控制器确认"，不是任务到点判据。
+    double resume_goal_tol_{0.20};
     // 轨迹时钟最多超前实际投影进度多少秒（<=0 关闭，P4）
     double traj_clock_max_lead_{0.3};
     // 【快速验证】local_planner 式反应模式：碰撞回调内当场尝试规划。
@@ -158,8 +155,6 @@ namespace scan_planner
     //   避免任务永远停在 running + problem。
     double emergency_stop_timeout_{30.0};
     rclcpp::Time emergency_stop_since_{0, 0, RCL_ROS_TIME};
-    // 到达且停稳持续多久才判为 goal_reached(秒)
-    double status_stop_debounce_{1.0};
     // 心跳频率(Hz)：周期性重发当前状态；0 表示关闭
     double status_heartbeat_hz_{1.0};
     // 判定"目标变了"的位置阈值(米)：新目标点与上一次相差超过它才算新目标
@@ -248,22 +243,31 @@ namespace scan_planner
     // 是否收到过目标：没收到过属于 idle，不上话题
     bool status_have_goal_{false};
     // 当前目标点是否已换算到 world 系（mode3 需要等第一帧参考 TF）
-    // false 时 updatePlannerStatus 不做到达判定，避免用陈旧/未初始化的 end_pt_ 误判“已到达”
+    // false 时不会发布有效 FinalGoal，控制器也不会产生到达确认。
     bool status_target_valid_{false};
-    // 任务的**真实最终目标**（world 系）。到达判定只看它，不看 end_pt_：
-    //   end_pt_ 会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写，
-    //   用它判到达会在"目标点被占、截断到半路"时误报 goal_reached。
+    // 任务的**真实最终目标**（world 系），也是发布给控制器的最终目标。
+    //   end_pt_ 会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写；
+    //   FinalGoal 只发送 mission_goal_pt_（截断后为实际可达终点）。
     Eigen::Vector3d mission_goal_pt_{Eigen::Vector3d::Zero()};
-    // 当前是否已判为 goal_reached（锁存，直到收到新目标）
+    // 控制器确认后已发布 goal_reached（锁存，直到收到新目标）
     bool status_is_stop_{false};
     // 是否已有"上一次目标点"，用于重复路径去重
     bool status_goal_valid_{false};
     // 上一次用于判定的目标点（参考系/map）
     Eigen::Vector3d status_goal_ref_{Eigen::Vector3d::Zero()};
-    // 到达判定期间锁存的目标点：防止 end_pt_ 随定位漂移导致判定基准变化
-    Eigen::Vector3d status_goal_snapshot_{Eigen::Vector3d::Zero()};
-    // "到达且停稳"起始时刻，用于去抖
-    rclcpp::Time status_hold_since_{0, 0, RCL_ROS_TIME};
+    // ---------- 最终目标上下文与控制器到达确认 ----------
+    // 发给控制器的最终目标代数。目标点/有效性变化时递增；控制器确认必须携带它。
+    uint64_t goal_context_seq_{0};
+    bool goal_context_valid_{false};
+    bool goal_context_initialized_{false};
+    Eigen::Vector3d goal_context_goal_{Eigen::Vector3d::Zero()};
+    // 控制器已发布到达确认（等 updatePlannerStatus 做目标/轨迹一致性校验）。
+    bool controller_arrival_received_{false};
+    uint64_t controller_arrival_goal_id_{0};
+    int64_t controller_arrival_traj_id_{0};
+    // 已发出最终轨迹、正在等控制器确认；用于非阻塞的到达超时兜底。
+    bool final_arrival_waiting_{false};
+    rclcpp::Time final_arrival_wait_since_{0, 0, RCL_ROS_TIME};
     // 上一次发布状态的时刻，用于心跳
     rclcpp::Time status_last_pub_time_{0, 0, RCL_ROS_TIME};
     // 持续失败/急停的起始时刻（用于 error 去抖）
@@ -296,9 +300,9 @@ namespace scan_planner
     // 【单发事件】本任务已判定"失败终结"，由 abandonMission() **立即发布**
     //   一帧 failed；下一拍 status_have_goal_ 已为 false ⇒ 回落 idle。
     bool status_task_failed_{false};
-    // 正常 CLOSE_TO_GOAL 后等待到达判定：成立后才清目标并转 idle
+    // 规划器报告 CLOSE_TO_GOAL 后的阻塞等待：等控制器确认最终到达。
+    //   该分支不再自行检查里程计距离/速度，只负责等待 controller 的 GoalArrival。
     bool close_to_goal_waiting_{false};
-    // 进入"等到达判定"的时刻：用于超时兜底，防止该分支永久提前 return 导致 FSM 停摆
     rclcpp::Time close_to_goal_wait_since_{0, 0, RCL_ROS_TIME};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
@@ -316,7 +320,7 @@ namespace scan_planner
 
     // ---------- pause 期间的锁存（resume 时用来"继续原任务"） ----------
     // 锁存"本次任务实际要去的点"（world 系）。
-    //   取值与到达判定同一口径：使用 mission_goal_pt_（adjust 后的实际终点）。
+    //   取 mission_goal_pt_（adjust 后的实际终点），与最终目标上下文同一口径。
 
     //   resume 时若没有外部路径可用，就按它重新生成全局参考轨迹。
     Eigen::Vector3d resume_goal_pt_{Eigen::Vector3d::Zero()};
@@ -363,6 +367,10 @@ namespace scan_planner
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motion_enabled_sub_;
+    // 控制器→FSM：最终到达确认（goal_id / traj_id）
+    rclcpp::Subscription<scan_planner_msgs::msg::GoalArrival>::SharedPtr goal_arrival_sub_;
+    // FSM→控制器：最终目标上下文（仅在任务目标变化/有效性变化时发布）
+    rclcpp::Publisher<scan_planner_msgs::msg::FinalGoal>::SharedPtr final_goal_pub_;
     // 任务控制：/mission/control（pause 停 / resume 继续）
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mission_control_sub_;
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
@@ -415,10 +423,17 @@ namespace scan_planner
     //   三个目标入口在确认"这是新目标"后、且必须在
     //   adjustGlobalTargetIfOccupied 之前调用。
     void resetMissionGoalState();
-    // 清掉"到达候选"的计时与目标快照。目标失效、参考系跳变、任务边界时调用，
-    //   避免用旧快照在目标已经变化后又判一次 goal_reached。
-    void resetArrivalCandidate();
-    // 当前任务目标不再可信：置 target_valid=false 并清到达候选。
+    // 清掉控制器到达确认与等待状态。目标失效、参考系跳变、任务边界时调用，
+    //   避免用旧目标/旧轨迹的确认产生 goal_reached。
+    void resetControllerArrival();
+    // 只清确认，不动等待计时（用于目标点变化但仍在同一最终阶段的情况）。
+    void resetControllerArrivalAck();
+    // 当前是否处于"真正的任务最终目标"范围：mode1/3 始终是；mode2 仅最后一个航点。
+    bool isFinalTaskGoalActive() const;
+    // 根据 mission_goal_pt_ / target_valid / 模式决定是否发布 FinalGoal 上下文。
+    //   只有目标真正变化/有效性变化时才递增 goal_id 并发布。
+    void refreshFinalGoalContext();
+    // 当前任务目标不再可信：置 target_valid=false 并清控制器确认/等待状态。
     //   新目标/重建任务开始时先调用，只有真正换算成功后才重新置 true。
     void invalidateTaskTarget();
     // 开始一个“逻辑任务”：task_id 递增。只在新目标/新路径被真正接管时调用；
@@ -432,7 +447,7 @@ namespace scan_planner
     //   → ③ 锁存目标。返回 true 表示 have_target_ 已就绪。
     //   resume 首次调用与"重建失败后的重试"共用，保证两条路径判定一致。
     bool rebuildTaskTarget();
-    // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
+    // 若 resume 时已在锁存目标附近：进入等待控制器确认（或推进 mode2 中间航点），返回 true。
     bool resumeAsArrivalIfAtGoal();
     // 从全局轨迹上取“前方 planning_horizon 米处”的点，作为局部目标
     bool getLocalTarget();
@@ -474,9 +489,9 @@ namespace scan_planner
     bool pushStartPtOutOfInflation();
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
     void updateLocalTrajTimeFreeze();
-    // 收到新目标时调用：进入 running 并清掉 goal_reached/去抖状态
+    // 收到新目标时调用：进入 running 并清掉 goal_reached/确认状态
     void armPlannerStatus();
-    // 每个 tick 评估是否"到达目标且停稳"，并用心跳周期重发
+    // 每个 tick 刷新最终目标上下文、校验控制器到达确认并用心跳周期重发状态
     void updatePlannerStatus();
     void motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     // 当前段已到达局部目标：推进航点或结束本段
@@ -538,6 +553,8 @@ namespace scan_planner
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume = false);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
     void executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
+    // 控制器发布最终到达确认
+    void goalArrivalCallback(const scan_planner_msgs::msg::GoalArrival::ConstSharedPtr &msg);
     // 启动自检：冻结信号（/planning/execution_frozen）的发布者数量
     void checkExecutionFrozenLink();
 
