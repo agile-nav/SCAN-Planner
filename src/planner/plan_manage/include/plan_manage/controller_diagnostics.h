@@ -45,6 +45,11 @@ struct ControllerDiagnostic
 
   double runtime_speed_limit{0.0};
   double heading_error_threshold{0.0};
+  bool goal_valid{false};
+  std::uint64_t goal_id{0};
+  bool final_approach{false};
+  bool final_arrived{false};
+  double goal_error{0.0};
 };
 
 inline const char *controllerBool(bool value)
@@ -80,7 +85,12 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"cmd_wz\":" << d.cmd_wz << ","
       << "\"odom_speed\":" << d.odom_speed << ","
       << "\"runtime_speed_limit\":" << d.runtime_speed_limit << ","
-      << "\"heading_error_threshold\":" << d.heading_error_threshold
+      << "\"heading_error_threshold\":" << d.heading_error_threshold << ","
+      << "\"goal_valid\":" << controllerBool(d.goal_valid) << ","
+      << "\"goal_id\":" << d.goal_id << ","
+      << "\"final_approach\":" << controllerBool(d.final_approach) << ","
+      << "\"final_arrived\":" << controllerBool(d.final_arrived) << ","
+      << "\"goal_error\":" << d.goal_error
       << "}";
   return out.str();
 }

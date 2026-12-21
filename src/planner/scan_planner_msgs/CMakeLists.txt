@@ -1,7 +1,7 @@
 # ============================================================================
 # 文件：src/planner/scan_planner_msgs/CMakeLists.txt —— 构建脚本
 #
-# 用 rosidl 生成自定义消息：Bspline 与 DataDisp
+# 用 rosidl 生成自定义消息：Bspline、DataDisp、FinalGoal、GoalArrival
 # ============================================================================
 cmake_minimum_required(VERSION 3.8)
 project(scan_planner_msgs)
@@ -15,6 +15,8 @@ find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Bspline.msg"
   "msg/DataDisp.msg"
+  "msg/FinalGoal.msg"
+  "msg/GoalArrival.msg"
   DEPENDENCIES builtin_interfaces geometry_msgs std_msgs
 )
 

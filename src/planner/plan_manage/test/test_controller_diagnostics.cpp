@@ -34,6 +34,11 @@ TEST(ControllerDiagnostics, SerializesControlState)
   d.odom_speed = 0.02;
   d.runtime_speed_limit = 0.5;
   d.heading_error_threshold = 0.8;
+  d.goal_valid = true;
+  d.goal_id = 42;
+  d.final_approach = true;
+  d.final_arrived = true;
+  d.goal_error = 0.04;
 
   const std::string json = controllerDiagnosticsJson(d);
   EXPECT_NE(json.find("\"schema_version\":1"), std::string::npos);
@@ -43,6 +48,11 @@ TEST(ControllerDiagnostics, SerializesControlState)
   EXPECT_NE(json.find("\"execution_frozen\":true"), std::string::npos);
   EXPECT_NE(json.find("\"cmd_wz\":0.900"), std::string::npos);
   EXPECT_NE(json.find("\"yaw_error\":0.800"), std::string::npos);
+  EXPECT_NE(json.find("\"goal_valid\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"goal_id\":42"), std::string::npos);
+  EXPECT_NE(json.find("\"final_approach\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_arrived\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"goal_error\":0.040"), std::string::npos);
   EXPECT_EQ(json.back(), '}');
 }
 

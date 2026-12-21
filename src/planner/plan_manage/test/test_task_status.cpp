@@ -56,11 +56,11 @@ TEST(TaskStatus, NoTaskIsIdle)
 TEST(TaskStatus, RunningTask)
 {
   EXPECT_EQ(computeTaskState(runningTask()), TaskState::Running);
-  // 到达候选已进入但去抖未满 → 仍是 running（不提前报 goal_reached）
+  // 尚未收到控制器到达确认 → 仍是 running（不提前报 goal_reached）
   TaskStatusInput in = runningTask();
   EXPECT_EQ(computeTaskState(in), TaskState::Running);
-  // 去抖满 → goal_reached（单发）
-  in.arrival_debounce_done = true;
+  // 控制器确认最终到达 → goal_reached（单发）
+  in.arrival_confirmed = true;
   EXPECT_EQ(computeTaskState(in), TaskState::GoalReached);
 }
 
@@ -78,8 +78,8 @@ TEST(TaskStatus, TargetNotConvertedYetIsRunning)
   TaskStatusInput in = runningTask();
   in.target_valid = false;
   EXPECT_EQ(computeTaskState(in), TaskState::Running);
-  // 即使去抖标志意外残留，也不该报到达
-  in.arrival_debounce_done = true;
+  // 即使确认标志意外残留，也不该报到达
+  in.arrival_confirmed = true;
   EXPECT_EQ(computeTaskState(in), TaskState::Running);
 }
 
@@ -164,10 +164,10 @@ TEST(TaskStatus, ResumeRebuildRetryStaysRunning)
   in.target_valid = false;   // 重建没成功，end_pt_ 不可信
   EXPECT_EQ(computeTaskState(in), TaskState::Running);
 
-  // 重建成功（目标换算完成）后依旧 running，直到到达判定成立
+  // 重建成功（目标换算完成）后依旧 running，直到控制器确认到达
   in.target_valid = true;
   EXPECT_EQ(computeTaskState(in), TaskState::Running);
-  in.arrival_debounce_done = true;
+  in.arrival_confirmed = true;
   EXPECT_EQ(computeTaskState(in), TaskState::GoalReached);
 }
 

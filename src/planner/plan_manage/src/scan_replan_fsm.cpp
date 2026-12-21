@@ -92,7 +92,7 @@ namespace scan_planner
     need_hover_stop_ = false;
     // 连续重规划失败计数器清零
     replan_fail_count_ = 0;
-    // 运行状态复位：未收到目标前不参与到达判定
+    // 运行状态复位：未收到目标前不发布有效最终目标
     status_have_goal_ = false;
     status_target_valid_ = false;
     status_is_stop_ = false;
@@ -103,6 +103,15 @@ namespace scan_planner
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
     close_to_goal_waiting_ = false;
+    controller_arrival_received_ = false;
+    controller_arrival_goal_id_ = 0;
+    controller_arrival_traj_id_ = 0;
+    final_arrival_waiting_ = false;
+    final_arrival_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    goal_context_seq_ = 0;
+    goal_context_valid_ = false;
+    goal_context_initialized_ = false;
+    goal_context_goal_.setZero();
     pending_goal_ = false;
     pending_path_ = false;
     resume_rebuild_pending_ = false;
@@ -170,20 +179,18 @@ namespace scan_planner
       throw std::runtime_error("reference TF limits must be positive");
 
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
-    status_goal_tol_ = load_parameter<double>(node_, "fsm.status_goal_tol", 0.20);
-    status_goal_tol_exit_ = load_parameter<double>(node_, "fsm.status_goal_tol_exit", 0.30);
-    status_speed_tol_ = load_parameter<double>(node_, "fsm.status_speed_tol", 0.05);
-    status_speed_tol_exit_ = load_parameter<double>(node_, "fsm.status_speed_tol_exit", 0.10);
-    status_stop_debounce_ = load_parameter<double>(node_, "fsm.status_stop_debounce", 1.0);
+    // 任务到点由控制器判断并发布 GoalArrival；FSM 只做目标/轨迹一致性校验与收尾。
+    final_arrival_timeout_ =
+        load_parameter<double>(node_, "fsm.final_arrival_timeout", 15.0);
+    if (final_arrival_timeout_ <= 0.0)
+      final_arrival_timeout_ = 15.0;
+    resume_goal_tol_ = load_parameter<double>(node_, "fsm.resume_goal_tol", 0.20);
+    if (resume_goal_tol_ < 0.0)
+      resume_goal_tol_ = 0.20;
     status_heartbeat_hz_ = load_parameter<double>(node_, "fsm.status_heartbeat_hz", 1.0);
     status_goal_change_eps_ = load_parameter<double>(node_, "fsm.status_goal_change_eps", 0.05);
     status_name_disabled_ = load_parameter<std::string>(node_, "fsm.status_name_disabled", "disabled");
     status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "stopped");
-    // 等待到达判定的超时(秒)：只用于打破"close_to_goal 等待"分支的停摆
-    close_to_goal_wait_timeout_ =
-        load_parameter<double>(node_, "fsm.close_to_goal_wait_timeout", 5.0);
-    if (close_to_goal_wait_timeout_ <= 0.0)
-      close_to_goal_wait_timeout_ = 5.0;
     // 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     stop_traj_on_finish_ = load_parameter<bool>(node_, "fsm.stop_traj_on_finish", true);
     // 急停最长持续时间(秒)：超时后按 EMERGENCY_EXIT 收尾，避免任务永久 running+problem。
@@ -284,9 +291,16 @@ namespace scan_planner
     mission_control_sub_ = node_->create_subscription<std_msgs::msg::String>(
         "/mission/control", rclcpp::QoS(10).reliable(),
         std::bind(&SCANReplanFSM::missionControlCallback, this, std::placeholders::_1));
+    // 控制器→FSM：最终到达确认；volatile reliable，只接收当前执行产生的确认
+    goal_arrival_sub_ = node_->create_subscription<scan_planner_msgs::msg::GoalArrival>(
+        "planning/goal_arrived", rclcpp::QoS(10).reliable(),
+        std::bind(&SCANReplanFSM::goalArrivalCallback, this, std::placeholders::_1));
 
     // ---------- 第7步：创建发布器 ----------
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
+    // FSM→控制器：最终目标上下文；transient_local 保证控制器晚启动也能收到最近的上下文
+    final_goal_pub_ = node_->create_publisher<scan_planner_msgs::msg::FinalGoal>(
+        "planning/final_goal", rclcpp::QoS(1).reliable().transient_local());
     // 把当前局部轨迹也以 Path 形式发出来（navi_mode=3 用来观察参考路径跟随效果）
     local_path_pub_ = node_->create_publisher<nav_msgs::msg::Path>("local_path", 10);
     // 发布规划出的轨迹（控制器订阅它来跟踪）
@@ -347,6 +361,8 @@ namespace scan_planner
     // 其它值 → 参数非法，直接抛异常退出
     else
       throw std::runtime_error("fsm.navi_mode must be 1, 2, or 3");
+    // 先发布一次"无有效最终目标"的上下文，清掉控制器可能的陈旧状态。
+    refreshFinalGoalContext();
     // 启动摘要：把现场最常调的生效参数集中打出来，避免排查时反复翻 YAML
     RCLCPP_INFO(node_->get_logger(),
                 "[sys] event=startup navi_mode=%d horizon=%.2fm replan=%.2fm no_replan=%.2fm "
@@ -490,8 +506,8 @@ namespace scan_planner
     global_frame_is_world_ = true;
     resume_waypoints_.clear();
     pending_goal_ = false;  // 新目标已正式接管，门控期的 pending 到此消费
-    // 在目标真正换算成功前，旧 target_valid 不可信；同时清掉旧目标的到达候选，
-    //   避免规划失败时 updatePlannerStatus 仍拿旧 mission_goal_pt_ 判到达。
+    // 在目标真正换算成功前，旧 target_valid 不可信；同时清掉旧目标的控制器确认，
+    //   避免规划失败时 updatePlannerStatus 仍消费旧确认。
     invalidateTaskTarget();
     // 【降级幂等】只有"真正的新目标"才重置任务级目标状态，且必须在
     //   adjustGlobalTargetIfOccupied（会调整任务终点）之前做。
@@ -549,7 +565,7 @@ namespace scan_planner
       have_new_target_ = true;
       // mode1/mode2 的目标点直接就是 world 系坐标，无需等参考 TF
       status_target_valid_ = true;
-      // 到达判定基准 = 本次任务的真实最终目标。
+      // 最终目标基准 = 本次任务的真实最终目标。
       //   终点被占时 end_pt_ 已被 adjust 改为可达点，
       //   写成同一个点，这里不能覆盖；截断/降级的标记同样不能在这里清零
       //   （重置已在 adjustGlobalTargetIfOccupied 之前按"是否新目标"做过）。
@@ -675,7 +691,7 @@ namespace scan_planner
 
     // 终点 = 当前要前往的航点
     end_pt_ = active_waypoints_[current_wp_];
-    // 新航点 = 新目标：旧 target_valid 与旧到达候选先失效，成功后再置 true。
+    // 新航点 = 新目标：旧 target_valid 与旧控制器确认先失效，成功后再置 true。
     invalidateTaskTarget();
     // 每个航点都是新的任务目标：任务级目标状态必须在这里重置，
     //   而且要在 adjustGlobalTargetIfOccupied（会调整任务终点）之前。
@@ -728,7 +744,7 @@ namespace scan_planner
     end_vel_.setZero();
     have_target_ = true;
     have_new_target_ = true;
-    // 航点坐标本身就在 world 系，目标立即可用于到达判定
+    // 航点坐标本身就在 world 系，目标立即可用于最终目标上下文
     status_target_valid_ = true;
     // 航点模式下每个航点本身就是"本段真实目标"。
     //   降级时 end_pt_/mission_goal_pt_ 已指向降级点，不要覆盖。
@@ -761,19 +777,106 @@ namespace scan_planner
   //   否则会把那一轮刚算出的降级/截断结果清掉。
   void SCANReplanFSM::resetMissionGoalState()
   {
-    close_to_goal_waiting_ = false;
+    resetControllerArrival();
   }
 
-  void SCANReplanFSM::resetArrivalCandidate()
+  // 只清"控制器到达确认"，不改动超时等待计时。
+  void SCANReplanFSM::resetControllerArrivalAck()
   {
-    status_hold_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    status_goal_snapshot_ = Eigen::Vector3d::Zero();
+    controller_arrival_received_ = false;
+    controller_arrival_goal_id_ = 0;
+    controller_arrival_traj_id_ = 0;
+  }
+
+  // 清确认 + 等待：目标失效、参考系跳变、暂停/新任务边界都意味着旧执行上下文结束。
+  void SCANReplanFSM::resetControllerArrival()
+  {
+    const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
+    resetControllerArrivalAck();
+    final_arrival_waiting_ = false;
+    final_arrival_wait_since_ = zero;
+    close_to_goal_waiting_ = false;
+    close_to_goal_wait_since_ = zero;
+  }
+
+  // 当前发布到控制器的"最终目标"是否就是任务最终目标：
+  //   mode1/3 始终是；mode2 只有走到最后一个航点才是，中间航点仍由 FSM 推进。
+  bool SCANReplanFSM::isFinalTaskGoalActive() const
+  {
+    if (status_fatal_ || status_is_stop_ || !status_have_goal_ || !status_target_valid_)
+      return false;
+    if (navi_mode_ == NAVI_MODE::PRESET_TARGET)
+      return !active_waypoints_.empty() &&
+             current_wp_ + 1 >= static_cast<int>(active_waypoints_.size());
+    return true;
+  }
+
+  // 把当前最终目标上下文同步给控制器。只在目标点或有效性真正变化时发布，
+  // 并递增 goal_id：控制器/FSM 双方都以 goal_id 区分不同目标代。
+  void SCANReplanFSM::refreshFinalGoalContext()
+  {
+    if (!final_goal_pub_)
+      return;
+    const bool valid = isFinalTaskGoalActive();
+    const Eigen::Vector3d goal = mission_goal_pt_;
+    bool changed = !goal_context_initialized_ || valid != goal_context_valid_;
+    if (valid && goal_context_valid_ &&
+        (goal.head<2>() - goal_context_goal_.head<2>()).norm() > status_goal_change_eps_)
+    {
+      changed = true;
+    }
+    if (!changed)
+      return;
+
+    ++goal_context_seq_;
+    goal_context_initialized_ = true;
+    // 目标上下文变化意味着旧的 GoalArrival 不再对应当前目标。
+    resetControllerArrivalAck();
+    if (valid)
+      goal_context_goal_ = goal;
+    const bool was_valid = goal_context_valid_;
+    goal_context_valid_ = valid;
+
+    scan_planner_msgs::msg::FinalGoal msg;
+    msg.goal_id = goal_context_seq_;
+    msg.goal.x = goal_context_goal_.x();
+    msg.goal.y = goal_context_goal_.y();
+    msg.goal.z = goal_context_goal_.z();
+    msg.valid = valid;
+    msg.stamp = node_->now();
+    final_goal_pub_->publish(msg);
+
+    // 初始 invalid 消息不刷屏；有效性变化或真实目标更新都记录下来。
+    if (valid || was_valid)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "[fsm] event=final_goal_ctx goal_id=%llu valid=%d goal=(%.2f,%.2f,%.2f)",
+                  static_cast<unsigned long long>(goal_context_seq_),
+                  static_cast<int>(valid), goal_context_goal_.x(),
+                  goal_context_goal_.y(), goal_context_goal_.z());
+    }
+  }
+
+  // 控制器发布最终到达确认。这里只做暂存；真正的接受条件（目标/轨迹/锁定状态）
+  // 在 updatePlannerStatus() 中统一校验，避免回调线程/状态机 mid-tick 竞赛。
+  void SCANReplanFSM::goalArrivalCallback(
+      const scan_planner_msgs::msg::GoalArrival::ConstSharedPtr &msg)
+  {
+    if (!msg)
+      return;
+    controller_arrival_received_ = true;
+    controller_arrival_goal_id_ = msg->goal_id;
+    controller_arrival_traj_id_ = msg->traj_id;
+    RCLCPP_INFO(node_->get_logger(),
+                "[fsm] event=controller_arrival goal_id=%llu traj_id=%lld",
+                static_cast<unsigned long long>(msg->goal_id),
+                static_cast<long long>(msg->traj_id));
   }
 
   void SCANReplanFSM::invalidateTaskTarget()
   {
     status_target_valid_ = false;
-    resetArrivalCandidate();
+    resetControllerArrival();
   }
 
   void SCANReplanFSM::beginLogicalTask()
@@ -799,7 +902,7 @@ namespace scan_planner
   }
 
   // 任务级目标状态（截断/降级标记 + 可达点缓存 + "上一次目标"）复位。
-  //   残留会让下一个任务的到达基准仍指向上一个任务的可达点（误报 goal_reached）；
+  //   残留会让下一个任务的最终目标仍指向上一个任务的可达点（误报 goal_reached）；
   //   status_goal_valid_ 也要清，否则在同一位置再下发目标时 is_new_goal 判 false，
   //   不会走 resetMissionGoalState，残留标记会一直带下去。
   void SCANReplanFSM::clearMissionGoalState()
@@ -855,7 +958,7 @@ namespace scan_planner
         continue;
 
       end_pt_ = pt;
-      // 当前状态机和到达判定读 mission_goal_pt_，必须与新 end_pt_ 同步；
+      // 当前最终目标上下文读 mission_goal_pt_，必须与新 end_pt_ 同步；
       // status_goal_ref_ 仍保留"下发的原始目标"，用于重复路径/新目标判定。
       mission_goal_pt_ = pt;
       // mode3 由 monitorReferenceTransform 每拍从 reference_end_pt_ 重算 end_pt_，
@@ -863,7 +966,8 @@ namespace scan_planner
       reference_end_pt_ = pt_ref;
       global_data.global_duration_ = t;
       global_data.last_progress_time_ = std::min(global_data.last_progress_time_, t);
-      resetArrivalCandidate();
+      // 目标点被截断/调整 → 旧控制器确认不再有效；下一拍会递增 goal_id 发布新上下文。
+      resetControllerArrivalAck();
       RCLCPP_INFO(node_->get_logger(),
                   "[fsm] event=goal_endpoint_adjusted rid=%llu from=(%.2f,%.2f,%.2f) "
                   "to=(%.2f,%.2f,%.2f) t=%.2f",
@@ -960,8 +1064,8 @@ namespace scan_planner
       // 新路径意味着新的逻辑任务：即使本次重建暂时失败、后续重试成功，
       //   task_id 也只在这里递增一次（重试时 status_new_goal 已为 false）。
       beginLogicalTask();
-      // 旧 target_valid 与旧到达候选必须先失效。
-      //   重复收到同一条路径不走这里，避免周期性重发把到达去抖反复清零。
+      // 旧 target_valid 与旧控制器确认必须先失效。
+      //   重复收到同一条路径不走这里，避免周期性重发反复清理等待状态。
       invalidateTaskTarget();
     }
 
@@ -987,14 +1091,14 @@ namespace scan_planner
       have_target_ = true;
       have_new_target_ = true;
       status_is_stop_ = false;
-      // 只有“真正的新目标”才清掉到达判定缓存；重复收到同一条路径
-      // （外部全局规划器可能周期性重发）不应该反复重置去抖计时。
+      // 只有“真正的新目标”才清掉控制器确认与等待状态；重复收到同一条路径
+      // （外部全局规划器可能周期性重发）不应该反复重置任务级状态。
       if (status_new_goal)
       {
-        resetArrivalCandidate();
+        resetControllerArrival();
       }
 
-      // 【V3】到达判定基准 = 任务的真实最终目标（参考系下记录，换到 world 后再用）。
+      // 【V3】最终目标基准 = 任务的真实最终目标（参考系下记录，换到 world 后再用）。
       //   end_pt_ 之后会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写。
       //
       // 【目标幂等】只有目标真的换了才重置任务级目标状态。
@@ -1004,7 +1108,7 @@ namespace scan_planner
       //
       //   这里**不能**用 is_resume 一刀切：resume 第 1 级重放的 last_global_path_
       //   可能正是"暂停期间换过的新目标"，此时旧任务的 truncated/degraded 标记会
-      //   带进新任务，而到达判定读的仍是旧目标。
+      //   带进新任务，而最终目标仍会读旧目标。
       //   → 机器人还在旧截断点附近时会对新目标误报 goal_reached。
       //   "目标是否变了"比"是不是 resume"更本质，因此只认 goal_changed。
       if (goal_changed)
@@ -1018,7 +1122,7 @@ namespace scan_planner
       if (have_ref)
       {
         end_pt_ = reference_to_world * reference_end_pt_;
-        // 任务的真实最终目标（world 系），到达判定只看它
+        // 任务的真实最终目标（world 系），最终目标上下文只看它
         mission_goal_pt_ = end_pt_;
         status_target_valid_ = true;
       }
@@ -1252,10 +1356,9 @@ namespace scan_planner
     need_hover_stop_ = false;
     // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
     status_task_failed_ = false;
-    close_to_goal_waiting_ = false;
+    resetControllerArrival();
     status_have_goal_ = true;
     status_is_stop_ = false;
-    resetArrivalCandidate();
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     status_reason_ = ReplanFailure::NONE;
     if (!status_fatal_)
@@ -1295,6 +1398,11 @@ namespace scan_planner
       return;
     }
     motion_enabled_ = msg->data;
+    // 外部使能切换不算"控制器等待时间"：禁用前/重新启用时都重置到达等待起点。
+    if (final_arrival_waiting_)
+      final_arrival_wait_since_ = node_->now();
+    if (close_to_goal_waiting_)
+      close_to_goal_wait_since_ = node_->now();
     if (!motion_enabled_)
     {
       // 冻结：新目标/新路径由各自回调缓存并置 pending，这里不规划、不改 FSM 状态
@@ -1424,18 +1532,22 @@ namespace scan_planner
   //   · failed      ← 任务终结且未成功（单发，下一拍回落 idle）
   //   · idle        ← 无目标 / 已到达
   //   · running     ← 有目标、未到达、未失败
-  //   · goal_reached← 到达三条条件成立且去抖满（单发）
+  //   · goal_reached← 控制器确认最终到达，且 goal_id/traj_id 校验通过（单发）
   // 能自恢复的故障一律留在 running，用 problem 字段表达，不升级状态。
   //
   // 【可测试性】"该报哪个状态"与"要不要发"都是纯函数，见 task_status.h
   //   （computeTaskState / statusNeedsPublish，配 test/test_task_status.cpp）。
-  //   本函数只把时间相关的部分（滞回 + 去抖）算成布尔量，再调用它们。
+  //   本函数只把"控制器确认的有效性"算成布尔量，再调用它们。
   void SCANReplanFSM::updatePlannerStatus()
   {
     const rclcpp::Time now = node_->now();
     const bool heartbeat_due =
         status_heartbeat_hz_ > 1e-6 &&
         (now - status_last_pub_time_).seconds() >= 1.0 / status_heartbeat_hz_;
+
+    // 先刷新最终目标上下文：目标变化/失效会让旧 GoalArrival 的 goal_id 自动失效。
+    //   注意本函数在暂停/未使能门控之前执行，因此停止期间也必须保持上下文同步。
+    refreshFinalGoalContext();
 
     TaskStatusInput in;
     in.fatal = status_fatal_;
@@ -1450,101 +1562,26 @@ namespace scan_planner
     const bool problem = isRecoverableProblem(
         replan_fail_count_ != 0, resume_rebuild_pending_, exec_state_ == EMERGENCY_STOP);
 
-    // 到达判定只在"正常执行"这一层才需要算（其它分支用不到，也不该动计时器）：
-    // 分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
-    //   - 进入候选：距目标(2D) < status_goal_tol_ 且 速度 < status_speed_tol_
-    //   - 候选期间：目标点锁存进 status_goal_snapshot_（end_pt_ 会随定位刷新而漂移，
-    //               锁存保证判定基准稳定），并用更宽的退出阈值判断是否掉出候选
-    //   - 连续保持 >= status_stop_debounce_ → goal_reached（只发一次）
-    // 目标未换算（TF 丢失/恢复中）时，上一条目标留下的到达候选必须作废；
-    //   否则 TF 回来后可能拿旧快照直接满足去抖计时。
-    if (!in.target_valid)
-      resetArrivalCandidate();
+    // 任务到点只认控制器确认：goal_id 必须对应当前有效最终目标，traj_id 必须是
+    //   当前执行轨迹，且目标仍然有效。FSM 自身不再看里程计距离/速度，也不再去抖。
+    const bool controller_confirmed =
+        status_have_goal_ && !status_is_stop_ && status_target_valid_ &&
+        goal_context_valid_ && controller_arrival_received_ &&
+        controller_arrival_goal_id_ == goal_context_seq_ &&
+        planner_manager_ &&
+        controller_arrival_traj_id_ ==
+            static_cast<std::int64_t>(planner_manager_->local_data_.traj_id_);
+    in.arrival_confirmed = controller_confirmed;
 
-    const bool run_arrival_check = !in.fatal && !in.task_failed && !in.externally_stopped &&
-                                   in.has_task && !in.reached && in.target_valid;
-    if (run_arrival_check)
+    // problem / problem_since_s 仅供 JSON 观察，不参与状态迁移。
+    if (problem && status_have_goal_ && !status_is_stop_)
     {
-      const double speed_now = odom_vel_.norm();
-      // 与 task_status 的到达基准保持一致：截断时看可达点，否则看任务真实终点。
-      const Eigen::Vector3d &arrival_ref = mission_goal_pt_;
-      bool candidate_active = status_hold_since_.nanoseconds() != 0;
-
-      // 目标在 world 系里被修正/降级/截断后移动了明显距离：旧候选作废。
-      //   这一步独立于 target_valid：TF 一直可用、但 reference_end_pt_ 变了也要处理。
-      if (candidate_active &&
-          (status_goal_snapshot_.head<2>() - arrival_ref.head<2>()).norm() >
-              status_goal_tol_exit_)
-      {
-        resetArrivalCandidate();
-        candidate_active = false;
-      }
-
-      if (candidate_active)
-      {
-        const double d_snap = (status_goal_snapshot_.head<2>() - odom_pos_.head<2>()).norm();
-        if (d_snap >= status_goal_tol_exit_ || speed_now >= status_speed_tol_exit_)
-        {
-          // 掉出候选窗口（滞回）→ 计时清零，重新判断
-          resetArrivalCandidate();
-        }
-        else if ((now - status_hold_since_).seconds() >= status_stop_debounce_)
-        {
-          in.arrival_debounce_done = true;
-        }
-      }
-      else
-      {
-        // 【V3】到达判定只看任务的真实最终目标 mission_goal_pt_，不看 end_pt_。
-        //   end_pt_ 会被 adjustGlobalTargetIfOccupied（目标被占时截断到半路）改写，
-        //   用它判到达会在"原目标不可达"时误报 goal_reached。
-        //
-        // 例外：目标被判为不可达（占据）并主动截断时，判定基准改为
-        //   "实际可达的最后一个自由点"——否则永远差一截，任务无法收尾。
-        const bool arrived =
-            (arrival_ref.head<2>() - odom_pos_.head<2>()).norm() < status_goal_tol_;
-        const bool velocity_zero = speed_now < status_speed_tol_;
-
-        if (arrived && velocity_zero)
-        {
-          // 进入到达候选：锁存目标点 + 开始去抖计时
-          status_hold_since_ = now;
-          status_goal_snapshot_ = arrival_ref;
-        }
-        else if (arrived)
-        {
-          // 已到达（去抖中/仍在滑行）→ 不算问题
-          status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-          status_reason_ = ReplanFailure::NONE;
-          status_reasons_.clear();
-        }
-        else if (problem)
-        {
-          if (status_problem_since_.nanoseconds() == 0)
-            status_problem_since_ = now;
-        }
-        else
-        {
-          status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-          status_reason_ = ReplanFailure::NONE;
-          status_reasons_.clear();
-        }
-      }
+      if (status_problem_since_.nanoseconds() == 0)
+        status_problem_since_ = now;
     }
-
-    // 非到达分支（resume 重试 / 目标未换算 / 暂停 / 无任务）同样要维护故障计时，
-    //   否则 problem_since_s 会恒为 0，上层无法据此判断"多久没恢复"。
-    if (!run_arrival_check)
+    else if (!problem)
     {
-      if (problem && status_have_goal_)
-      {
-        if (status_problem_since_.nanoseconds() == 0)
-          status_problem_since_ = now;
-      }
-      else if (!problem)
-      {
-        status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-      }
+      status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     }
 
     const TaskState state = computeTaskState(in);
@@ -1566,7 +1603,12 @@ namespace scan_planner
     // goal_reached 只有确认发出去之后才收口；与 failed 的单发语义保持一致。
     //   若本帧发布失败（堆紧张），下一拍仍会算出 GoalReached 并补发。
     if (state == TaskState::GoalReached && published)
+    {
       status_is_stop_ = true;
+      // 到达已确认：本任务的最终等待结束，后续主循环负责清理任务。
+      final_arrival_waiting_ = false;
+      close_to_goal_waiting_ = false;
+    }
   }
 
   // 把 error 锁存施加到状态名上；未使能不再覆盖任务状态。
@@ -1906,7 +1948,7 @@ namespace scan_planner
     // 还没有里程计时不发（此时 odom_pos_ 未初始化）；控制器没里程计本来就会发 0 速度。
     if (have_odom_)
       callEmergencyStop(odom_pos_);
-    // 【锁存任务目标】必须在清 end_pt_/global_data_ 之前取，且与到达判定同一口径：
+    // 【锁存任务目标】必须在清 end_pt_/global_data_ 之前取，且与最终目标同一口径：
     //   目标被 adjust 回退后，resume 使用更新后的 mission_goal_pt_。
     //   否则用 mission_goal_pt_（降级后它已被改写成落点）。
     //   没有任务目标时必须清掉旧锁存，否则 resume 会把上一个已完成的任务重新拉起来。
@@ -1950,7 +1992,7 @@ namespace scan_planner
     reference_end_pt_.setZero();
     end_pt_.setZero();
     end_vel_.setZero();
-    // 目标已清空：到达判定必须先失效，等新路径重新换算后再置位
+    // 目标已清空：最终目标上下文必须先失效，等新路径重新换算后再置位
     status_target_valid_ = false;
     have_target_ = false;
     have_new_target_ = false;
@@ -1960,7 +2002,7 @@ namespace scan_planner
     resetReferenceTfStopState();
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
-    // 暂停时若正处于"等到达判定"，恢复后该标志会残留并让主循环每拍提前 return。
+    // 暂停时若正处于"等控制器确认"，恢复后该标志会残留并让主循环每拍提前 return。
     //   resume 会重建任务；这里是"重新开始"，等待态必须一并清掉。
     close_to_goal_waiting_ = false;
     need_hover_stop_ = false;
@@ -1971,7 +2013,7 @@ namespace scan_planner
     // 状态 → paused（立即发一次，之后 1Hz）。
     //   但 idle 时按下 pause 不构成"任务暂停"（任务还没开始），按规格维持 idle，
     //   此时不发 stopped，避免上层误以为有任务被挂起。
-    resetArrivalCandidate();
+    resetControllerArrival();
     if (status_have_goal_)
       publishPlannerStatus(status_name_paused_);
     RCLCPP_WARN(node_->get_logger(),
@@ -2103,27 +2145,51 @@ namespace scan_planner
     return false;
   }
 
-  // 若已停在任务目标的容差内：按"已到达"收尾（进入等到达判定），返回 true。
-  //   dist≈0 时再造全局轨迹只会得到零时长轨迹（hasUsableGlobalTraj 为假），
-  //   那会被误判成"恢复失败"。
+  // 若 resume 时机器人已停在锁存目标附近：进入"等待控制器最终确认"，
+  // 而不是由 FSM 自行宣布到达。dist≈0 时再造全局轨迹只会得到零时长轨迹
+  // （hasUsableGlobalTraj 为假），会被误判成"恢复失败"。
   bool SCANReplanFSM::resumeAsArrivalIfAtGoal()
   {
     if (!have_resume_goal_)
       return false;
-    if ((resume_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() >= status_goal_tol_)
+    if ((resume_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() >= resume_goal_tol_)
       return false;
+    // mode2 中间航点：到达它只意味着"去下一个航点"，不是任务最终到达。
+    //   旧逻辑会把中间航点当成任务目标判定并在到点后结束整个任务；这里改为
+    //   直接推进到下一个航点，继续由 FSM 管航点序列。
+    if (isWaypointSequenceMode() &&
+        current_wp_ + 1 < static_cast<int>(active_waypoints_.size()))
+    {
+      const int next_wp = current_wp_ + 1;
+      RCLCPP_INFO(node_->get_logger(),
+                  "External RESUME: within %.2fm of waypoint %d/%zu; advancing to waypoint %d",
+                  resume_goal_tol_, current_wp_ + 1, active_waypoints_.size(), next_wp + 1);
+      current_wp_ = next_wp;
+      if (planNextWaypoint())
+      {
+        changeFSMExecState(GEN_NEW_TRAJ, "RESUME_WAYPOINT");
+        armPlannerStatus();
+        return true;
+      }
+      current_wp_ = next_wp - 1;
+      return false;
+    }
     RCLCPP_INFO(node_->get_logger(),
-                "External RESUME: already within %.2fm of the goal; finishing as arrival",
-                status_goal_tol_);
+                "External RESUME: within %.2fm of the final goal; waiting for controller confirmation",
+                resume_goal_tol_);
     mission_goal_pt_ = resume_goal_pt_;
     // 不动 status_goal_ref_/status_goal_valid_：那两个字段在 mode3 下是参考系口径，
-    //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较；任务马上收尾，
-    //   交给 abandonMission 统一清掉即可。
+    //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较。
     status_target_valid_ = true;
     status_is_stop_ = false;
     changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
-    // armPlannerStatus 会清 close_to_goal_waiting_，因此必须在它之后置位
+    // armPlannerStatus 会清等待状态，因此必须在它之后置位。
     armPlannerStatus();
+    // 给控制器一条原地停车轨迹（pause 前也发过，这里重发以匹配当前 odom）；
+    // 之后只等待它基于最终目标上下文给出的 GoalArrival。
+    if (have_odom_)
+      callEmergencyStop(odom_pos_);
+    final_arrival_waiting_ = false;
     close_to_goal_waiting_ = true;
     close_to_goal_wait_since_ = node_->now();
     return true;
@@ -2137,7 +2203,7 @@ namespace scan_planner
     if (!planner_manager_ || waypoints.size() < 2)
       return false;
 
-    // 这是一次新的目标重建：旧 target_valid/旧到达候选立即失效。
+    // 这是一次新的目标重建：旧 target_valid/旧控制器确认立即失效。
     invalidateTaskTarget();
 
     // 起点用机器人当前实测位置：暂停期间它可能动过/被推过。
@@ -2173,7 +2239,7 @@ namespace scan_planner
     global_frame_is_world_ = true;
     planner_manager_->setReferenceTransform(Eigen::Isometry3d::Identity());
 
-    // 目标：优先用锁存的任务目标（与到达判定同口径），否则用快照末点
+    // 目标：优先用锁存的任务目标（与最终目标同口径），否则用快照末点
     end_pt_ = have_resume_goal_ ? resume_goal_pt_ : waypoints.back();
     end_vel_.setZero();
     reference_end_pt_ = end_pt_;  // world 系即参考系
@@ -2188,7 +2254,7 @@ namespace scan_planner
       return false;
     if (!hasUsableGlobalTraj())
       return false;
-    // 只有"规划成功 + 目标检查成功 + 全局轨迹可用"后才认为目标可参与到达判定。
+    // 只有"规划成功 + 目标检查成功 + 全局轨迹可用"后才认为目标可发布为最终目标。
     status_target_valid_ = true;
     return true;
   }
@@ -2199,7 +2265,7 @@ namespace scan_planner
     if (!planner_manager_)
       return false;
 
-    // 这是一次新的目标重建：旧 target_valid/旧到达候选立即失效，
+    // 这是一次新的目标重建：旧 target_valid/旧控制器确认立即失效，
     //   只有 planGlobalTraj + 目标检查都成功后才重新置 true。
     invalidateTaskTarget();
 
@@ -2231,7 +2297,7 @@ namespace scan_planner
       return false;
     if (!hasUsableGlobalTraj())
       return false;
-    // 只有"规划成功 + 目标检查成功 + 全局轨迹可用"后才认为目标可参与到达判定。
+    // 只有"规划成功 + 目标检查成功 + 全局轨迹可用"后才认为目标可发布为最终目标。
     status_target_valid_ = true;
     return true;
   }
@@ -2463,7 +2529,16 @@ namespace scan_planner
 
     // 急停计时：只在真正进入/离开 EMERGENCY_STOP 时打点，用于兜底超时。
     if (new_state == EMERGENCY_STOP)
+    {
       emergency_stop_since_ = node_->now();
+      // 进入急停后原最终轨迹/等待上下文已失效：到达等待计时交给急停自己的
+      //   emergency_stop_timeout 兜底，避免两个超时互相打架。
+      const rclcpp::Time zero(0, 0, node_->get_clock()->get_clock_type());
+      final_arrival_waiting_ = false;
+      final_arrival_wait_since_ = zero;
+      close_to_goal_waiting_ = false;
+      close_to_goal_wait_since_ = zero;
+    }
     else
       emergency_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
 
@@ -2484,12 +2559,15 @@ namespace scan_planner
     return std::pair<int, FSM_EXEC_STATE>(continuously_called_times_, exec_state_);
   }
 
-  // 放弃当前任务：清目标、清轨迹、复位到达判定，并让状态话题回到 idle。
+  // 放弃当前任务：清目标、清轨迹、清控制器确认/等待，并让状态话题回到 idle。
   //   give-up（STUCK_GIVEUP）与"失败太多"的急停退出都走这里。
   //   关键点：status_have_goal_ 必须一起清，否则 updatePlannerStatus 会一直报 running。
   void SCANReplanFSM::abandonMission(const char *reason)
   {
-    if (stop_traj_on_finish_ && have_odom_)
+    // GOAL_REACHED 由控制器在最终目标附近主动锁存零输出；此时再发一条停车轨迹会清掉
+    // controller 的到达锁存并让它重新执行轨迹，与"任务已经结束、机器人应保持停住"冲突。
+    const bool controller_holds_stop = std::string(reason) == "GOAL_REACHED";
+    if (stop_traj_on_finish_ && have_odom_ && !controller_holds_stop)
       callEmergencyStop(odom_pos_);
     // 若停车轨迹都分配失败，callEmergencyStop 已置 status_fatal_（进程内终态）。
     //   此时必须立刻停手：继续往下会发 failed 覆盖 error。FSM 的目标语义已无意义。
@@ -2516,12 +2594,11 @@ namespace scan_planner
     need_hover_stop_ = false;
     memory_error_latched_ = false;
 
-    // 目标已清空：到达判定与运行状态都必须失效
+    // 目标已清空：最终目标上下文与运行状态都必须失效
     status_have_goal_ = false;
     status_target_valid_ = false;
     status_is_stop_ = false;
-    close_to_goal_waiting_ = false;
-    resetArrivalCandidate();
+    resetControllerArrival();
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     // 【任务边界清理】任务已经结束：TF 停机状态、pause/门控缓存的目标与 world 快照
     //   都不能留着，否则下一次 pause→resume 会拿上一个任务的目标把机器人重新拉起来。
@@ -2535,13 +2612,10 @@ namespace scan_planner
     }
 
     changeFSMExecState(WAIT_TARGET, reason);
-    // 哪些 reason 属于"任务正常收尾"（决定打 INFO 还是 WARN）。
-    //   CLOSE_TO_GOAL 也要算正常：能走到这里的只有"目标已降级/已截断"这两种
-    //   既定结局（completeCurrentSegment 已先打过 event=mission_done）；
-    //   局部目标退化的那条路径在那边就 return 了，不会到这里。
-    const bool normal_done = std::string(reason) == "GOAL_REACHED" ||
-                             std::string(reason) == "WAYPOINTS_DONE" ||
-                             std::string(reason) == "CLOSE_TO_GOAL";
+    // 唯一正常收尾 reason 是控制器确认后的 GOAL_REACHED。
+    //   CLOSE_TO_GOAL / WAYPOINTS_DONE 不再自行结束任务；若旧路径意外走到这里，
+    //   按任务失败收尾，避免绕过控制器确认。
+    const bool normal_done = std::string(reason) == "GOAL_REACHED";
 
     // 【失败终止统一判定】各放弃出口（规划失败超限 / 急停退出 / resume 失败）
     //   都在这里收敛，不给调用点各打补丁，将来新增出口也不会漏。
@@ -2592,6 +2666,8 @@ namespace scan_planner
     }
 
     clearMissionGoalState();
+    // 让控制器立即看到"当前没有有效最终目标"；已到达的 controller 锁存会保持零输出。
+    refreshFinalGoalContext();
   }
 
   // 全局轨迹是否可用于规划：navi_mode=3 的 resume 必须等参考轨迹真正建好，
@@ -2673,6 +2749,25 @@ namespace scan_planner
                   exec_state_ == EXEC_TRAJ ? "EXEC_TRAJ" : "not_exec");
       abandonMission("GOAL_REACHED");
       return;
+    }
+
+    // 最终轨迹已经发出，但控制器迟迟没有确认最终到达：任务不能无限 running。
+    //   这不是 FSM 用 odom 判到点，而是控制器最终阶段没有闭环时的失败兜底。
+    if (final_arrival_waiting_ && final_arrival_wait_since_.nanoseconds() != 0)
+    {
+      const double waited = (node_->now() - final_arrival_wait_since_).seconds();
+      if (waited > final_arrival_timeout_)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[fsm] event=final_arrival_timeout rid=%llu waited=%.1fs "
+                    "goal_id=%llu traj_id=%d reason=no_controller_ack",
+                    static_cast<unsigned long long>(replan_rid_), waited,
+                    static_cast<unsigned long long>(goal_context_seq_),
+                    planner_manager_ ? planner_manager_->local_data_.traj_id_ : -1);
+        setStatusReason(ReplanFailure::STUCK_GIVEUP);
+        abandonMission("STUCK_GIVEUP");
+        return;
+      }
     }
 
     // 安全监控请求：50 ms 定时器里只检测、置标志，这里统一消费。
@@ -2790,58 +2885,22 @@ namespace scan_planner
       }
     }
 
-    // 正常 CLOSE_TO_GOAL 后不立即清目标：等待到达判定。
-    // updatePlannerStatus() 已先发布 goal_reached，这里再清目标转 idle。
+    // CLOSE_TO_GOAL 后不清目标，只等控制器确认最终到达。
+    //   本分支不再自行用 odom 距离/速度判断；updatePlannerStatus() 校验
+    //   GoalArrival 并发布 goal_reached 后，由上面的 status_is_stop_ 分支收尾。
+    //   它每拍提前 return，因此必须有超时兜底。
     if (close_to_goal_waiting_ && exec_state_ != EMERGENCY_STOP)
     {
-      // 兜底计时必须有效：本分支的出口只有"到达"与"超时"两个，
-      //   since 为 0 会让超时永不成立（FSM 永久停摆）。这里顺手补一次。
       if (close_to_goal_wait_since_.nanoseconds() == 0)
         close_to_goal_wait_since_ = node_->now();
-
-      // 【掉出到达窗口就退出等待】等待期间机器人可能滑出滞回窗口
-      //   （status_goal_tol_exit_），或者先被急停打断过（本分支在急停期间整体跳过，
-      //   而 updatePlannerStatus 会把候选计时清零）。继续空等只能等到超时，
-      //   然后按 STUCK_GIVEUP 报 failed——但"回到规划/重建"才是正确动作。
-      //   判定基准与到达判定同口径：使用 mission_goal_pt_。
-      {
-        const Eigen::Vector3d arrival_ref = mission_goal_pt_;
-        const double d_goal = (arrival_ref.head<2>() - odom_pos_.head<2>()).norm();
-        if (status_hold_since_.nanoseconds() == 0 && d_goal > status_goal_tol_exit_)
-        {
-          close_to_goal_waiting_ = false;
-          RCLCPP_INFO(node_->get_logger(),
-                      "[fsm] event=close_to_goal_wait_cancelled rid=%llu dist=%.2fm",
-                      static_cast<unsigned long long>(replan_rid_), d_goal);
-          if (have_target_)
-          {
-            // 还有全局轨迹：回去重新规划，别在这里空等
-            changeFSMExecState(GEN_NEW_TRAJ, "CLOSE_TO_GOAL_DRIFT");
-          }
-          else
-          {
-            // resume-as-arrival 场景（没有全局轨迹）：回到重建重试
-            resume_rebuild_pending_ = true;
-            setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
-          }
-          return;
-        }
-      }
-
-      // 【超时兜底】到达判定可能永远不成立（机器人被卡住/漂移/目标基准变化），
-      //   而本分支会每拍提前 return，FSM 就此停摆。
-      //   注意语义：超时说明"本任务没能真正到达"，不是"到达"——
-      //     所以走 STUCK_GIVEUP 而不是 CLOSE_TO_GOAL，让状态如实上报 failed，
-      //     并由 updatePlannerStatus 在下一拍回落 idle。
-      if (close_to_goal_wait_since_.nanoseconds() != 0 &&
-          (node_->now() - close_to_goal_wait_since_).seconds() > close_to_goal_wait_timeout_)
+      const double waited = (node_->now() - close_to_goal_wait_since_).seconds();
+      if (waited > final_arrival_timeout_)
       {
         RCLCPP_WARN(node_->get_logger(),
                     "[fsm] event=close_to_goal_wait_timeout rid=%llu waited=%.1fs "
-                    "dist=%.2fm speed=%.2f",
-                    static_cast<unsigned long long>(replan_rid_),
-                    (node_->now() - close_to_goal_wait_since_).seconds(),
-                    (mission_goal_pt_ - odom_pos_).norm(), odom_vel_.norm());
+                    "goal_id=%llu",
+                    static_cast<unsigned long long>(replan_rid_), waited,
+                    static_cast<unsigned long long>(goal_context_seq_));
         setStatusReason(ReplanFailure::STUCK_GIVEUP);
         abandonMission("STUCK_GIVEUP");
       }
@@ -3034,27 +3093,23 @@ namespace scan_planner
         return;
       }
 
-      // 航点模式：轨迹走完 → 推进到下一个航点；最后一个航点走完即结束
+      // 航点模式：轨迹走完 → 只推进到下一个中间航点。
+      //   最后一个航点不再用时间/距离自行结束：它同样必须等控制器的 GoalArrival 确认，
+      //   与 mode1/3 共用唯一的任务到点出口。
       const bool time_done = t_cur > info->duration_ - 1e-2;
-      if (isWaypointSequenceMode() && time_done)
+      if (isWaypointSequenceMode() && time_done &&
+          current_wp_ + 1 < (int)active_waypoints_.size())
       {
-        if (current_wp_ + 1 < (int)active_waypoints_.size())
+        const int next_wp = current_wp_ + 1;
+        current_wp_ = next_wp;
+        if (planNextWaypoint())
         {
-          const int next_wp = current_wp_ + 1;
-          current_wp_ = next_wp;
-          if (planNextWaypoint())
-          {
-            changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-            return;
-          }
-          current_wp_ = next_wp - 1;
-          if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
           changeFSMExecState(GEN_NEW_TRAJ, "FSM");
           return;
         }
-        active_waypoints_.clear();
-        current_wp_ = 0;
-        abandonMission("WAYPOINTS_DONE");
+        current_wp_ = next_wp - 1;
+        if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
+        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
         return;
       }
 
@@ -3202,42 +3257,44 @@ namespace scan_planner
       return;
     }
 
-    // 【V10】本段结束统一走 abandonMission，保证 status_have_goal_ 一起清掉，
-    //   状态话题不会永远停在 running。
-    //
-    // 但 CLOSE_TO_GOAL 的语义是"起点距**局部目标** <0.2 m"，在 mode1/mode3 下
-    // 局部目标只是前方 horizon 处的截断点。若此时离任务真实终点还很远，
-    // 说明局部目标退化了，不能当成任务完成——按一次失败处理。
-    //
-    // 例外：目标本身被判为"不可达（被障碍占据）"而主动截断了全局轨迹时，
-    //   停在截断点就是**正常完成**（本来就去不了原目标），不能当失败无限重试。
+    // CLOSE_TO_GOAL 的语义是"起点距局部目标 <0.2 m"。
+    //   在 mode1/3 中，局部目标可能只是前方 horizon 截断点；只有"局部目标就是
+    //   任务最终目标（local_target_is_traj_end_）且已进入最终目标范围"时，
+    //   才进入等待控制器确认；否则是局部目标退化，回到重规划。
+    //   最终是否到达不由 FSM 检查 odom，而是等 controller 的 GoalArrival。
     const bool close_to_goal_case = (std::string(reason) == "CLOSE_TO_GOAL");
-    // 【问题1修正】这两类情形走到尽头就是**正常完成**，不能当成"局部目标退化"：
-    //   目标被 adjust 调整后，mission_goal_pt_ 已是实际终点；
-    //   不再把 CLOSE_TO_GOAL 当作“局部目标退化”失败。
-    //   原写法 `!truncated || degraded` 会把 degraded 送进失败分支（注释与语义相反）。
-    if (close_to_goal_case && status_target_valid_ &&
-        (mission_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() > status_goal_tol_exit_)
+    const bool final_close = close_to_goal_case && status_target_valid_ &&
+                             local_target_is_traj_end_ && isFinalTaskGoalActive();
+    if (close_to_goal_case && !final_close)
     {
       ++replan_fail_count_;
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-                           "[fsm] event=close_to_goal_degenerate rid=%llu dist=%.2fm",
+                           "[fsm] event=close_to_goal_degenerate rid=%llu local_end=%d "
+                           "final_scope=%d",
                            static_cast<unsigned long long>(replan_rid_),
-                           (mission_goal_pt_ - odom_pos_).norm());
+                           static_cast<int>(local_target_is_traj_end_),
+                           static_cast<int>(isFinalTaskGoalActive()));
       changeFSMExecState(GEN_NEW_TRAJ, "CLOSE_TO_GOAL_DEGENERATE");
       return;
     }
-    if (close_to_goal_case)
+    if (final_close)
     {
-      // 正常到点：先保留目标，等待 updatePlannerStatus() 的到达判定。
-      // 判定成立才发 goal_reached 并清目标；否则一直保持 running。
+      if (close_to_goal_waiting_)
+        return;
+      // 目标上下文会由 updatePlannerStatus() 的 refreshFinalGoalContext() 在本拍/
+      // 下一拍发出；这里只进入"等确认"状态，不再自行判到点。
+      //   同时给控制器一条原地停车轨迹，保证它在没有可执行最终轨迹时也能做
+      //   最终接近/停稳确认（例如起点已距最终目标 <0.2m，规划器直接 CLOSE_TO_GOAL）。
+      if (have_odom_)
+        callEmergencyStop(odom_pos_);
+      final_arrival_waiting_ = false;
       close_to_goal_waiting_ = true;
-      // 记录等待起点：主循环的该分支会每拍提前 return，必须靠超时兜底防止停摆。
       close_to_goal_wait_since_ = node_->now();
-      const char *wait_reason = "goal_final";
       RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=close_to_goal_wait_arrival rid=%llu reason=%s dist=%.2fm",
-                  static_cast<unsigned long long>(replan_rid_), wait_reason,
+                  "[fsm] event=close_to_goal_wait_confirm rid=%llu goal_id=%llu "
+                  "dist=%.2fm",
+                  static_cast<unsigned long long>(replan_rid_),
+                  static_cast<unsigned long long>(goal_context_seq_),
                   (mission_goal_pt_ - odom_pos_).norm());
       return;
     }
@@ -3884,6 +3941,23 @@ namespace scan_planner
       {
         bspline_pub_->publish(bspline);
         publishLocalPath(info->position_traj_);
+
+        // 最终轨迹已交给控制器：启动非阻塞的确认超时兜底。
+        //   只有"任务最终目标范围内的最终段"才进入等待；mode2 中间航点由 FSM 推进。
+        const bool final_plan =
+            local_target_is_traj_end_ && isFinalTaskGoalActive();
+        final_arrival_waiting_ = final_plan;
+        final_arrival_wait_since_ = final_plan
+            ? node_->now()
+            : rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+        if (final_plan)
+        {
+          RCLCPP_INFO(node_->get_logger(),
+                      "[fsm] event=final_arrival_wait rid=%llu goal_id=%llu traj_id=%d",
+                      static_cast<unsigned long long>(replan_rid_),
+                      static_cast<unsigned long long>(goal_context_seq_),
+                      info->traj_id_);
+        }
       }
 
       // 顺便在 RViz 里画出这条最优轨迹
@@ -4095,8 +4169,8 @@ namespace scan_planner
         changeFSMExecState(EMERGENCY_STOP, "TF_TIMEOUT");
       }
       // TF 拿不到时，本 tick 的 end_pt_/mission_goal_pt_ 已经不可信：
-      //   立即让 target_valid 失效并清掉到达候选，避免在宽限期内用旧目标误判到达。
-      //   等 TF 恢复后 monitor 会重新置 true，候选从新一轮去抖开始。
+      //   立即让 target_valid 失效并清掉控制器确认，避免在宽限期内消费旧确认。
+      //   等 TF 恢复后 monitor 会重新置 true，并发布新的最终目标上下文。
       invalidateTaskTarget();
       return false;
     }
@@ -4105,19 +4179,12 @@ namespace scan_planner
     reference_tf_available_ = true;
     // 清空“缺失起始时刻”，并按最新变换刷新终点
     reference_tf_missing_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    const Eigen::Vector3d previous_goal = mission_goal_pt_;
     end_pt_ = current * reference_end_pt_;
-    // 到达判定基准跟随参考系刷新（定位会在世界系里漂移，基准必须同步更新）
+    // 最终目标基准跟随参考系刷新（定位会在世界系里漂移，基准必须同步更新）
     mission_goal_pt_ = end_pt_;
-    // 目标点已经能换算到 world 系，到达判定从这里开始才可信
+    // 目标点已经能换算到 world 系，最终目标上下文从这里开始才可信。
     status_target_valid_ = true;
-    // 目标在 world 系里被参考系修正移动了明显距离 → 旧到达候选作废，重新去抖。
-    //   这与"执行期间跳变"是两件事：即使 FSM 不在 EXEC_TRAJ，也不能拿旧快照判到达。
-    if (have_last_reference_transform_ &&
-        (previous_goal.head<2>() - mission_goal_pt_.head<2>()).norm() > status_goal_tol_exit_)
-    {
-      resetArrivalCandidate();
-    }
+    // 目标是否明显移动由 refreshFinalGoalContext() 统一检测并递增 goal_id
     // 执行轨迹期间，参考系若突然跳了一大步，旧轨迹的预测状态已不可信 → 重规划。
     //   基准每 tick 刷新：比较“相邻 tick”，而不是“上次成功规划”；
     //   否则几十秒的缓慢漂移会被累计成一次跳变。
@@ -4134,8 +4201,8 @@ namespace scan_planner
       //   不再停车等待新 /global_path：从实测位姿重新规划一次，
       //   失败回到普通规划路径，不进入 EMERGENCY_STOP 的等路径分支。
       resume_waypoints_.clear();
-      // 到达候选锁存的是跳变前的目标，必须一起作废
-      resetArrivalCandidate();
+      // 参考系跳变：旧目标/旧轨迹的控制器确认与等待一并作废
+      resetControllerArrival();
       tf_jump_replan_pending_ = true;
       changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
     }
@@ -4197,7 +4264,7 @@ namespace scan_planner
   // 原子地写入本轮局部目标。四个值必须同进同退：
   //   local_target_pt_            本轮目标点
   //   target_t                    本轮目标在全局轨迹上的时刻（调用方局部变量）
-  //   local_target_is_traj_end_   是否就是全局轨迹末端（到达判定豁免）
+  //   local_target_is_traj_end_   是否就是全局轨迹末端（最终目标段豁免）
   //   global_data_.last_progress_time_  初始引导的采样终点
   // 根因 B 就是 target_t 改了、last_progress_time_ 没改；统一入口后不会再漏。
   void SCANReplanFSM::setLocalTarget(const Eigen::Vector3d &point, double t,

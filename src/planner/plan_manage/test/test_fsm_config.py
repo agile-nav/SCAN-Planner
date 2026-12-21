@@ -53,6 +53,29 @@ def test_tf_jump_thresholds_are_split_and_positive():
     assert float(params["fsm.reference_tf_jump_yaw_deg"]) > 0.0
 
 
+def test_final_arrival_contract_is_owned_by_controller():
+    """任务到点只走 FinalGoal/GoalArrival 契约，FSM 不再保留旧的里程计阈值。"""
+    with open(CONFIG, "r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    planner = data["scan_planner_node"]["ros__parameters"]
+    controller = data["closed_loop_controller"]["ros__parameters"]
+    assert float(planner["fsm.final_arrival_timeout"]) > 0.0
+    assert float(planner["fsm.resume_goal_tol"]) >= 0.0
+    # 旧物理到达判据已迁出 FSM
+    for removed in (
+        "fsm.status_goal_tol",
+        "fsm.status_goal_tol_exit",
+        "fsm.status_speed_tol",
+        "fsm.status_speed_tol_exit",
+        "fsm.status_stop_debounce",
+        "fsm.close_to_goal_wait_timeout",
+    ):
+        assert removed not in planner
+    assert float(controller["final_approach_radius"]) > float(controller["finish_dist"])
+    assert float(controller["final_speed_tolerance"]) > 0.0
+    assert float(controller["final_settle_time"]) > 0.0
+
+
 def test_gated_goal_resets_previous_mission_overrides():
     """门控期间缓存新目标时必须清掉旧任务的降级/截断标记。
 

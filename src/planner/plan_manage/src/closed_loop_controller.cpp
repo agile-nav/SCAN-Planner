@@ -7,10 +7,12 @@
 //   之所以叫“闭环”，是因为它一边看轨迹、一边用真实位置纠偏。
 //
 // 【它订阅/发布什么】
-//   订阅 planning/bspline  —— 规划器给的轨迹
+//   订阅 planning/bspline —— 规划器给的轨迹
 //   订阅 body_pose         —— 我现在真实的位置（用于纠偏）
+//   订阅 planning/final_goal —— FSM 给出的最终目标上下文
 //   发布 cmd_vel           —— 速度指令（前进/横移/转向）
 //   发布 planning/execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
+//   发布 planning/goal_arrived —— 最终目标附近主动停稳后的到达确认
 // ============================================================================
 #include <algorithm>
 #include <limits>
@@ -24,6 +26,8 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <scan_planner_msgs/msg/bspline.hpp>
+#include <scan_planner_msgs/msg/final_goal.hpp>
+#include <scan_planner_msgs/msg/goal_arrival.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -56,8 +60,14 @@ public:
     max_vy_ = declare_parameter<double>("max_vy", 0.35);
     // 取参数值与硬上限中的较小者，保证不超过底盘能力
     max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 1.0), kMaxVYawLimit);
-    // 到终点多近就算“到达”，可以停下
+    // 最终到达容差：最终接近阶段，机器人距最终目标小于它就进入停车判定
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
+    // 最终接近区半径：机器人到最终目标或当前轨迹末端到最终目标进入该半径后，
+    // 航向保护不再阻塞位置推进，控制器优先完成最终停车。
+    final_approach_radius_ = declare_parameter<double>("final_approach_radius", 1.0);
+    // 停稳判定的水平速度阈值与连续保持时间
+    final_speed_tolerance_ = declare_parameter<double>("final_speed_tolerance", 0.05);
+    final_settle_time_ = declare_parameter<double>("final_settle_time", 1.0);
     // 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead_ = declare_parameter<double>("time_lead", 0.2);
     // 外部使能（/motion_enabled）的初始值：真机默认 false（等遥控器 START）；
@@ -77,6 +87,13 @@ public:
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     // 发布“冻结”信号：告诉规划器先别推进轨迹
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/execution_frozen", 10);
+    // 订阅 FSM 发布的最终目标上下文；valid=false 表示当前没有可信最终目标
+    final_goal_sub_ = create_subscription<scan_planner_msgs::msg::FinalGoal>(
+        "planning/final_goal", rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&ClosedLoopController::finalGoalCallback, this, std::placeholders::_1));
+    // 最终到点确认：控制器确认停稳后发布一次，FSM 校验 goal_id / traj_id 后收尾
+    goal_arrived_pub_ = create_publisher<scan_planner_msgs::msg::GoalArrival>(
+        "planning/goal_arrived", rclcpp::QoS(10).reliable());
     // 外部使能：/motion_enabled；false 时不下发 /cmd_vel；默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     motion_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
         "motion_enabled", rclcpp::QoS(10),
@@ -133,9 +150,10 @@ public:
     // 打印一行启动日志，带上关键阈值，后续事件日志可对照。
     RCLCPP_INFO(get_logger(),
                 "[ctrl] event=startup heading_threshold=%.2f max_vx=%.2f max_vy=%.2f "
-                "max_vyaw=%.2f time_forward=%.2f time_lead=%.2f diag_period=1.0s",
+                "max_vyaw=%.2f time_forward=%.2f time_lead=%.2f final_radius=%.2f "
+                "final_settle=%.2fs diag_period=1.0s",
                 heading_error_threshold_, max_vx_, max_vy_, max_vyaw_,
-                time_forward_, time_lead_);
+                time_forward_, time_lead_, final_approach_radius_, final_settle_time_);
   }
 
 private:
@@ -199,6 +217,73 @@ private:
       }
     }
     return t_best;
+  }
+
+  // 清除"连续停稳"计时；位置、速度或目标变化时都要重新开始。
+  void resetFinalSettle()
+  {
+    final_settle_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  }
+
+  // 控制器确认最终到达：只在最终目标附近停稳并保持之后发布一次。
+  // FSM 会用 goal_id / traj_id 做最后一层校验，避免旧目标、旧轨迹的确认被消费。
+  void publishGoalArrived()
+  {
+    if (!goal_arrived_pub_)
+      return;
+    scan_planner_msgs::msg::GoalArrival msg;
+    msg.goal_id = goal_id_;
+    msg.traj_id = traj_id_;
+    msg.stamp = now();
+    goal_arrived_pub_->publish(msg);
+    RCLCPP_INFO(get_logger(),
+                "[ctrl] event=goal_arrived goal_id=%llu traj_id=%lld goal=(%.2f,%.2f,%.2f) "
+                "goal_error=%.3f",
+                static_cast<unsigned long long>(goal_id_),
+                static_cast<long long>(traj_id_),
+                final_goal_.x(), final_goal_.y(), final_goal_.z(), final_goal_error_);
+  }
+
+  // FSM 的最终目标上下文。
+  //   valid=false 只在"当前没有可信最终目标"（中间航点/暂停/任务结束/TF 无效）时发布；
+  //   此时不再产生新的到点确认。已经产生的到达锁存不会被 invalid 清掉，
+  //   否则任务结束后清目标会让控制器重新沿旧轨迹运动。
+  void finalGoalCallback(const scan_planner_msgs::msg::FinalGoal::ConstSharedPtr msg)
+  {
+    if (!msg)
+      return;
+    const Eigen::Vector3d goal(msg->goal.x, msg->goal.y, msg->goal.z);
+    if (!msg->valid || !goal.allFinite())
+    {
+      if (goal_valid_)
+      {
+        RCLCPP_INFO(get_logger(),
+                    "[ctrl] event=final_goal_valid valid=0 goal_id=%llu arrived_latched=%d",
+                    static_cast<unsigned long long>(goal_id_),
+                    static_cast<int>(final_arrived_));
+      }
+      goal_valid_ = false;
+      final_approach_ = false;
+      resetFinalSettle();
+      return;
+    }
+
+    const bool goal_changed = !goal_valid_ || msg->goal_id != goal_id_ ||
+                              (goal - final_goal_).head<2>().norm() > 1e-4;
+    goal_valid_ = true;
+    goal_id_ = msg->goal_id;
+    final_goal_ = goal;
+    if (goal_changed)
+    {
+      resetFinalSettle();
+      final_approach_ = false;
+      RCLCPP_INFO(get_logger(),
+                  "[ctrl] event=final_goal goal_id=%llu valid=1 goal=(%.2f,%.2f,%.2f) "
+                  "arrived_latched=%d",
+                  static_cast<unsigned long long>(goal_id_),
+                  final_goal_.x(), final_goal_.y(), final_goal_.z(),
+                  static_cast<int>(final_arrived_));
+    }
   }
 
   // 发送一个“停下”的速度指令（可选同时原地转向）。
@@ -292,6 +377,11 @@ private:
     d.odom_speed = odom_speed_;
     d.runtime_speed_limit = runtime_speed_limit_;
     d.heading_error_threshold = heading_error_threshold_;
+    d.goal_valid = goal_valid_;
+    d.goal_id = goal_id_;
+    d.final_approach = final_approach_;
+    d.final_arrived = final_arrived_;
+    d.goal_error = final_goal_error_;
 
     std_msgs::msg::String msg;
     msg.data = controllerDiagnosticsJson(d);
@@ -341,6 +431,13 @@ private:
     // 把“已执行时间”清零 —— 从新轨迹的起点重新开始跟踪
     exec_time_ = 0.0;
     last_update_time_ = now();
+    // 新轨迹代表新一轮执行：清掉上一条轨迹的最终到达锁存与停稳计时。
+    //   （任务结束清理时 FSM 不再重发轨迹，因此这个锁存会一直保持到下一次真正有轨迹。）
+    final_arrived_ = false;
+    final_approach_ = false;
+    final_goal_error_ = 0.0;
+    resetFinalSettle();
+    traj_end_ = traj_[0].evaluateDeBoorT(traj_duration_);
     // 标记“已经有轨迹可跟踪了”
     receive_traj_ = true;
     // 事件日志：每条新轨迹一条，便于和规划器的 traj_id 对齐
@@ -386,6 +483,7 @@ private:
     if (!motion_enabled_)
     {
       diag_state_ = "motion_disabled";
+      resetFinalSettle();
       publishExecutionFrozen(true);
       last_update_time_ = now();
       publishStop();
@@ -395,6 +493,7 @@ private:
     if (!receive_traj_ || !have_odom_)
     {
       diag_state_ = "no_traj";
+      resetFinalSettle();
       publishExecutionFrozen(false);
       // 事件日志：2s 一次，足够定位“为什么不动”，又不会刷屏
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -412,7 +511,18 @@ private:
     if (paused_)
     {
       diag_state_ = "paused";
+      resetFinalSettle();
       publishExecutionFrozen(true);
+      publishStop();
+      last_update_time_ = current_time;
+      return;
+    }
+    // 已确认最终到达：锁存零输出，直到收到新轨迹。
+    //   不能在这里因目标失效/任务清理而解除锁存，否则任务结束后会重新跟踪旧轨迹。
+    if (final_arrived_)
+    {
+      diag_state_ = "final_arrived";
+      publishExecutionFrozen(false);
       publishStop();
       last_update_time_ = current_time;
       return;
@@ -435,8 +545,22 @@ private:
     last_pos_error_ = (pos_des - odom_pos_).head<2>().norm();
     // 用比例控制算出转向角速度，并夹在允许范围内
     const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
-    // 朝向差太多 → 先原地转向，不要往前走；只要误差未收敛就持续冻结轨迹时钟。
-    if (std::abs(yaw_error) > heading_error_threshold_)
+
+    // 最终接近判定：
+    //   - 最终目标有效；
+    //   - 机器人已经在最终目标附近，或者当前轨迹末端就在最终目标附近。
+    // 进入最终接近后，航向保护只保留转向分量，不再阻断平移与停车流程。
+    const double goal_distance = goal_valid_
+        ? (final_goal_ - odom_pos_).head<2>().norm() : 0.0;
+    const double traj_end_to_goal = goal_valid_
+        ? (traj_end_ - final_goal_).head<2>().norm() : std::numeric_limits<double>::infinity();
+    final_goal_error_ = goal_distance;
+    final_approach_ = goal_valid_ &&
+        (goal_distance <= final_approach_radius_ || traj_end_to_goal <= finish_dist_);
+
+    // 朝向差太多 → 非最终阶段仍然先原地转向，不要往前走；
+    //   最终阶段禁止这里提前 return，让控制器可以忽略朝向完成到达/停车。
+    if (!final_approach_ && std::abs(yaw_error) > heading_error_threshold_)
     {
       diag_state_ = "heading_freeze";
       // 告诉规划器“我在转向，先暂停轨迹时钟”
@@ -449,8 +573,8 @@ private:
       return;
     }
 
-    // 朝向已对齐 → 允许推进轨迹
-    diag_state_ = "track";
+    // 允许推进轨迹（包括最终阶段；最终阶段不再被航向误差冻结时钟）
+    diag_state_ = final_approach_ ? "final_approach" : "track";
     publishExecutionFrozen(false);
     // 【P3】参考时刻跟随实际进度：最多只超前实测投影 time_lead_ 秒
     const double t_proj = projectOntoTrajClamped(odom_pos_, exec_time_);
@@ -461,8 +585,19 @@ private:
     last_lead_ = exec_time_ - t_proj;
     // 用推进后的时刻重新取目标位置
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
-    // 轨迹在前馈速度（直接取轨迹的一阶导）
-    const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
+    // 轨迹前馈速度（直接取轨迹的一阶导）
+    Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
+    if (final_approach_)
+    {
+      // 轨迹时间已到末尾但还没进入容差时，直接以最终目标为位置控制目标，
+      //   不再被轨迹尾段的近零切向困住。
+      const double d = (final_goal_ - odom_pos_).head<2>().norm();
+      if (exec_time_ >= traj_duration_ && d > finish_dist_)
+      {
+        pos_des = final_goal_;
+        vel_des.setZero();
+      }
+    }
     // 位置误差 = 应该在的位置 - 实际位置
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
     last_pos_error_ = pos_error.norm();
@@ -489,12 +624,50 @@ private:
     command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -vy_limit, vy_limit);
     // 转向角速度
     command.angular.z = yaw_command;
-    // 轨迹已走完，且已经很靠近终点
-    if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
+
+    if (final_approach_)
     {
-      // 发全 0 指令 → 停住
-      command = geometry_msgs::msg::Twist();
-      diag_state_ = "finish_stop";
+      // 主动停到最终目标：距离进入容差后直接归零，并等待水平速度稳定。
+      if (goal_distance <= finish_dist_)
+      {
+        command = geometry_msgs::msg::Twist();
+        if (odom_speed_ <= final_speed_tolerance_)
+        {
+          if (final_settle_since_.nanoseconds() == 0)
+            final_settle_since_ = current_time;
+          const double held = (current_time - final_settle_since_).seconds();
+          if (held >= final_settle_time_)
+          {
+            final_arrived_ = true;
+            diag_state_ = "final_arrived";
+            publishGoalArrived();
+          }
+          else
+          {
+            diag_state_ = "final_hold";
+          }
+        }
+        else
+        {
+          resetFinalSettle();
+          diag_state_ = "final_hold";
+        }
+      }
+      else
+      {
+        resetFinalSettle();
+        diag_state_ = "final_approach";
+      }
+    }
+    else
+    {
+      // 非最终阶段保留原有的局部轨迹末端停车行为（是否成为任务到点由 FSM/确认协议决定）。
+      if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
+      {
+        // 发全 0 指令 → 停住
+        command = geometry_msgs::msg::Twist();
+        diag_state_ = "finish_stop";
+      }
     }
     // 记录本拍最终下发的速度（诊断话题用）
     last_cmd_vx_ = command.linear.x;
@@ -514,6 +687,9 @@ private:
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_frozen_pub_;
+  // 最终目标上下文入口与最终到达确认出口
+  rclcpp::Subscription<scan_planner_msgs::msg::FinalGoal>::SharedPtr final_goal_sub_;
+  rclcpp::Publisher<scan_planner_msgs::msg::GoalArrival>::SharedPtr goal_arrived_pub_;
   // 1 Hz 诊断话题（JSON）
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_pub_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
@@ -548,6 +724,18 @@ private:
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
+  double final_approach_radius_{1.0};
+  double final_speed_tolerance_{0.05};
+  double final_settle_time_{1.0};
+  // 最终目标上下文与最终到达状态
+  bool goal_valid_{false};
+  std::uint64_t goal_id_{0};
+  Eigen::Vector3d final_goal_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d traj_end_{Eigen::Vector3d::Zero()};
+  bool final_approach_{false};
+  bool final_arrived_{false};
+  double final_goal_error_{0.0};
+  rclcpp::Time final_settle_since_{0, 0, RCL_ROS_TIME};
   // 运行时限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。
   double runtime_speed_limit_{0.0};
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
