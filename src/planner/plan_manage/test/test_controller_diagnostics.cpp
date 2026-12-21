@@ -34,10 +34,6 @@ TEST(ControllerDiagnostics, SerializesControlState)
   d.odom_speed = 0.02;
   d.runtime_speed_limit = 0.5;
   d.heading_error_threshold = 0.8;
-  d.stuck_since_s = 0.3;
-  d.freeze_since_s = 1.4;
-  d.freeze_released = false;
-  d.stuck_freeze_released = false;
 
   const std::string json = controllerDiagnosticsJson(d);
   EXPECT_NE(json.find("\"schema_version\":1"), std::string::npos);
@@ -47,7 +43,6 @@ TEST(ControllerDiagnostics, SerializesControlState)
   EXPECT_NE(json.find("\"execution_frozen\":true"), std::string::npos);
   EXPECT_NE(json.find("\"cmd_wz\":0.900"), std::string::npos);
   EXPECT_NE(json.find("\"yaw_error\":0.800"), std::string::npos);
-  EXPECT_NE(json.find("\"stuck_since_s\":0.300"), std::string::npos);
   EXPECT_EQ(json.back(), '}');
 }
 

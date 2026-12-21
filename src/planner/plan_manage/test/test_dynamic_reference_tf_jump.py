@@ -65,9 +65,6 @@ def generate_test_description():
                 "fsm.navi_mode": 3,
                 # 测试里没有遥控器：直接放开使能，专注验证 TF 安全逻辑
                 "fsm.motion_enabled_default": True,
-                # 本测试的里程计是静止的，把“无进展看门狗”的窗口放宽，
-                # 避免它在本测试的时间尺度内抢先把本段判成“走完”。
-                "fsm.finish_stuck_window": 30.0,
                 # 参考路径 z 与 odom z 都写 1.0；测试不叠加 body_height，
                 # 避免人为制造 0.4m 的局部目标 z 跳变、依赖本地全局兜底。
                 "grid_map.body_height": 0.0,

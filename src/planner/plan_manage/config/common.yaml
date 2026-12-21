@@ -55,8 +55,8 @@ scan_planner_node:
     fsm.emergency_time: 1.0
     # 是否允许紧急停止后自动恢复（速度降到很低时重新尝试规划）
     fsm.fail_safe: true
-    # 连续规划失败超过这个次数，就强制进入紧急停止（必须 >=1；0 会被钳到 1）
-    fsm.max_replan_fail_count: 20
+    # 连续规划失败超过这个次数，就强制进入紧急停止
+    fsm.max_replan_fail_count: 1000
     # /motion_enabled 的初始值：真机必须等遥控器 START(默认 false)；
     # 仿真没有遥控器，run.launch.py 的 auto_enable=true 会在仿真下把它置 true，否则不会动。
     fsm.motion_enabled_default: false
@@ -74,7 +74,6 @@ scan_planner_node:
     fsm.status_stop_debounce: 1.0
     # 等待"到达判定"的超时(秒)：CLOSE_TO_GOAL 之后主循环每拍提前 return 等 goal_reached，
     # 该分支必须有兜底，否则 FSM 停摆。超时按 STUCK_GIVEUP(任务失败) 上报，不假报到达。
-    # 与 fsm.finish_timeout_extra 分开：后者是"执行一条轨迹的墙钟绝对上限"，调参动机不同。
     fsm.close_to_goal_wait_timeout: 5.0
     # 心跳频率(Hz)：周期性重发当前状态；0 表示关闭
     fsm.status_heartbeat_hz: 1.0
@@ -83,53 +82,14 @@ scan_planner_node:
     # 门控状态名：未使能(disabled) / 任务暂停(stopped，沿用旧名)
     fsm.status_name_disabled: disabled
     fsm.status_name_paused: stopped
-    # ---- 执行进展(stuck)检测（只用于判"走完"，与上面的状态话题判据独立）----
-    # 无进展窗口(秒)：这么久没有更靠近目标 + 已停 + 非原地转向 → 判为卡住
-    fsm.finish_stuck_window: 3.0
-    # 窗口内距离至少要比历史最小值再小这么多才算"有进展"(米)
-    fsm.finish_progress_eps: 0.10
-    # 绝对上限(秒)：t_cur > 轨迹时长 + 它 才强制收尾，只防死循环
-    fsm.finish_timeout_extra: 30.0
-    # 卡住后的有限重试次数（重试期内不清目标，不会掉到 WAIT_TARGET）
-    fsm.max_stuck_retry: 3
-    # 重试用尽后的脱困后撤距离(m)
-    fsm.escape_distance: 0.35
-    # 后撤固定时长(s)：低速直线后撤，不走普通优化
-    fsm.escape_duration: 3.0
     # 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     fsm.stop_traj_on_finish: true
     # 急停最长持续时间(秒)：超过后按 EMERGENCY_EXIT 结束任务（<=0 关闭）。
     #   用于兜住 fail_safe=false 的碰撞急停、TF 跳变后重规划失败且没有新路径的急停，
     #   避免任务永远停在 running + problem=true。
     fsm.emergency_stop_timeout: 30.0
-    # ---- 异常终止后自动请求全局重规划 ----
-    # 非正常结束任务（卡死放弃 / 连续失败 / 急停退出）时，向 /goal_3d 重发一次
-    # 目标点，让全局规划器用其实时里程计作起点、重新规划一条到目标的路径。
-    # 正常完成（到达 / 航点走完 / 目标降级或截断）不会请求。
-    fsm.global_replan_enable: true
-    # 同一目标最多请求几次；用尽后停手，等人工介入。
-    # 全局重规划只改路径形状、不改地图，若根因是实时障碍挡死则重试无效，
-    # 这个上限就是兜住"卡住→请求→同路线→再卡住"的循环。
-    fsm.global_replan_max_requests: 3
-    # 两次请求之间的最小间隔(秒)，防止同一时刻连续触发
-    fsm.global_replan_min_interval: 1.0
-    # 发出 /goal_3d 后等待 /global_path 的最长时间(秒)。
-    #   等待期间任务仍是 running + problem；超时/请求失败才上报 failed。
-    fsm.global_replan_wait_timeout: 5.0
-    # 发给 /goal_3d 的坐标系；global_planner 会自行用 TF 转换到它的 map_frame
-    fsm.global_goal_frame: world
     # 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     fsm.traj_clock_max_lead: 0.3
-    # 重规划重试节流：连续失败后按 min×2^n 退避，封顶 max（秒）；enable=false 每拍都试
-    fsm.replan_retry_enable: false
-    fsm.replan_retry_min: 0.0
-    fsm.replan_retry_max: 0.0
-    # 脱困后撤的累计次数上限：防止「重试→后撤→重试」无限循环（0=不限制）
-    fsm.max_escape_total: 6
-    # 连续规划失败上限（0=不限制）：从上次"规划成功"起累计的失败次数，跨脱困保留。
-    # 达到后停止重试、放弃任务并上报一次 failed（下一拍回落 idle），等新目标。
-    # 用来兜住"目标在障碍里/反复 optimize_failed"这类没有出路的场景。
-    fsm.max_consecutive_plan_fail: 30
     # 重规划起点脱困(m)：起点若落在膨胀层里（机器人自身位置常在自己的膨胀层内），
     # 沿"起点→局部目标"方向最多前推这么多米去找第一个自由格；0=关闭
     fsm.start_escape_max_offset: 1.0
@@ -316,8 +276,7 @@ scan_planner_node:
     optimization.first_cp_escape_z_enable: false
     optimization.astar_bisection_enable: true
     optimization.astar_nearest_direction_enable: true
-    # 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
-    #   后撤/全局重规划/严格验收全部关闭
+    # 【快速验证】local_planner 式反应模式：碰撞回调内当场尝试规划。
     fsm.reactive_mode: true
     # 目标被占策略恢复原始仓库语义：
     #   1) 任务终点被占：adjustGlobalTargetIfOccupied() 沿全局轨迹回退并改 end_pt_；
@@ -361,14 +320,6 @@ closed_loop_controller:
     finish_dist: 0.15
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
-    # 轨迹整体超时：收到后超过 duration + 该值仍未被替换 → 丢弃并停车（<=0 关闭）
-    traj_timeout_extra: 3.0
-    # 卡住判定：指令想动但实测几乎不动，持续该时长(秒) → 刹停并冻结轨迹时钟
-    stuck_cmd_eps: 0.15
-    stuck_speed_eps: 0.03
-    stuck_time: 1.0
-    # 原地转向冻结的最长时间(秒)：超时后解除冻结，让 FSM 的无进展看门狗生效
-    freeze_timeout: 2.0
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
     motion_enabled_default: false
 
