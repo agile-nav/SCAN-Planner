@@ -12,6 +12,7 @@
 // 【和闭环控制器的区别】
 //   闭环：看真实位置 → 算速度指令 cmd_vel（会纠偏，更真实）；
 //   开环：直接输出轨迹上的点当作真实位置（无控制、无误差）。
+//   两者使用同一最终目标协议：订阅 planning/final_goal，到达后发布 planning/goal_arrived。
 // ============================================================================
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,8 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <scan_planner_msgs/msg/bspline.hpp>
+#include <scan_planner_msgs/msg/final_goal.hpp>
+#include <scan_planner_msgs/msg/goal_arrival.hpp>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
@@ -56,6 +59,8 @@ public:
         declare_parameter<double>("init_x", 0.0),
         declare_parameter<double>("init_y", 0.0),
         declare_parameter<double>("init_z", 0.3));
+    // 最终到达容差：轨迹走完且终点距最终目标不超过它，开环控制器确认到达
+    finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
 
     // 发布假里程计 —— 规划器就靠它认为“机器人在动”
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("body_pose", 20);
@@ -63,6 +68,12 @@ public:
     bspline_sub_ = create_subscription<scan_planner_msgs::msg::Bspline>(
         "planning/bspline", 10,
         std::bind(&OpenLoopController::bsplineCallback, this, std::placeholders::_1));
+    // 订阅最终目标上下文；开环控制器用它模拟"执行到达"的确认
+    final_goal_sub_ = create_subscription<scan_planner_msgs::msg::FinalGoal>(
+        "planning/final_goal", rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&OpenLoopController::finalGoalCallback, this, std::placeholders::_1));
+    goal_arrived_pub_ = create_publisher<scan_planner_msgs::msg::GoalArrival>(
+        "planning/goal_arrived", rclcpp::QoS(10).reliable());
     // 按 publish_rate 周期性地把轨迹上的点当成里程计发出去
     timer_ = create_wall_timer(
         std::chrono::duration<double>(1.0 / std::max(1.0, publish_rate)),
@@ -120,10 +131,50 @@ private:
     traj_id_ = msg->traj_id;
     // 轨迹总时长
     traj_duration_ = traj_[0].getTimeSum();
+    // 新轨迹代表新一轮执行：到达确认只能对新轨迹重新产生
+    goal_arrival_sent_ = false;
     // 标记“已有轨迹”
     receive_traj_ = true;
     RCLCPP_DEBUG(get_logger(), "[ctrl] event=traj_received traj_id=%lld duration=%.3fs",
                 static_cast<long long>(traj_id_), traj_duration_);
+  }
+
+  // 最终目标上下文：开环执行也必须等 FSM 指定最终目标后才确认到达。
+  void finalGoalCallback(const scan_planner_msgs::msg::FinalGoal::ConstSharedPtr msg)
+  {
+    if (!msg)
+      return;
+    if (!msg->valid)
+    {
+      goal_valid_ = false;
+      return;
+    }
+    const Eigen::Vector3d goal(msg->goal.x, msg->goal.y, msg->goal.z);
+    if (!goal.allFinite())
+      return;
+    const bool goal_changed = !goal_valid_ || msg->goal_id != goal_id_;
+    goal_valid_ = true;
+    goal_id_ = msg->goal_id;
+    final_goal_ = goal;
+    if (goal_changed)
+    {
+      goal_arrival_sent_ = false;
+    }
+  }
+
+  void publishGoalArrived()
+  {
+    if (!goal_arrived_pub_)
+      return;
+    scan_planner_msgs::msg::GoalArrival msg;
+    msg.goal_id = goal_id_;
+    msg.traj_id = traj_id_;
+    msg.stamp = now();
+    goal_arrived_pub_->publish(msg);
+    RCLCPP_INFO(get_logger(),
+                "[open-loop] event=goal_arrived goal_id=%llu traj_id=%lld",
+                static_cast<unsigned long long>(goal_id_),
+                static_cast<long long>(traj_id_));
   }
 
   // 工具函数：把一组位置/速度/朝向打包成里程计消息发出去
@@ -201,10 +252,24 @@ private:
     current_vel_ = vel;
     // 发布里程计
     publishState(now, pos, vel, last_yaw_, yaw_rate);
+    // 开环控制器是理想执行：轨迹走完且终点与最终目标重合即确认到达。
+    //   与闭环控制器使用同一个 FinalGoal / GoalArrival 契约，FSM 不需要区分控制模式。
+    if (goal_valid_ && !goal_arrival_sent_ &&
+        elapsed >= traj_duration_ - 1e-3)
+    {
+      const Eigen::Vector3d end_pos = traj_[0].evaluateDeBoorT(traj_duration_);
+      if ((end_pos.head<2>() - final_goal_.head<2>()).norm() <= finish_dist_)
+      {
+        goal_arrival_sent_ = true;
+        publishGoalArrived();
+      }
+    }
   }
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
+  rclcpp::Subscription<scan_planner_msgs::msg::FinalGoal>::SharedPtr final_goal_sub_;
+  rclcpp::Publisher<scan_planner_msgs::msg::GoalArrival>::SharedPtr goal_arrived_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   bool receive_traj_{false};
   bool hold_final_position_{true};
@@ -216,6 +281,12 @@ private:
   std::string child_frame_id_;
   double last_yaw_{0.0};
   double yaw_min_speed_{0.05};
+  double finish_dist_{0.15};
+  // 最终目标上下文与到达确认（与 closed_loop_controller 同一接口）
+  bool goal_valid_{false};
+  bool goal_arrival_sent_{false};
+  std::uint64_t goal_id_{0};
+  Eigen::Vector3d final_goal_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d current_pos_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d current_vel_{Eigen::Vector3d::Zero()};
 };

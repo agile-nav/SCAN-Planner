@@ -316,8 +316,16 @@ closed_loop_controller:
     max_vx: 1.0
     max_vy: 0.35
     max_vyaw: 1.0
-    # 距离终点小于这个值(米)且已走完轨迹，就发“停下”。
+    # 最终到达容差(米)：控制器进入最终接近后，2D 距离小于它且水平速度稳定在
+    # final_speed_tolerance 以下持续 final_settle_time 秒，才发布 GoalArrival。
     finish_dist: 0.15
+    # 最终接近半径(米)：机器人到最终目标或当前轨迹末端到最终目标小于它时，
+    # 取消航向保护的硬阻塞，优先完成最终停车。
+    final_approach_radius: 1.0
+    # 停稳判定的水平速度阈值(米/秒)。
+    final_speed_tolerance: 0.05
+    # 停稳需要连续保持的时间(秒)。
+    final_settle_time: 1.0
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
@@ -334,6 +342,8 @@ open_loop_controller:
     publish_rate: 100.0
     yaw_min_speed: 0.05
     hold_final_position: true
+    # 最终到达容差(米)：轨迹走完且终点距 FSM 最终目标不超过它即确认 GoalArrival。
+    finish_dist: 0.15
     # 初始位置（必须和地图里机器人的起始位置一致，否则一开始就对不上）
     init_x: -19.0
     init_y: 1.0
