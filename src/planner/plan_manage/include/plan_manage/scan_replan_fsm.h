@@ -174,6 +174,9 @@ namespace scan_planner
     double start_escape_max_offset_{1.0};
     // [replan-geom] 节流(ms)；0=不节流
     int diag_throttle_ms_{200};
+    // 外部 /global_path 构建阶段计时日志开关（仅观测，不改变规划行为）。
+    // 打开后每次真正执行全局轨迹构建的 pathCallback 打印一条 path_timing 日志。
+    bool global_path_timing_enable_{false};
     // P17a：碰撞检查跳过起点附近这段(秒)
     double collision_skip_from_start_{0.0};
     // 诊断：每次重规划关联号；diag_verbose 控制成功/逐迭代日志（默认关）
@@ -414,7 +417,8 @@ namespace scan_planner
     void printFSMExecState();
 
     void planGlobalTrajbyGivenWps();
-    bool planGlobalTrajByWaypoints(const std::vector<Eigen::Vector3d> &waypoints);
+    bool planGlobalTrajByWaypoints(const std::vector<Eigen::Vector3d> &waypoints,
+                                   GlobalPathTiming *timing = nullptr);
     bool planNextWaypoint();
     bool isWaypointSequenceMode() const;
     bool adjustGlobalTargetIfOccupied();

@@ -142,6 +142,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_astar_height_reference Eigen3::Eigen)
   endif()
 
+  # 全局路径构建计时：minSnap/spline 的 solver 区间与点数必须填写完整。
+  ament_add_gtest(test_global_path_timing test/test_global_path_timing.cpp src/planner_manager.cpp)
+  if(TARGET test_global_path_timing)
+    target_include_directories(test_global_path_timing PRIVATE include)
+    ament_target_dependencies(test_global_path_timing ${scan_planner_dependencies})
+    target_link_libraries(test_global_path_timing Eigen3::Eigen)
+  endif()
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")

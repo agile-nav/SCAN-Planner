@@ -76,6 +76,12 @@ def test_final_arrival_contract_is_owned_by_controller():
     assert float(controller["final_settle_time"]) > 0.0
 
 
+def test_global_path_timing_default_is_disabled():
+    """全局路径构建计时日志默认关闭，避免正常运行刷屏。"""
+    params = planner_params()
+    assert params["fsm.global_path_timing_enable"] is False
+
+
 def test_gated_goal_resets_previous_mission_overrides():
     """门控期间缓存新目标时必须清掉旧任务的降级/截断标记。
 

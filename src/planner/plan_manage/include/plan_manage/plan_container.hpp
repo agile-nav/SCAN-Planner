@@ -18,6 +18,9 @@
 #define _PLAN_CONTAINER_H_
 
 #include <Eigen/Eigen>
+#include <chrono>
+#include <cstddef>
+#include <string>
 #include <vector>
 #include <rclcpp/rclcpp.hpp>
 
@@ -269,6 +272,26 @@ namespace scan_planner
     double time_search_ = 0.0;
     double time_optimize_ = 0.0;
     double time_adjust_ = 0.0;
+  };
+
+  // ----------------------------------------------------------------
+  // GlobalPathTiming：一次外部全局路径构建的可选耗时采样（仅观测）
+  //   path_begin  = 进入 pathCallback()
+  //   solver_begin/solver_end = minSnapTraj() 或 buildSpline() 调用前后
+  //   总耗时由 FSM 在 pathCallback() 返回前用 path_begin 计算。
+  // ----------------------------------------------------------------
+  struct GlobalPathTiming
+  {
+    bool solver_called{false};
+    std::chrono::steady_clock::time_point path_begin{};
+    std::chrono::steady_clock::time_point solver_begin{};
+    std::chrono::steady_clock::time_point solver_end{};
+    std::string global_type;
+    std::string solver;
+    std::size_t input_points{0};
+    std::size_t prepared_points{0};
+    std::size_t solver_points{0};
+    std::size_t solver_segments{0};
   };
 
   // ----------------------------------------------------------------

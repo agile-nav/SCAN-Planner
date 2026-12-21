@@ -95,7 +95,8 @@ namespace scan_planner
                         const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
     // 同上，但中间要依次经过若干“途经点(waypoints)”。
     bool planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                                 const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
+                                 const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
+                                 GlobalPathTiming *timing = nullptr);
     // 全局参考来自外部 /global_path（true）还是本地 planGlobalTraj（false）。
     void setGlobalReferenceFromExternal(bool value) { global_reference_from_external_ = value; }
 

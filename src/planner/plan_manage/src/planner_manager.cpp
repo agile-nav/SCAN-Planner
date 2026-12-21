@@ -1435,7 +1435,8 @@ namespace scan_planner
   // 用一串航点生成全局参考轨迹：
   // 太长的段会先加密打点，再按“距离/最大速度”估算各段耗时，最后用 min-snap 多项式连接。
   bool SCANPlannerManager::planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
+                                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
+                                                  GlobalPathTiming *timing)
   {
     const auto build_t0 = std::chrono::steady_clock::now();
     global_reference_from_external_ = false;
@@ -1525,11 +1526,24 @@ namespace scan_planner
     // 全局参考轨迹：polynomial（默认，min-jerk 分段五次多项式）
     // 或 spline（插值型三次样条，C²、过所有点、O(N) 构建）。
     //   spline 用 manager.global_traj_type 选择；灰度期默认 polynomial。
+    // 可选计时：只截取 solver 调用区间，供 FSM 汇总 path_timing 日志。
+    //   timing==nullptr 时不做任何计时。
+    const bool solver_available = global_traj_use_spline_ || pos.cols() >= 2;
+    if (timing && solver_available)
+    {
+      timing->solver_called = true;
+      timing->solver_begin = std::chrono::steady_clock::now();
+      timing->global_type = global_traj_use_spline_ ? "spline" : "polynomial";
+      timing->solver_points = inter_points.size();
+      timing->solver_segments = inter_points.size() > 1 ? inter_points.size() - 1 : 0;
+    }
     GlobalTrajectory gl_traj;
     if (global_traj_use_spline_)
     {
+      if (timing) timing->solver = "build_spline";
       if (!gl_traj.buildSpline(inter_points, nominal_vel, global_traj_ramp_length_))
       {
+        if (timing) timing->solver_end = std::chrono::steady_clock::now();
         RCLCPP_ERROR(node_->get_logger(),
                      "[GlobalTraj] event=spline_build_failed source=waypoints points=%zu",
                      inter_points.size());
@@ -1538,11 +1552,13 @@ namespace scan_planner
     }
     else if (pos.cols() >= 3)
     {
+      if (timing) timing->solver = "min_snap";
       gl_traj.setPolynomial(
           PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time));
     }
     else if (pos.cols() == 2)
     {
+      if (timing) timing->solver = "one_segment";
       gl_traj.setPolynomial(PolynomialTraj::one_segment_traj_gen(
           start_pos, start_vel, start_acc, pos.col(1), end_vel, end_acc, time(0)));
     }
@@ -1550,6 +1566,7 @@ namespace scan_planner
     {
       return false;
     }
+    if (timing) timing->solver_end = std::chrono::steady_clock::now();
 
     // 存入 global_data_，作为后续“取局部目标”依据的全局参考轨迹
     auto time_now = node_->now();

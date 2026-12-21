@@ -209,6 +209,8 @@ namespace scan_planner
     // [replan-geom] 节流(ms)；0=不节流
     diag_throttle_ms_ = load_parameter<int>(node_, "fsm.diag_throttle_ms", 200);
     diag_verbose_ = load_parameter<bool>(node_, "fsm.diag_verbose", false);
+    global_path_timing_enable_ =
+        load_parameter<bool>(node_, "fsm.global_path_timing_enable", false);
     collision_skip_from_start_ = load_parameter<double>(node_, "fsm.collision_skip_from_start", 0.0);
     diag_param_cb_ = node_->add_on_set_parameters_callback(
         [this](const std::vector<rclcpp::Parameter> &params) {
@@ -216,6 +218,8 @@ namespace scan_planner
           {
             if (p.get_name() == "fsm.diag_verbose") diag_verbose_ = p.as_bool();
             else if (p.get_name() == "fsm.diag_throttle_ms") diag_throttle_ms_ = static_cast<int>(p.as_int());
+            else if (p.get_name() == "fsm.global_path_timing_enable")
+              global_path_timing_enable_ = p.as_bool();
           }
           rcl_interfaces::msg::SetParametersResult result;
           result.successful = true;
@@ -601,7 +605,8 @@ namespace scan_planner
   }
 
   // 根据一串航点，让规划总管生成一条全局参考轨迹。
-  bool SCANReplanFSM::planGlobalTrajByWaypoints(const std::vector<Eigen::Vector3d> &waypoints)
+  bool SCANReplanFSM::planGlobalTrajByWaypoints(const std::vector<Eigen::Vector3d> &waypoints,
+                                                 GlobalPathTiming *timing)
   {
     // 参考路径至少要有两个点（第一个点当起点，最后一个点当终点）
     if (waypoints.size() < 2)
@@ -641,7 +646,8 @@ namespace scan_planner
         Eigen::Vector3d::Zero(),
         reference_waypoints,
         Eigen::Vector3d::Zero(),
-        Eigen::Vector3d::Zero());
+        Eigen::Vector3d::Zero(),
+        timing);
 
     // 失败 → 打日志并返回
     if (!success)
@@ -987,6 +993,13 @@ namespace scan_planner
   // 会把路径上每个点抬高 body_height_，再转成全局轨迹。
   void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg, bool is_resume)
   {
+    // 可选的全局路径构建计时：A=本回调入口，B/C=manager 里 solver 前后，
+    // D=本回调返回前。仅当开关打开且实际调用 solver 时打印一条汇总日志。
+    const bool path_timing_enabled = global_path_timing_enable_;
+    GlobalPathTiming path_timing;
+    if (path_timing_enabled)
+      path_timing.path_begin = std::chrono::steady_clock::now();
+
     // 进程内终态：只接受重启，不再受理新路径。
     if (status_fatal_)
       return;
@@ -997,6 +1010,9 @@ namespace scan_planner
                            "Received empty initial_path; ignoring");
       return;
     }
+
+    if (path_timing_enabled)
+      path_timing.input_points = msg->poses.size();
 
     // 收到参考路径先做三项校验：必须有里程计、必须带坐标系、各点坐标系要一致
     if (!have_odom_)
@@ -1029,6 +1045,8 @@ namespace scan_planner
       RCLCPP_WARN(node_->get_logger(), "Ignoring initial_path: %s", path_error.c_str());
       return;
     }
+    if (path_timing_enabled)
+      path_timing.prepared_points = waypoints.size();
 
     // 缓存最近一条可用的全局路径：外部 resume 时用它重建
     last_global_path_ = msg;
@@ -1080,7 +1098,8 @@ namespace scan_planner
     // 收到参考路径即视为触发
     trigger_ = true;
     // 用这些航点生成全局轨迹
-    bool success = planGlobalTrajByWaypoints(waypoints);
+    bool success = planGlobalTrajByWaypoints(
+        waypoints, path_timing_enabled ? &path_timing : nullptr);
     if (success)
       planner_manager_->setGlobalReferenceFromExternal(true);
 
@@ -1182,6 +1201,35 @@ namespace scan_planner
     else
     {
       RCLCPP_ERROR(node_->get_logger(), "Unable to generate global trajectory from reference path");
+    }
+
+    // 可选全局路径计时汇总（只观测）：
+    //   solver_* 是 manager 中 minSnap/buildSpline 调用前后；
+    //   total_ms 覆盖整个 pathCallback；other_ms = total - solver。
+    // 只在真正进入 solver 的路径回调上打印；早退/门控缓存/路径缓存不打印。
+    if (path_timing_enabled && path_timing.solver_called)
+    {
+      const auto path_end = std::chrono::steady_clock::now();
+      using Ms = std::chrono::duration<double, std::milli>;
+      const double solver_begin_ms =
+          Ms(path_timing.solver_begin - path_timing.path_begin).count();
+      const double solver_end_ms =
+          Ms(path_timing.solver_end - path_timing.path_begin).count();
+      const double solver_ms =
+          Ms(path_timing.solver_end - path_timing.solver_begin).count();
+      const double total_ms = Ms(path_end - path_timing.path_begin).count();
+      const double other_ms = total_ms - solver_ms;
+      RCLCPP_INFO(node_->get_logger(),
+                  "[GlobalTraj] event=path_timing type=%s solver=%s ok=%d resume=%d "
+                  "max_points=%d input_points=%zu prepared_points=%zu "
+                  "solver_points=%zu segments=%zu solver_begin_ms=%.3f "
+                  "solver_end_ms=%.3f solver_ms=%.3f total_ms=%.3f other_ms=%.3f",
+                  path_timing.global_type.c_str(), path_timing.solver.c_str(),
+                  static_cast<int>(success), static_cast<int>(is_resume),
+                  planner_manager_->pp_.global_path_max_points_,
+                  path_timing.input_points, path_timing.prepared_points,
+                  path_timing.solver_points, path_timing.solver_segments,
+                  solver_begin_ms, solver_end_ms, solver_ms, total_ms, other_ms);
     }
   }
 
