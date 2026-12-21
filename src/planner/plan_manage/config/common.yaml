@@ -219,6 +219,13 @@ scan_planner_node:
     # Douglas-Peucker 保形抽稀的初始最大偏差(m)；预算不够时自动放大。
     # 拐角/楼梯要求高时调到 0.10~0.15；普通走廊 0.25 足够。
     fsm.global_path_simplify_deviation: 0.25
+    # 全局路径构建计时开关（仅观测，默认关闭）：
+    #   true 时，每次真正执行全局轨迹构建的 /global_path 回调打印一条
+    #   [GlobalTraj] event=path_timing 日志，含 solver_ms / total_ms / other_ms、
+    #   各点数以及 solver begin/end 相对回调入口的毫秒偏移；不改变规划行为。
+    #   对比 minSnap 与插值样条本身时：polynomial 组把 global_path_max_points 设为 0，
+    #   让两组 solver_points 相同；支持 ros2 param set 在运行中开关。
+    fsm.global_path_timing_enable: false
     # ---- 全局参考轨迹实现（灰度开关）----
     # polynomial = min-jerk 分段五次多项式（兼容回退）
     # spline     = 插值型三次样条（C²、严格过所有点、O(N) 构建、微秒级，当前默认）
