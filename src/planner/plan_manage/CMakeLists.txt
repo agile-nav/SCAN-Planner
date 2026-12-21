@@ -99,10 +99,6 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_reference_frame_utils geometry_msgs)
   target_link_libraries(test_reference_frame_utils Eigen3::Eigen)
 
-  # 重试退避的纯函数单测：失败次数 -> 等待间隔，以及闸门判定
-  ament_add_gtest(test_replan_retry test/test_replan_retry.cpp)
-  target_include_directories(test_replan_retry PRIVATE include)
-
   # 轨迹复用闸门：轨迹走完后 Case B 不能再采样（空段/死循环回归）
   ament_add_gtest(test_trajectory_reuse test/test_trajectory_reuse.cpp)
   target_include_directories(test_trajectory_reuse PRIVATE include)
@@ -138,14 +134,6 @@ if(BUILD_TESTING)
     target_link_libraries(test_final_z_repair Eigen3::Eigen)
   endif()
 
-  # A2 回归：后撤轨迹必须真正穿过 start/target，首尾静止，且峰值不超限。
-  ament_add_gtest(test_escape_backup test/test_escape_backup.cpp src/planner_manager.cpp)
-  if(TARGET test_escape_backup)
-    target_include_directories(test_escape_backup PRIVATE include)
-    ament_target_dependencies(test_escape_backup ${scan_planner_dependencies})
-    target_link_libraries(test_escape_backup Eigen3::Eigen)
-  endif()
-
   # A* 高度参考：必须取当前全局参考轨迹的 world z，且不做起点混合。
   ament_add_gtest(test_astar_height_reference test/test_astar_height_reference.cpp src/planner_manager.cpp)
   if(TARGET test_astar_height_reference)
@@ -168,7 +156,7 @@ if(BUILD_TESTING)
     test/test_robot_profiles.py
     PYTHON_EXECUTABLE /usr/bin/python3
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
-  # 任务状态相关配置默认值：emergency_stop_timeout=30s、max_replan_fail_count>=1
+  # 任务状态相关配置默认值：emergency_stop_timeout=30s、max_replan_fail_count=1000
   ament_add_pytest_test(
     test_fsm_config
     test/test_fsm_config.py
@@ -181,7 +169,6 @@ if(BUILD_TESTING)
   add_launch_test(test/test_dynamic_reference_tf_launch.py TIMEOUT 35)
   add_launch_test(test/test_dynamic_reference_tf_jump.py TIMEOUT 35)
   add_launch_test(test/test_emergency_stop_timeout.py TIMEOUT 30)
-  add_launch_test(test/test_max_replan_fail_zero_launch.py TIMEOUT 30)
   add_launch_test(test/test_controller_disabled_stop.py TIMEOUT 15)
   add_launch_test(test/test_controller_heading_freeze.py TIMEOUT 25)
   add_launch_test(test/test_speed_limit_runtime.py TIMEOUT 25)

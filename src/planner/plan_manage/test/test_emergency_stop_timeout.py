@@ -52,8 +52,6 @@ def generate_test_description():
                 "fsm.motion_enabled_default": True,
                 # 本测试专用：把 30s 默认值缩到 2s，避免测试等 30 秒。
                 "fsm.emergency_stop_timeout": 2.0,
-                # 该测试没有真实执行轨迹，放宽无进展看门狗。
-                "fsm.finish_stuck_window": 30.0,
             },
         ],
         output="screen",

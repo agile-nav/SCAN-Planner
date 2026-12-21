@@ -21,8 +21,6 @@
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/reference_frame_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
-#include <plan_manage/replan_retry.h>
-#include <plan_manage/fsm_param_utils.h>
 #include <plan_manage/local_target_utils.h>
 #include <plan_manage/task_status.h>
 #include <cmath>
@@ -54,6 +52,8 @@ namespace
   // pending 路径的 TF 探测周期(s)：恢复时参考 TF 不可用会让新路径挂起等待，
   //   每拍都查 TF 太费，5Hz 足够。
   constexpr double kPendingPathCheckPeriod = 0.2;
+  // resume 重建目标的最大尝试次数（10 ms 主循环每拍尝试一次，不做退避）。
+  constexpr int kMaxResumeRebuildAttempts = 30;
 } // namespace
 
 namespace scan_planner
@@ -92,10 +92,6 @@ namespace scan_planner
     need_hover_stop_ = false;
     // 连续重规划失败计数器清零
     replan_fail_count_ = 0;
-    // 脱困计数清零
-    escape_total_ = 0;
-    escape_active_ = false;
-    escape_strategy_ = 0;
     // 运行状态复位：未收到目标前不参与到达判定
     status_have_goal_ = false;
     status_target_valid_ = false;
@@ -111,8 +107,6 @@ namespace scan_planner
     pending_path_ = false;
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
-    global_replan_waiting_ = false;
-    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     // 失败原因表预分配：enterFatalError() 是在 bad_alloc 的 catch 里调用的，
     //   那里不能再做新的堆分配（push_back 扩容）。
     status_reasons_.reserve(16);
@@ -139,24 +133,7 @@ namespace scan_planner
     // 是否允许自动从急停恢复
     enable_fail_safe_ = load_parameter<bool>(node_, "fsm.fail_safe", true);
     // 连续规划失败超过这个次数 → 强制急停
-    const int configured_max_replan_fail =
-        load_parameter<int>(node_, "fsm.max_replan_fail_count", 20);
-    max_replan_fail_count_ = sanitizeMaxReplanFailCount(configured_max_replan_fail);
-    if (configured_max_replan_fail < 1)
-    {
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] fsm.max_replan_fail_count=%d is invalid; clamped to %d",
-                  configured_max_replan_fail, max_replan_fail_count_);
-    }
-    // 脱困后撤的全局次数上限：防止「重试→后撤→重试」无限循环
-    max_escape_total_ = load_parameter<int>(node_, "fsm.max_escape_total", 6);
-    if (max_escape_total_ < 0)
-      max_escape_total_ = 0;
-    // 连续规划失败上限：0=不限制（关掉这个兜底）
-    max_consecutive_plan_fail_ =
-        load_parameter<int>(node_, "fsm.max_consecutive_plan_fail", 30);
-    if (max_consecutive_plan_fail_ < 0)
-      max_consecutive_plan_fail_ = 0;
+    max_replan_fail_count_ = load_parameter<int>(node_, "fsm.max_replan_fail_count", 1000);
     // 注：fsm.status_latch_hard_error / fsm.status_error_time 已移除。
     //   状态只由事件驱动，error 只在确定性证据下置位（见 enterFatalError）。
     // 下面几个是机器人外形尺寸（用于画自身膨胀 + 碰撞检测）
@@ -202,54 +179,24 @@ namespace scan_planner
     status_goal_change_eps_ = load_parameter<double>(node_, "fsm.status_goal_change_eps", 0.05);
     status_name_disabled_ = load_parameter<std::string>(node_, "fsm.status_name_disabled", "disabled");
     status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "stopped");
-    stuck_window_ = load_parameter<double>(node_, "fsm.finish_stuck_window", 3.0);
-    stuck_progress_eps_ = load_parameter<double>(node_, "fsm.finish_progress_eps", 0.10);
-    finish_timeout_extra_ = load_parameter<double>(node_, "fsm.finish_timeout_extra", 30.0);
     // 等待到达判定的超时(秒)：只用于打破"close_to_goal 等待"分支的停摆
     close_to_goal_wait_timeout_ =
         load_parameter<double>(node_, "fsm.close_to_goal_wait_timeout", 5.0);
     if (close_to_goal_wait_timeout_ <= 0.0)
       close_to_goal_wait_timeout_ = 5.0;
-    // 卡住后有限重试，重试期内不清目标
-    max_stuck_retry_ = load_parameter<int>(node_, "fsm.max_stuck_retry", 3);
-    // 重试用尽后的脱困后撤距离
-    escape_distance_ = load_parameter<double>(node_, "fsm.escape_distance", 0.35);
-    // 后撤固定时长（低速直连轨迹，不走普通优化）
-    escape_duration_ = load_parameter<double>(node_, "fsm.escape_duration", 3.0);
     // 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     stop_traj_on_finish_ = load_parameter<bool>(node_, "fsm.stop_traj_on_finish", true);
     // 急停最长持续时间(秒)：超时后按 EMERGENCY_EXIT 收尾，避免任务永久 running+problem。
     emergency_stop_timeout_ = load_parameter<double>(node_, "fsm.emergency_stop_timeout", 30.0);
     if (emergency_stop_timeout_ < 0.0)
       emergency_stop_timeout_ = 0.0;
-    // 异常终止后自动请求全局重规划
-    global_replan_enable_ = load_parameter<bool>(node_, "fsm.global_replan_enable", true);
-    global_replan_max_requests_ =
-        load_parameter<int>(node_, "fsm.global_replan_max_requests", 3);
-    global_replan_min_interval_ =
-        load_parameter<double>(node_, "fsm.global_replan_min_interval", 1.0);
-    global_replan_wait_timeout_ =
-        load_parameter<double>(node_, "fsm.global_replan_wait_timeout", 5.0);
-    global_goal_frame_ = load_parameter<std::string>(node_, "fsm.global_goal_frame", "world");
-    if (global_replan_max_requests_ < 0) global_replan_max_requests_ = 0;
-    if (global_replan_min_interval_ < 0.0) global_replan_min_interval_ = 0.0;
-    if (global_replan_wait_timeout_ <= 0.0) global_replan_wait_timeout_ = 5.0;
-    if (global_goal_frame_.empty()) global_goal_frame_ = "world";
     // 轨迹时钟最多超前实测投影进度多少秒（<=0 关闭，P4）
     traj_clock_max_lead_ = load_parameter<double>(node_, "fsm.traj_clock_max_lead", 0.3);
-    // 重规划重试节流：连续失败后按 min×2^n 退避，封顶 max（enable=false 关闭）
-    replan_retry_enable_ = load_parameter<bool>(node_, "fsm.replan_retry_enable", true);
-    replan_retry_min_ = load_parameter<double>(node_, "fsm.replan_retry_min", 0.2);
-    replan_retry_max_ = load_parameter<double>(node_, "fsm.replan_retry_max", 1.0);
-    if (replan_retry_min_ < 0.0 || replan_retry_max_ < replan_retry_min_)
-      throw std::runtime_error("fsm.replan_retry_min/max must be non-negative and min <= max");
-    // 【快速验证】local_planner 式反应模式：碰撞回调内当场规划、无退避、
-    //   关闭后撤/全局重规划/严格验收。
+    // 【快速验证】local_planner 式反应模式：碰撞回调内当场尝试规划。
     reactive_mode_ = load_parameter<bool>(node_, "fsm.reactive_mode", false);
     if (reactive_mode_)
       RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] reactive_mode=1: immediate in-callback replan, no backoff, "
-                  "backup/global-replan disabled");
+                  "[fsm] reactive_mode=1: immediate in-callback replan");
     // 起点脱困：起点落在膨胀层里时，沿"起点→局部目标"方向最多前推的距离 [m]
     start_escape_max_offset_ = load_parameter<double>(node_, "fsm.start_escape_max_offset", 1.0);
     // [replan-geom] 节流(ms)；0=不节流
@@ -340,10 +287,6 @@ namespace scan_planner
 
     // ---------- 第7步：创建发布器 ----------
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
-    // 异常终止后向全局规划器重发目标点。队列深度 1：只关心最新目标，
-    //   旧的被覆盖即可，避免网络抖动时堆积多条导致上游连续重规划。
-    goal_request_pub_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>(
-        "/goal_3d", rclcpp::QoS(1).reliable());
     // 把当前局部轨迹也以 Path 形式发出来（navi_mode=3 用来观察参考路径跟随效果）
     local_path_pub_ = node_->create_publisher<nav_msgs::msg::Path>("local_path", 10);
     // 发布规划出的轨迹（控制器订阅它来跟踪）
@@ -412,13 +355,8 @@ namespace scan_planner
                 emergency_time_, planner_manager_->pp_.max_vel_, planner_manager_->pp_.max_acc_,
                 planner_manager_->grid_map_->getResolution());
     RCLCPP_INFO(node_->get_logger(),
-                "[sys] event=startup_recovery stuck=%.1fs retry_max=%d max_escape=%d "
-                "escape=%.2fm/%.1fs consecutive_fail=%d "
-                "retry_backoff=%.2f-%.2fs traj_lead=%.2fs start_escape=%.2fm "
+                "[sys] event=startup_recovery traj_lead=%.2fs start_escape=%.2fm "
                 "diag_verbose=%d motion_enabled=%d",
-                stuck_window_, max_stuck_retry_, max_escape_total_,
-                escape_distance_, escape_duration_,
-                max_consecutive_plan_fail_, replan_retry_min_, replan_retry_max_,
                 traj_clock_max_lead_, start_escape_max_offset_,
                 static_cast<int>(diag_verbose_), static_cast<int>(motion_enabled_));
   }
@@ -449,7 +387,7 @@ namespace scan_planner
     if (planNextWaypoint())
     {
       // 首个航点成就一个"新任务"：进入 running。
-      //   后续航点由 EXEC_TRAJ 推进，不重复 arm（否则会清掉失败计数与退避）。
+      //   后续航点由 EXEC_TRAJ 推进，不重复 arm（否则会清掉失败计数）。
       beginLogicalTask();
       armPlannerStatus();
       // 成功 → 切换到“生成新轨迹”状态
@@ -559,7 +497,7 @@ namespace scan_planner
     //   adjustGlobalTargetIfOccupied（会调整任务终点）之前做。
     //   原来目标级状态在 adjust 之后被无条件清零，等于把刚算出的结果（旧逻辑）
     //   全部抹掉；现在由 adjust 更新实际终点，不再依赖这些标记。
-    //   障碍点 → 永远到不了，最终只能按连续失败放弃。
+    //   障碍点 → 永远到不了，最终由连续规划失败上限进入急停。
     const bool is_new_goal = status_is_stop_ || !status_goal_valid_ ||
                              (end_pt_ - status_goal_ref_).norm() > status_goal_change_eps_;
     if (is_new_goal)
@@ -609,14 +547,6 @@ namespace scan_planner
       // 标记“已有目标”“这是一个新目标”
       have_target_ = true;
       have_new_target_ = true;
-      // 【V9】新目标必须清掉上一轮的失败计数，否则 finishProcess 会立刻把
-      //   新任务打成后撤/急停（pathCallback 的 P23 已这么做，这里要对齐）。
-      replan_fail_count_ = 0;
-      stuck_retry_count_ = 0;
-      escape_active_ = false;
-      escape_strategy_ = 0;
-      escape_total_ = 0;
-      exec_no_progress_ = false;
       // mode1/mode2 的目标点直接就是 world 系坐标，无需等参考 TF
       status_target_valid_ = true;
       // 到达判定基准 = 本次任务的真实最终目标。
@@ -811,8 +741,6 @@ namespace scan_planner
     RCLCPP_INFO(node_->get_logger(), "[navi_mode=%d] Planning to waypoint %d/%zu: [%.2f, %.2f, %.2f]",
                 navi_mode_, current_wp_ + 1, active_waypoints_.size(), end_pt_(0), end_pt_(1), end_pt_(2));
 
-    // 新航点：清除重试退避，第一次尝试立即进行
-    resetPlanRetry();
     return true;
   }
 
@@ -1055,36 +983,10 @@ namespace scan_planner
     // 成功 → 按当前状态切到“生成新轨迹”或“重新规划”
     if (success)
     {
-      // 方案 A：等待全局重规划期间收到可用路径 → 解除等待，继续同一任务。
-      //   目标未变时 status_new_goal=false，不会递增 task_id。
-      if (global_replan_waiting_)
-      {
-        clearGlobalReplanWait();
-        status_reason_ = ReplanFailure::NONE;
-        status_reasons_.clear();
-        RCLCPP_INFO(node_->get_logger(),
-                    "[fsm] event=global_replan_wait_resolved rid=%llu",
-                    static_cast<unsigned long long>(replan_rid_));
-      }
-      // 【P23】新全局路径必须强制替换旧目标/旧失败状态，
-      //   否则 REPLAN_TRAJ 里的 close_to_goal 循环会继续沿用旧 end_pt_。
+      // 新全局路径必须强制替换旧目标/旧失败状态。
       have_target_ = true;
       have_new_target_ = true;
-      replan_fail_count_ = 0;
-      stuck_retry_count_ = 0;
-      escape_active_ = false;
-      escape_strategy_ = 0;
-      // 【V9 补充】escape_total_ 也必须清：它是"全局后撤次数上限"（max_escape_total）。
-      //   若不清，上一轮任务用满 6 次后撤后，新目标来了连一次后撤都不允许，
-      //   startBackupEscape 直接返回 false → finishProcess 立刻放弃任务。
-      //   waypointCallback（mode1/2）一直是清的，这里原本漏了。
-      escape_total_ = 0;
-      exec_no_progress_ = false;
-      exec_progress_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
       status_is_stop_ = false;
-      // 【V9】与 waypointCallback 对齐：新路径要清掉上一轮的失败/脱困计数
-      plan_retry_fails_ = 0;
-      last_plan_attempt_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
       // 只有“真正的新目标”才清掉到达判定缓存；重复收到同一条路径
       // （外部全局规划器可能周期性重发）不应该反复重置去抖计时。
       if (status_new_goal)
@@ -1209,41 +1111,6 @@ namespace scan_planner
     odom_orient_.x() = msg->pose.pose.orientation.x;
     odom_orient_.y() = msg->pose.pose.orientation.y;
     odom_orient_.z() = msg->pose.pose.orientation.z;
-
-    // 【P21】记录实际走过的路径，供卡住后沿原路后撤（比“当前朝向正后方”可靠）
-    {
-      constexpr double kHistoryStep = 0.03;  // 每 3 cm 记一个点
-      constexpr double kHistoryMax = 2.0;    // 最多保留 2 m
-      if (odom_history_.empty())
-      {
-        odom_history_.push_back(odom_pos_);
-      }
-      else
-      {
-        const double step = (odom_pos_ - odom_history_.back()).norm();
-        if (step > 0.5)
-        {
-          // 定位跳变/重置：旧历史不再可信
-          odom_history_.clear();
-          odom_history_.push_back(odom_pos_);
-        }
-        else if (step >= kHistoryStep)
-        {
-          odom_history_.push_back(odom_pos_);
-          double total = 0.0;
-          for (size_t i = odom_history_.size() - 1; i > 0; --i)
-          {
-            total += (odom_history_[i] - odom_history_[i - 1]).norm();
-            if (total > kHistoryMax)
-            {
-              odom_history_.erase(odom_history_.begin(),
-                                  odom_history_.begin() + static_cast<std::ptrdiff_t>(i - 1));
-              break;
-            }
-          }
-        }
-      }
-    }
 
     // 标记“已收到里程计”——这是状态机从 INIT 走出来的前提条件
     have_odom_ = true;
@@ -1371,14 +1238,7 @@ namespace scan_planner
 
     // 原有逻辑：底盘原地转向 / 外部未使能期间 → 冻结轨迹时钟
     if (execution_frozen_ || !motion_enabled_)
-    {
       info->start_time_ += rclcpp::Duration::from_seconds(dt);
-      // 【同一把尺子】hard_cap 用的是"墙钟自提交以来的秒数"，冻结期间也不该计入：
-      //   否则原地转向 / 长时禁能累积够 duration + finish_timeout_extra_ 后，
-      //   一恢复就被判"执行超时"（一次无谓的 STUCK_RETRY，重试用满还会去后撤/放弃）。
-      if (traj_commit_wall_.nanoseconds() != 0)
-        traj_commit_wall_ += rclcpp::Duration::from_seconds(dt);
-    }
   }
 
   // 收到新目标时进入 running；若之前是 goal_reached，这里把它重置。
@@ -1387,31 +1247,17 @@ namespace scan_planner
     // 终态 error 下不再启动新任务（正常调用链已经在入口拦截，这里是最后一道防线）。
     if (status_fatal_)
       return;
-    // 新目标：清除重试退避，第一次尝试立即进行
-    resetPlanRetry();
     // 【V5】新目标意味着"上一轮失败太多"的语义已失效：
     //   若不清掉，EMERGENCY_STOP 的 need_hover_stop_ 分支会立刻把新目标丢掉。
     need_hover_stop_ = false;
     // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
     status_task_failed_ = false;
     close_to_goal_waiting_ = false;
-    clearGlobalReplanWait();
-    consecutive_plan_fails_ = 0;
     status_have_goal_ = true;
     status_is_stop_ = false;
     resetArrivalCandidate();
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     status_reason_ = ReplanFailure::NONE;
-    exec_progress_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    exec_best_dist_ = 1e9;
-    exec_best_tproj_ = 0.0;
-    exec_no_progress_ = false;
-    stuck_retry_count_ = 0;
-    escape_active_ = false;
-    escape_strategy_ = 0;
-    // 新目标是新局面：全局重规划请求额度重新给满
-    global_replan_requests_ = 0;
-    last_global_replan_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     if (!status_fatal_)
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
     // 任务已正式接管：门控期间缓存的"待应用目标/路径"到此消费完毕
@@ -1462,7 +1308,6 @@ namespace scan_planner
     {
       RCLCPP_INFO(node_->get_logger(),
                   "motion enabled: applying /global_path received while frozen");
-      resetPlanRetry();
       pathCallback(last_global_path_, /*is_resume=*/false);
       if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
       {
@@ -1491,7 +1336,6 @@ namespace scan_planner
                   resume_goal_pt_(0), resume_goal_pt_(1), resume_goal_pt_(2));
       // 冻结期间缓存的新目标 = 新逻辑任务（即使首次重建失败、后续重试成功也不重复计数）
       beginLogicalTask();
-      resetPlanRetry();
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
@@ -1520,7 +1364,6 @@ namespace scan_planner
     if (status_have_goal_ && !have_target_ && last_global_path_ && !last_global_path_->poses.empty())
     {
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning from cached /global_path");
-      resetPlanRetry();
       pathCallback(last_global_path_, /*is_resume=*/true);
       if (have_target_ && hasUsableGlobalTraj())
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
@@ -1532,7 +1375,6 @@ namespace scan_planner
     else if (status_have_goal_ && !have_target_ && have_resume_goal_)
     {
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning to cached goal");
-      resetPlanRetry();
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
@@ -1543,173 +1385,6 @@ namespace scan_planner
                     "motion enabled: cached goal did not yield a usable global traj; "
                     "waiting for a new goal");
     }
-  }
-
-  void SCANReplanFSM::updateExecutionProgress()
-  {
-    const rclcpp::Time now = node_->now();
-    LocalTrajData *info = &planner_manager_->local_data_;
-
-    // 【P21】用“局部目标距离”而不是全局终点距离：
-    //   全局目标可能在 8 m 外，局部轨迹只有 4 m，用全局距离做 5 cm 级判据太粗。
-    const Eigen::Vector3d goal = (local_target_pt_.head<2>().squaredNorm() > 1e-6)
-                                     ? local_target_pt_
-                                     : end_pt_;
-    const double d = (goal.head<2>() - odom_pos_.head<2>()).norm();
-
-    if (exec_progress_time_.nanoseconds() == 0)
-    {
-      exec_progress_time_ = now;
-      exec_best_dist_ = d;
-      exec_best_tproj_ = 0.0;
-    }
-
-    bool progressed = false;
-    // 只有"更靠近目标"才算真正进展（会清掉脱困累计次数）。
-    bool goal_progressed = false;
-    if (d < exec_best_dist_ - stuck_progress_eps_)
-    {
-      exec_best_dist_ = d;
-      progressed = true;
-      goal_progressed = true;
-    }
-
-    // 【P21】轨迹投影进度：真正衡量“这条轨迹有没有在走”。
-    //   只有实际投影向前推进超过 0.02 s 才算有进展。
-    if (info->duration_ > 1e-5)
-    {
-      const double t_hint = std::max(0.0, (now - info->start_time_).seconds());
-      const double t_proj = projectOdomToTrajParam(t_hint);
-      if (t_proj > exec_best_tproj_ + 0.02)
-      {
-        exec_best_tproj_ = t_proj;
-        progressed = true;
-      }
-    }
-
-    if (progressed)
-    {
-      exec_progress_time_ = now;
-      // 只有真正前进才清零重试计数，避免“规划成功但原地不动”无限重试
-      stuck_retry_count_ = 0;
-    }
-    if (goal_progressed)
-    {
-      // 【V13】只有"更靠近目标"才清脱困累计次数与策略序号。
-      //   轨迹投影推进（如后撤挪动一点）不算——否则会无限后撤。
-      escape_strategy_ = 0;
-      escape_total_ = 0;
-      // 真的往前走了 → 说明这轮全局重规划起作用了，额度恢复
-      global_replan_requests_ = 0;
-      // 连续失败计数也在这里清零：这才是"任务确实在推进"的证据。
-      //   （规划成功不算，见 notePlanResult 的说明）
-      consecutive_plan_fails_ = 0;
-    }
-
-    exec_no_progress_ = (now - exec_progress_time_).seconds() >= stuck_window_ &&
-                        odom_vel_.norm() < status_speed_tol_ &&
-                        !execution_frozen_;
-  }
-
-  // 沿实际走过路径回退 distance 米，返回该点（保证是机器人真实走过的位置）
-  bool SCANReplanFSM::getBackupPointAlongHistory(double distance, Eigen::Vector3d &pt, double &used) const
-  {
-    used = 0.0;
-    if (distance <= 0.0 || odom_history_.size() < 2)
-      return false;
-
-    double acc = 0.0;
-    for (size_t i = odom_history_.size() - 1; i > 0; --i)
-    {
-      const Eigen::Vector3d &a = odom_history_[i];
-      const Eigen::Vector3d &b = odom_history_[i - 1];
-      const double seg = (a - b).norm();
-      if (seg < 1e-6)
-        continue;
-      if (acc + seg >= distance)
-      {
-        const double r = (distance - acc) / seg;
-        pt = a + r * (b - a);
-        used = distance;
-        return true;
-      }
-      acc += seg;
-    }
-
-    if (acc >= 0.10)
-    {
-      pt = odom_history_.front();
-      used = acc;
-      return true;
-    }
-    return false;
-  }
-
-  bool SCANReplanFSM::startBackupEscape(const char *reason)
-  {
-    // 反应模式明确禁止任何后撤路径（包括航点模式/其他调用方）
-    if (reactive_mode_)
-      return false;
-    // 进入脱困流程：清除重试退避，脱困结束后立即尝试正常规划
-    resetPlanRetry();
-    if (escape_active_ || escape_strategy_ >= 3)
-      return false;
-    // 【V13】累计后撤次数上限：单次"有位移"不清零，防止无限「重试→后撤→重试」
-    if (max_escape_total_ > 0 && escape_total_ >= max_escape_total_)
-    {
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=backup_budget_exhausted rid=%llu total=%d",
-                  static_cast<unsigned long long>(replan_rid_), escape_total_);
-      return false;
-    }
-
-    static const double kScale[3] = {1.0, 0.6, 1.4};
-    const double want = std::max(0.10, escape_distance_ * kScale[escape_strategy_ % 3]);
-
-    Eigen::Vector3d pt;
-    double used = 0.0;
-    if (getBackupPointAlongHistory(want, pt, used))
-    {
-      escape_target_pt_ = pt;
-      if (used + 1e-3 < want)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "[fsm] event=backup_history_short rid=%llu used=%.2fm want=%.2fm",
-                    static_cast<unsigned long long>(replan_rid_), used, want);
-      }
-    }
-    else
-    {
-      const double yaw = getOdomYaw();
-      escape_target_pt_ = odom_pos_ -
-                          Eigen::Vector3d(std::cos(yaw), std::sin(yaw), 0.0) * want;
-      escape_target_pt_(2) = odom_pos_(2);
-      used = want;
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=backup_heading_fallback rid=%llu dist=%.2fm",
-                  static_cast<unsigned long long>(replan_rid_), used);
-    }
-
-    if (!planner_manager_ ||
-        !planner_manager_->EscapeBackup(odom_pos_, escape_target_pt_, escape_duration_))
-      return false;
-
-    publishCurrentTrajectory();
-    escape_active_ = true;
-    escape_start_pos_ = odom_pos_;
-    traj_commit_wall_ = node_->now();
-    stuck_retry_count_ = 0;
-    ++escape_total_;
-    ++backup_count_;
-
-    RCLCPP_WARN(node_->get_logger(),
-                "[fsm] event=backup_start rid=%llu reason=%s dist=%.2fm duration=%.2fs "
-                "requested=%.1fs to=(%.2f,%.2f,%.2f)",
-                static_cast<unsigned long long>(replan_rid_), reason, used,
-                planner_manager_->local_data_.duration_, escape_duration_,
-                escape_target_pt_(0), escape_target_pt_(1), escape_target_pt_(2));
-    changeFSMExecState(EXEC_TRAJ, "STUCK_ESCAPE");
-    return true;
   }
 
   void SCANReplanFSM::publishCurrentTrajectory()
@@ -1773,8 +1448,7 @@ namespace scan_planner
     // "有问题但可自恢复"：只用于 JSON 的 problem / problem_since_s，不参与状态判定。
     //   含 resume 重建重试——此时任务仍是 running，但上层应该能看出"它在重试"。
     const bool problem = isRecoverableProblem(
-        replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
-        exec_state_ == EMERGENCY_STOP, global_replan_waiting_);
+        replan_fail_count_ != 0, resume_rebuild_pending_, exec_state_ == EMERGENCY_STOP);
 
     // 到达判定只在"正常执行"这一层才需要算（其它分支用不到，也不该动计时器）：
     // 分「进入候选」与「候选保持」两段，加滞回 + 目标点快照。
@@ -1788,8 +1462,7 @@ namespace scan_planner
       resetArrivalCandidate();
 
     const bool run_arrival_check = !in.fatal && !in.task_failed && !in.externally_stopped &&
-                                   in.has_task && !in.reached && in.target_valid &&
-                                   !global_replan_waiting_;
+                                   in.has_task && !in.reached && in.target_valid;
     if (run_arrival_check)
     {
       const double speed_now = odom_vel_.norm();
@@ -2022,8 +1695,7 @@ namespace scan_planner
     // 故障持续时长（秒）：problem 由"有失败计数或处于急停"定义。
     //   上层可据此自行决定"多久不恢复该报警"——状态话题本身不做时间推断。
     const bool problem = isRecoverableProblem(
-        replan_fail_count_ != 0, plan_retry_fails_ > 0, resume_rebuild_pending_,
-        exec_state_ == EMERGENCY_STOP, global_replan_waiting_);
+        replan_fail_count_ != 0, resume_rebuild_pending_, exec_state_ == EMERGENCY_STOP);
     double problem_since_s = 0.0;
     if (problem && status_problem_since_.nanoseconds() != 0)
       problem_since_s = std::max(0.0, (node_->now() - status_problem_since_).seconds());
@@ -2048,10 +1720,8 @@ namespace scan_planner
     json += ",\"rid\":" + std::to_string(replan_rid_);
     json += ",\"traj_id\":" + std::to_string(planner_manager_ ? planner_manager_->local_data_.traj_id_ : -1);
     json += ",\"replan_fail\":" + std::to_string(replan_fail_count_);
-    json += ",\"retry\":" + std::to_string(plan_retry_fails_);
     json += ",\"last_reason\":\"" + std::string(replanFailureToString(status_reason_)) + "\"";
     json += ",\"degrade\":" + std::to_string(degrade_count_);
-    json += ",\"backup\":" + std::to_string(backup_count_);
     json += ",\"plan_ms_last\":" + std::to_string(plan_ms_last_);
     // 单发事件的粘性记录：failed / goal_reached 只发一帧，晚订阅者也能从这里看到
     json += ",\"fail_events\":" + std::to_string(task_fail_events_);
@@ -2121,8 +1791,6 @@ namespace scan_planner
     json += ",\"replan_ok\":" + std::to_string(replan_ok_);
     json += ",\"replan_fail\":" + std::to_string(replan_total_ - replan_ok_);
     json += ",\"degrade\":" + std::to_string(degrade_count_);
-    json += ",\"backup\":" + std::to_string(backup_count_);
-    json += ",\"backup_short\":" + std::to_string(backup_short_count_);
     json += ",\"last_reason\":\"" + std::string(replanFailureToString(status_reason_)) + "\"";
     json += ",\"plan_ms_last\":" + std::to_string(plan_ms_last_);
     json += ",\"plan_ms_avg\":" + std::to_string(avg);
@@ -2140,15 +1808,13 @@ namespace scan_planner
     const double avg = plan_ms_n_ ? plan_ms_sum_ / static_cast<double>(plan_ms_n_) : 0.0;
     RCLCPP_INFO(node_->get_logger(),
                 "[sys] event=%s uptime=%.1fs state=%s replans=%llu ok=%llu fail=%llu "
-                "degrade=%llu backup=%llu backup_short=%llu last_reason=%s "
+                "degrade=%llu last_reason=%s "
                 "plan_ms_last=%.1f avg=%.1f max=%.1f",
                 event, uptime, gateStatusName(statusInnerState()).c_str(),
                 static_cast<unsigned long long>(replan_total_),
                 static_cast<unsigned long long>(replan_ok_),
                 static_cast<unsigned long long>(replan_total_ - replan_ok_),
                 static_cast<unsigned long long>(degrade_count_),
-                static_cast<unsigned long long>(backup_count_),
-                static_cast<unsigned long long>(backup_short_count_),
                 replanFailureToString(status_reason_), plan_ms_last_, avg, plan_ms_max_);
   }
 
@@ -2292,24 +1958,11 @@ namespace scan_planner
     // 参考 TF 的停机/跳变状态属于"这一次执行"：暂停后轨迹已清，恢复会重建任务，
     //   必须一起复位（见 resetReferenceTfStopState，含参考系跳变检测的基准）。
     resetReferenceTfStopState();
-    // 轨迹墙钟锚点跟着轨迹一起作废：resume 会重新规划一条并重新打点，
-    //   留着旧锚点会让 hard_cap 把"暂停时长"算进执行时间。
-    traj_commit_wall_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
     // 暂停时若正处于"等到达判定"，恢复后该标志会残留并让主循环每拍提前 return。
     //   resume 会重建任务；这里是"重新开始"，等待态必须一并清掉。
     close_to_goal_waiting_ = false;
-    // 【V8】脱困/失败状态必须一起清：否则它们会泄漏到 resume，
-    //   replan_fail_count_ 超限时 resume 后第一拍就被 finishProcess 打成后撤/急停。
-    escape_active_ = false;
-    escape_strategy_ = 0;
-    escape_total_ = 0;
-    stuck_retry_count_ = 0;
-    replan_fail_count_ = 0;
-    exec_no_progress_ = false;
-    exec_progress_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    resetPlanRetry();
     need_hover_stop_ = false;
     // 清局部轨迹
     planner_manager_->local_data_.duration_ = 0.0;
@@ -2334,7 +1987,7 @@ namespace scan_planner
   //     ② 参考 TF 不可用 && 有 world 系路径快照 → 直接用快照拟合全局轨迹，不再需要 TF
   //     ③ 有锁存的任务目标（mode1/2 主路径，也覆盖前两级都失败的情况）
   //   重建成功 → running（GEN_NEW_TRAJ）；
-  //   重建不出来 → 也回 running，只是带 resume_rebuild_pending_ 进入退避重试，
+  //   重建不出来 → 也回 running，只是带 resume_rebuild_pending_ 进入重建重试，
   //     由 execFSMCallback 反复重建、预算（resume_rebuild_fails_）用尽后才 abandonMission 收尾。
   //   —— resume 是"继续"动作，不是一次规划尝试，所以绝不在这里直接判 failed。
   void SCANReplanFSM::applyExternalResume()
@@ -2349,8 +2002,7 @@ namespace scan_planner
     // 若暂停前就在急停，恢复后重新开始计算急停超时（pause 时长不计入）。
     if (exec_state_ == EMERGENCY_STOP)
       emergency_stop_since_ = node_->now();
-    // 恢复：清除重试退避，立即尝试规划
-    resetPlanRetry();
+    // 恢复：立即尝试规划
     if (!status_fatal_)
       status_reasons_.clear();  // 终态 error 后保留原因，供上报
 
@@ -2373,7 +2025,7 @@ namespace scan_planner
 
     // 【状态语义】resume 只负责把任务从 stopped 放回 running：
     //   能重建出目标就继续执行；重建不出来**也不在这里判 failed**——resume 是"继续"
-    //   动作，不是一次规划尝试。失败必须由任务进行中的重试/看门狗来判
+    //   动作，不是一次规划尝试。失败必须由任务进行中的重建重试来判
     //   （见 execFSMCallback 的 resume 重建重试：有独立预算，用尽才 abandonMission）。
     if (resumeAsArrivalIfAtGoal())
     {
@@ -2388,15 +2040,15 @@ namespace scan_planner
       return;
     }
 
-    // 重建不出来但任务还在：回 running，带退避重试（预算 = max_consecutive_plan_fail）
+    // 重建不出来但任务还在：回 running，由主循环继续尝试重建
     changeFSMExecState(WAIT_TARGET, "RESUME_PENDING");
-    armPlannerStatus();             // 先清计数（重试预算起点）并立即发 running
+    armPlannerStatus();             // 先清任务状态并立即发 running
     resume_rebuild_pending_ = true; // armPlannerStatus 会清它，所以必须在后面置位
     setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
     RCLCPP_WARN(node_->get_logger(),
                 "External RESUME: target not rebuilt yet; retrying in running "
                 "(rebuild attempts budget = %d)",
-                max_consecutive_plan_fail_);
+                kMaxResumeRebuildAttempts);
   }
 
   // 重建本任务的全局参考轨迹（resume 首次尝试与"resume 重建重试"共用，保证判定一致）。
@@ -2832,62 +2484,6 @@ namespace scan_planner
     return std::pair<int, FSM_EXEC_STATE>(continuously_called_times_, exec_state_);
   }
 
-  // 【重试节流】本拍是否允许再尝试一次规划。
-  //   失败后 FSM 会留在原状态（GEN_NEW_TRAJ / REPLAN_TRAJ），主循环 10 ms 一拍就再来一次，
-  //   而两次之间位置/地图/目标都没变，注定失败。间隔按连续失败次数翻倍：
-  //   min×2^(fails-1)，封顶 max，成功清零（0.2 → 0.4 → 0.8 → 1.0 …）。
-  //   具体算法在 plan_manage/replan_retry.h（有独立单测）。
-  bool SCANReplanFSM::planAttemptAllowed()
-  {
-    // 反应模式：每次主循环都允许尝试，不做退避
-    if (reactive_mode_)
-      return true;
-    if (!replan_retry_enable_)
-      return true;
-    if (last_plan_attempt_.nanoseconds() == 0)
-      return true;
-    const double elapsed = (node_->now() - last_plan_attempt_).seconds();
-    return replanRetryAllowed(true, elapsed, plan_retry_fails_,
-                              replan_retry_min_, replan_retry_max_);
-  }
-
-  void SCANReplanFSM::notePlanAttempt()
-  {
-    last_plan_attempt_ = node_->now();
-  }
-
-  void SCANReplanFSM::notePlanResult(bool ok)
-  {
-    if (ok)
-    {
-      plan_retry_fails_ = 0;
-      // 成功后不保留冷却：下一次（例如安全重规划）应立即允许
-      last_plan_attempt_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-      // 注：status_task_failed_ 是单发事件，由 abandonMission/updatePlannerStatus 处理，
-      //     这里不需要（也不应该）主动清——否则可能吞掉刚判定的失败上报。
-      // 注意：consecutive_plan_fails_ **不在这里清零**。
-      //   实测（目标在障碍里）会出现"规划出 4~5 个控制点的短轨迹 → ok=1 →
-      //   走一点 → 再 optimize_failed"的循环，success 每几秒就出现一次。
-      //   若按 success 清零，这个兜底永远不会触发。
-      //   真正的"有出路"证据是**执行有真实进展**（更靠近目标），
-      //   清零放在 updateExecutionProgress 的 goal_progressed 分支。
-    }
-    else
-    {
-      plan_retry_fails_ = std::min(plan_retry_fails_ + 1, 100);
-      consecutive_plan_fails_ = std::min(consecutive_plan_fails_ + 1, 1000000);
-    }
-  }
-
-  void SCANReplanFSM::resetPlanRetry()
-  {
-    plan_retry_fails_ = 0;
-    last_plan_attempt_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 注意：故意**不**清 consecutive_plan_fails_。
-    //   resetPlanRetry 在"每次重试/脱困/恢复"时都会被调用；若在那里清零，
-    //   "失败→脱困→再失败"的循环就永远攒不到上限，兜底会失效。
-  }
-
   // 放弃当前任务：清目标、清轨迹、复位到达判定，并让状态话题回到 idle。
   //   give-up（STUCK_GIVEUP）与"失败太多"的急停退出都走这里。
   //   关键点：status_have_goal_ 必须一起清，否则 updatePlannerStatus 会一直报 running。
@@ -2896,11 +2492,9 @@ namespace scan_planner
     if (stop_traj_on_finish_ && have_odom_)
       callEmergencyStop(odom_pos_);
     // 若停车轨迹都分配失败，callEmergencyStop 已置 status_fatal_（进程内终态）。
-    //   此时必须立刻停手：继续往下会发 failed 覆盖 error，并调用
-    //   requestGlobalReplan 再分配内存（堆已不可用）。FSM 的目标语义已无意义。
+    //   此时必须立刻停手：继续往下会发 failed 覆盖 error。FSM 的目标语义已无意义。
     if (status_fatal_)
     {
-      clearGlobalReplanWait();
       have_target_ = false;
       have_new_target_ = false;
       trigger_ = false;
@@ -2916,56 +2510,11 @@ namespace scan_planner
       return;
     }
 
-    // 方案 A：卡死 / 连续失败且当前是 mode3 时，先不判 failed。
-    //   保留任务目标（status_have_goal_/mission_goal_pt_/status_goal_ref_），
-    //   向全局规划器发 /goal_3d，等它回一条到同一目标的 /global_path。
-    //   等待期间状态是 running + problem，超时/请求失败才进入下面的 failed 收尾。
-    const bool wait_for_global =
-        !reactive_mode_ &&
-        (std::string(reason) == "STUCK_GIVEUP" ||
-         std::string(reason) == "CONSECUTIVE_FAIL_LIMIT") &&
-        navi_mode_ == NAVI_MODE::REFERENCE_PATH && status_have_goal_;
-    bool global_replan_attempted = false;
-    if (wait_for_global)
-    {
-      // 先立具体原因，等待期间 JSON 的 reason 用它。
-      if (status_reason_ == ReplanFailure::NONE)
-      {
-        if (std::string(reason) == "STUCK_GIVEUP")
-          setStatusReason(ReplanFailure::STUCK_GIVEUP);
-        else
-          setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
-      }
-      global_replan_attempted = true;
-      if (requestGlobalReplan(reason))
-      {
-        beginGlobalReplanWait(reason);
-        return;
-      }
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=global_replan_wait_unavailable reason=%s; failing task",
-                  reason);
-    }
-
-    // 非等待路径（正常到达/其它失败/急停收尾）必须清掉等待标记，避免残留。
-    clearGlobalReplanWait();
     have_target_ = false;
     have_new_target_ = false;
     trigger_ = false;
     need_hover_stop_ = false;
-    stuck_retry_count_ = 0;
-    // 【问题4修正】放弃任务时把两个失败计数器一起清零。
-    //   原来只清 stuck_retry_count_，导致 replan_fail_count_ 残留：
-    //   若它已累积到接近 max_replan_fail_count_，下一个任务一开始就可能立刻
-    //   触发脱困后撤，或直接被判定为"失败太多"。
-    replan_fail_count_ = 0;
-    consecutive_plan_fails_ = 0;
     memory_error_latched_ = false;
-    // 脱困状态也必须复位：否则 escape_active_ 残留会让下一条轨迹被当成
-    //   "后撤轨迹"整段劫持（EXEC_TRAJ 的 escape 分支会提前 return）。
-    escape_active_ = false;
-    escape_strategy_ = 0;
-    escape_total_ = 0;
 
     // 目标已清空：到达判定与运行状态都必须失效
     status_have_goal_ = false;
@@ -2994,7 +2543,7 @@ namespace scan_planner
                              std::string(reason) == "WAYPOINTS_DONE" ||
                              std::string(reason) == "CLOSE_TO_GOAL";
 
-    // 【失败终止统一判定】三处放弃出口（连续失败超限 / 卡死放弃 / 急停退出）
+    // 【失败终止统一判定】各放弃出口（规划失败超限 / 急停退出 / resume 失败）
     //   都在这里收敛，不给调用点各打补丁，将来新增出口也不会漏。
     status_task_failed_ = !normal_done;
     if (status_task_failed_)
@@ -3040,187 +2589,9 @@ namespace scan_planner
         if (publishPlannerStatusSafe("failed"))
           status_task_failed_ = false;
       }
-      // 非正常结束（卡死放弃 / 连续失败 / 急停退出）：请全局规划器从
-      //   机器人当前位置重规划一条到原目标的路径，避免无限停在 WAIT_TARGET。
-      //   正常完成不请求；RESUME/RESUME_FAILED 走的是另一条路径，不会到这里。
-      //   方案 A 的 path 已经在上面的等待分支尝试过，避免重复请求。
-      // 【快速验证】反应模式关闭全局重规划请求。
-      if (!reactive_mode_ && !global_replan_attempted)
-        requestGlobalReplan(reason);
     }
 
-    // 【重置任务级目标状态】必须放在 requestGlobalReplan 之后：
-    //   目标状态在失败收尾时清理。
-    //   提前清掉会改变这条既有行为。
     clearMissionGoalState();
-  }
-
-  // 方案 A：已发出 /goal_3d，保留任务目标，进入“等待全局重规划”态。
-  //   等待期间不是 failed：状态话题仍是 running，problem=true，reason 用
-  //   stuck_giveup / max_replan_fail；收到可用 /global_path 后继续同一 task_id。
-  void SCANReplanFSM::beginGlobalReplanWait(const char *reason)
-  {
-    global_replan_waiting_ = true;
-    global_replan_wait_since_ = node_->now();
-    // 同一任务继续：保留/补齐 goal 快照，避免路径回调把同一目标当成新 task。
-    if (!status_goal_valid_ && mission_goal_pt_.allFinite())
-    {
-      status_goal_ref_ = mission_goal_pt_;
-      status_goal_valid_ = true;
-    }
-    resetPlanRetry();
-    // FSM 暂时不再消费旧轨迹；目标本身保留在 status_* / mission_goal_pt_ 中。
-    have_target_ = false;
-    have_new_target_ = false;
-    trigger_ = false;
-    need_hover_stop_ = false;
-    stuck_retry_count_ = 0;
-    // 这两个计数会每拍触发 finishProcess；等待期间必须清零，否则下一拍
-    // 又会走 CONSECUTIVE_FAIL_LIMIT。具体失败原因已保存在 status_reason_。
-    replan_fail_count_ = 0;
-    consecutive_plan_fails_ = 0;
-    memory_error_latched_ = false;
-    escape_active_ = false;
-    escape_strategy_ = 0;
-    close_to_goal_waiting_ = false;
-    resetArrivalCandidate();
-    status_is_stop_ = false;
-    status_task_failed_ = false;
-    // 让 updatePlannerStatus 下一拍重新开始记录 problem_since_s
-    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 等待期间不接受 resume 的旧任务重放；新 /global_path 会重新建立轨迹
-    resume_rebuild_pending_ = false;
-    resume_rebuild_fails_ = 0;
-    pending_path_ = false;
-    pending_goal_ = false;
-    changeFSMExecState(WAIT_TARGET, "GLOBAL_REPLAN_WAIT");
-    RCLCPP_WARN(node_->get_logger(),
-                "[fsm] event=global_replan_wait reason=%s timeout=%.1fs rid=%llu",
-                reason, global_replan_wait_timeout_,
-                static_cast<unsigned long long>(replan_rid_));
-  }
-
-  // 等待失败/超时：到这里才真正上报 failed，并清掉任务级目标状态。
-  void SCANReplanFSM::finishGlobalReplanWait(const char *reason)
-  {
-    global_replan_waiting_ = false;
-    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    status_task_failed_ = true;
-    // 任务失败：目标、到达判定、FSM 状态全部收口
-    have_target_ = false;
-    have_new_target_ = false;
-    trigger_ = false;
-    need_hover_stop_ = false;
-    close_to_goal_waiting_ = false;
-    resetArrivalCandidate();
-    status_have_goal_ = false;
-    status_target_valid_ = false;
-    status_is_stop_ = false;
-    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 立即单发 failed；发不出去保留标记，由 updatePlannerStatus 下一拍补发
-    if (publishPlannerStatusSafe("failed"))
-      status_task_failed_ = false;
-    resetReferenceTfStopState();
-    clearResumeLatch();
-    clearMissionGoalState();
-    changeFSMExecState(WAIT_TARGET, reason);
-    RCLCPP_ERROR(node_->get_logger(),
-                 "[fsm] event=global_replan_wait_failed reason=%s detail=%s rid=%llu",
-                 reason, replanFailureToString(status_reason_),
-                 static_cast<unsigned long long>(replan_rid_));
-  }
-
-  void SCANReplanFSM::clearGlobalReplanWait()
-  {
-    global_replan_waiting_ = false;
-    global_replan_wait_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-  }
-
-  // 异常终止后请求全局规划器重规划。
-  //   全局规划器（订阅 /goal_3d、发布 /global_path）用自己的实时里程计作起点，
-  //   所以这里只给目标点；坐标系交给它用 TF 转成 map。
-  bool SCANReplanFSM::requestGlobalReplan(const char *reason)
-  {
-    if (!global_replan_enable_ || !goal_request_pub_)
-      return false;
-    // 没有订阅者时 /goal_3d 发出去也不会有人回 /global_path。
-    //   方案 A 的等待态依赖这个前提；直接判失败，避免空等超时。
-    if (goal_request_pub_->get_subscription_count() == 0)
-    {
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=global_replan_no_subscriber reason=%s; fail immediately",
-                  reason);
-      return false;
-    }
-    // 没有可信目标就不发（例如目标从未成功换算到 world 系），
-    if (!mission_goal_pt_.allFinite() || mission_goal_pt_.squaredNorm() < 1e-6)
-      return false;
-    // 目标已被截断（整条全局路径都被占、只能走到最后一个可达点）→ 不请求。
-    //   截断的语义就是"沿这条全局路径到不了终点"，再让全局规划器算一遍
-    //   结果不会变（地图没变），只会白白消耗请求额度。
-    //   注意与降级区分：降级时 mission_goal_pt_ 已改写成**可达**的落点，
-    //   此时请求是合理的；截断时它仍是原始不可达目标，请求必然失败。
-    // 同一目标的请求次数上限：用尽后停手，等人工介入
-    if (global_replan_requests_ >= global_replan_max_requests_)
-    {
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=global_replan_exhausted reason=%s count=%d/%d",
-                  reason, global_replan_requests_, global_replan_max_requests_);
-      return false;
-    }
-    // 最小间隔：防止异常路径在同一时刻连续触发多次
-    const rclcpp::Time now = node_->now();
-    if (last_global_replan_time_.nanoseconds() != 0 &&
-        (now - last_global_replan_time_).seconds() < global_replan_min_interval_)
-      return false;
-
-    // 注意：计数与时间戳在"确实发出去之后再更新"（见下方），
-    //   否则发布失败也会消耗额度。
-
-    // z 用机器人当前高度（里程计给出的机体中心高度），不用 mission_goal_pt_ 的 z：
-    //   mission_goal_pt_ 来自上游 /global_path 的末点，而那条路径的 z 与真实地面
-    //   存在偏移（实测偏差可达 1.2 m）。全局规划器按 snap_vertical_tolerance(1.0 m)
-    //   把目标吸附到地形节点，z 偏差过大会直接报 goal_not_traversable 并回空路径。
-    //   对地面机器人，目标点的 (x,y) 才是有意义的，z 取当前位置即可。
-    //   注意：这里**不能**再加 body_height —— odom 的 z 已是机体中心高度，
-    //   而 body_height 的语义是"把上游给的地面高度抬到机体中心"，两者叠加会重复抬高。
-    const double goal_z = odom_pos_.z();
-    // 构造消息 + publish 都可能分配内存（序列化缓冲）。本函数被 abandonMission
-    //   在"收尾"路径上调用，可能正处于内存紧张状态；失败只放弃本次请求即可，
-    //   不能让异常打穿节点。
-    try
-    {
-      geometry_msgs::msg::PoseStamped goal;
-      goal.header.stamp = now;
-      goal.header.frame_id = global_goal_frame_;
-      goal.pose.position.x = mission_goal_pt_.x();
-      goal.pose.position.y = mission_goal_pt_.y();
-      goal.pose.position.z = goal_z;
-      goal.pose.orientation.w = 1.0;
-      goal_request_pub_->publish(goal);
-    }
-    catch (const std::bad_alloc &)
-    {
-      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                            "[fsm] event=global_replan_publish_failed rid=%llu reason=bad_alloc",
-                            static_cast<unsigned long long>(replan_rid_));
-      return false;
-    }
-
-    // 发布成功后才记账：失败（上面 return false）不应消耗请求额度。
-    ++global_replan_requests_;
-    last_global_replan_time_ = now;
-
-    RCLCPP_WARN(node_->get_logger(),
-                "[fsm] event=global_replan_request reason=%s count=%d/%d "
-                "goal=(%.2f,%.2f,%.2f) z_src=robot_z(%.2f) "
-                "mission_z=%.2f frame=%s rid=%llu",
-                reason, global_replan_requests_, global_replan_max_requests_,
-                mission_goal_pt_.x(), mission_goal_pt_.y(), goal_z,
-                odom_pos_.z(), mission_goal_pt_.z(),
-                global_goal_frame_.c_str(),
-                static_cast<unsigned long long>(replan_rid_));
-    return true;
   }
 
   // 全局轨迹是否可用于规划：navi_mode=3 的 resume 必须等参考轨迹真正建好，
@@ -3347,58 +2718,19 @@ namespace scan_planner
       }
     }
 
-    // 【方案 A】等待全局重规划：任务保持 running + problem，不推进 FSM。
-    //   收到可用路径时 pathCallback 会 clearGlobalReplanWait；这里再做一次兜底，
-    //   并用 global_replan_wait_timeout_ 超时收口为 failed。
-    if (global_replan_waiting_ && exec_state_ != EMERGENCY_STOP)
-    {
-      if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
-      {
-        clearGlobalReplanWait();
-        status_reason_ = ReplanFailure::NONE;
-        status_reasons_.clear();
-      }
-      else
-      {
-        const double waited =
-            global_replan_wait_since_.nanoseconds() == 0
-                ? 0.0
-                : (node_->now() - global_replan_wait_since_).seconds();
-        if (waited > global_replan_wait_timeout_)
-        {
-          RCLCPP_ERROR(node_->get_logger(),
-                       "[fsm] event=global_replan_wait_timeout waited=%.1fs rid=%llu",
-                       waited, static_cast<unsigned long long>(replan_rid_));
-          finishGlobalReplanWait("GLOBAL_REPLAN_WAIT_TIMEOUT");
-          return;
-        }
-        return;
-      }
-    }
-
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
-    //   按重试退避（planAttemptAllowed）反复重建，成功即接回任务。
-    //   这样 failed 的判定点在"任务进行中"，而不是 resume 那一瞬间；
-    //   TF 恢复、瞬时故障消失后任务能自己接上（而不是空跑 N 次然后判死）。
-    //
-    //   预算用 resume_rebuild_fails_（上限复用 max_consecutive_plan_fail_），
-    //   与 consecutive_plan_fails_ 分开：这些"重建"不是一次规划尝试，
-    //   混进"连续规划失败"会污染统计，也会让 finishProcess 的兜底提前误触发。
+    //   主循环继续尝试重建，成功即接回任务。
+    //   重建本身是参数/地图/TF 状态恢复问题，不应借用规划失败计数。
     if (resume_rebuild_pending_)
     {
-      // 只有"目标已换算 + 全局轨迹真正可用"才算重建完成。
-      //   仅凭 have_target_ 会在 pathCallback 成功但 TF 不可用时提前清掉重试标记。
       if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
       {
-        // 别的路径（例如暂停期间收到的新路径被 pending_path 应用）已经把任务重建好了
         resume_rebuild_pending_ = false;
         resume_rebuild_fails_ = 0;
       }
       else
       {
-        // 【先判预算】重建失败到上限 → 任务确实无法继续，走统一收尾（单发 failed）
-        if (max_consecutive_plan_fail_ > 0 &&
-            resume_rebuild_fails_ >= max_consecutive_plan_fail_)
+        if (resume_rebuild_fails_ >= kMaxResumeRebuildAttempts)
         {
           RCLCPP_ERROR(node_->get_logger(),
                        "[fsm] event=resume_rebuild_exhausted rid=%llu fails=%d",
@@ -3408,42 +2740,33 @@ namespace scan_planner
           return;
         }
 
-        if (planAttemptAllowed())
+        if (resumeAsArrivalIfAtGoal())
         {
-          notePlanAttempt();
-          if (resumeAsArrivalIfAtGoal())
-          {
-            resume_rebuild_pending_ = false;
-            resume_rebuild_fails_ = 0;
-            resetPlanRetry();
-            status_reason_ = ReplanFailure::NONE;
-            status_reasons_.clear();
-            return;
-          }
-          if (rebuildTaskTarget())
-          {
-            const int tries = resume_rebuild_fails_;
-            resume_rebuild_pending_ = false;
-            resume_rebuild_fails_ = 0;
-            resetPlanRetry();
-            status_reason_ = ReplanFailure::NONE;
-            status_reasons_.clear();
-            changeFSMExecState(GEN_NEW_TRAJ, "RESUME_REBUILT");
-            RCLCPP_INFO(node_->get_logger(),
-                        "[fsm] event=resume_rebuilt rid=%llu retried=%d",
-                        static_cast<unsigned long long>(replan_rid_), tries);
-            return;
-          }
-          // 这一轮没成功：只推进"重建重试"的退避与预算，不碰规划失败计数
-          ++resume_rebuild_fails_;
-          plan_retry_fails_ = std::min(plan_retry_fails_ + 1, 100);
-          setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
-          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                               "[fsm] event=resume_rebuild_retry rid=%llu fails=%d/%d",
-                               static_cast<unsigned long long>(replan_rid_),
-                               resume_rebuild_fails_, max_consecutive_plan_fail_);
+          resume_rebuild_pending_ = false;
+          resume_rebuild_fails_ = 0;
+          status_reason_ = ReplanFailure::NONE;
+          status_reasons_.clear();
+          return;
         }
-        // 还在退避或等待下一次重试：本拍不推进 FSM
+        if (rebuildTaskTarget())
+        {
+          const int tries = resume_rebuild_fails_;
+          resume_rebuild_pending_ = false;
+          resume_rebuild_fails_ = 0;
+          status_reason_ = ReplanFailure::NONE;
+          status_reasons_.clear();
+          changeFSMExecState(GEN_NEW_TRAJ, "RESUME_REBUILT");
+          RCLCPP_INFO(node_->get_logger(),
+                      "[fsm] event=resume_rebuilt rid=%llu retried=%d",
+                      static_cast<unsigned long long>(replan_rid_), tries);
+          return;
+        }
+        ++resume_rebuild_fails_;
+        setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                             "[fsm] event=resume_rebuild_retry rid=%llu fails=%d/%d",
+                             static_cast<unsigned long long>(replan_rid_),
+                             resume_rebuild_fails_, kMaxResumeRebuildAttempts);
         return;
       }
     }
@@ -3506,7 +2829,7 @@ namespace scan_planner
       }
 
       // 【超时兜底】到达判定可能永远不成立（机器人被卡住/漂移/目标基准变化），
-      //   而本分支会每拍提前 return，FSM 就此停摆且不触发任何看门狗。
+      //   而本分支会每拍提前 return，FSM 就此停摆。
       //   注意语义：超时说明"本任务没能真正到达"，不是"到达"——
       //     所以走 STUCK_GIVEUP 而不是 CLOSE_TO_GOAL，让状态如实上报 failed，
       //     并由 updatePlannerStatus 在下一拍回落 idle。
@@ -3584,12 +2907,6 @@ namespace scan_planner
     // ---- 状态 GEN_NEW_TRAJ：生成一条全新轨迹 ----
     case GEN_NEW_TRAJ:
     {
-      // 【重试节流】同一状态下连续重试时，至少隔 replan_retry_min..max 秒再试一次。
-      //   失败后 FSM 会留在本状态，主循环 10 ms 一拍就再来一次；不节流就是每秒十几次
-      //   注定失败的重规划。用 break 让本拍的收尾逻辑照跑。
-      if (!planAttemptAllowed())
-        break;
-      notePlanAttempt();
       // 先确定起点（默认里程计；有轨迹时用轨迹上的速度/加速度）
       setStartStateFromOdomOrCurrentTraj();
 
@@ -3610,7 +2927,6 @@ namespace scan_planner
       {
 
         replan_fail_count_ = 0;
-        notePlanResult(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
         // 允许后续从急停中恢复
         flag_escape_emergency_ = true;
@@ -3621,12 +2937,10 @@ namespace scan_planner
         // 已到局部目标：消费为到达，避免 GEN_NEW_TRAJ 自循环
         if (status_reason_ == ReplanFailure::CLOSE_TO_GOAL)
         {
-          notePlanResult(true);
           completeCurrentSegment("CLOSE_TO_GOAL");
           return;
         }
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        notePlanResult(false);
         changeFSMExecState(GEN_NEW_TRAJ, "FSM");
       }
       break;
@@ -3636,10 +2950,6 @@ namespace scan_planner
     // ---- 状态 REPLAN_TRAJ：重新规划 ----
     case REPLAN_TRAJ:
     {
-      // 【重试节流】同 GEN_NEW_TRAJ：失败后不要 10 ms 一拍地重试注定失败的重规划。
-      if (!planAttemptAllowed())
-        break;
-      notePlanAttempt();
       // 从当前轨迹出发重新规划。
       //   TF 跳变后的第一次：从实测里程计状态起算，避免用已失效的轨迹预测。
       bool success;
@@ -3659,7 +2969,6 @@ namespace scan_planner
       {
         // 成功 → 进入执行状态
         replan_fail_count_ = 0;
-        notePlanResult(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
       }
       else
@@ -3667,13 +2976,11 @@ namespace scan_planner
         // 已到局部目标：这是“到达”，不是失败，不能继续无限 REPLAN
         if (status_reason_ == ReplanFailure::CLOSE_TO_GOAL)
         {
-          notePlanResult(true);
           completeCurrentSegment("CLOSE_TO_GOAL");
           return;
         }
         // 失败 → 计数 +1，保持重规划状态继续尝试
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        notePlanResult(false);
         changeFSMExecState(REPLAN_TRAJ, "FSM");
       }
 
@@ -3698,39 +3005,6 @@ namespace scan_planner
       // 当前时刻应该到达的位置
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
 
-      // 【P22】后撤轨迹执行期间不做普通重规划，等它走完/超时再恢复
-      if (escape_active_)
-      {
-        const double escape_wall = (traj_commit_wall_.nanoseconds() == 0)
-                                       ? 0.0
-                                       : (time_now - traj_commit_wall_).seconds();
-        const bool done = t_cur >= info->duration_ - 0.05;
-        const bool timeout = escape_wall > info->duration_ + 2.0;
-        if (!done && !timeout)
-          return;
-
-        const double moved = (odom_pos_ - escape_start_pos_).norm();
-        escape_active_ = false;
-        if (moved < 0.05)
-        {
-          ++escape_strategy_;
-          ++backup_short_count_;
-          RCLCPP_WARN(node_->get_logger(),
-                      "[fsm] event=backup_short rid=%llu moved=%.2fm next_strategy=%d/3",
-                      static_cast<unsigned long long>(replan_rid_), moved, escape_strategy_);
-        }
-        else
-        {
-          escape_strategy_ = 0;
-          RCLCPP_INFO(node_->get_logger(),
-                      "[fsm] event=backup_done rid=%llu moved=%.2fm",
-                      static_cast<unsigned long long>(replan_rid_), moved);
-        }
-        have_new_target_ = true;
-        changeFSMExecState(GEN_NEW_TRAJ, "ESCAPE_DONE");
-        return;
-      }
-
       // 速度上限变化后，在当前执行状态下触发一次重规划，让轨迹按新上限生成。
       if (speed_replan_pending_)
       {
@@ -3738,9 +3012,6 @@ namespace scan_planner
         changeFSMExecState(REPLAN_TRAJ, "SPEED_LIMIT");
         return;
       }
-
-      // 统计执行进展（只看物理量：实际距离 + 实际速度）
-      updateExecutionProgress();
 
       // 【航点模式】已到当前航点附近（0.5 米内）→ 前往下一个航点
       if (isWaypointSequenceMode() &&
@@ -3763,70 +3034,11 @@ namespace scan_planner
         return;
       }
 
-      // 【本段是否结束】
-      //   非航点模式：物理到达(与状态话题同源) / 连续无进展 / 很宽的绝对上限（只防死循环）
-      //   航点模式：轨迹时长到 或 同样适用无进展看门狗
+      // 航点模式：轨迹走完 → 推进到下一个航点；最后一个航点走完即结束
       const bool time_done = t_cur > info->duration_ - 1e-2;
-      // 【P16】exec_no_progress_ 还要求“当前这条轨迹已执行 ≥ stuck_window_”：
-      //   刚换上一条新轨迹时不该被几秒前的旧判定直接判死。
-      // 【P19b】门槛用“墙钟自提交以来的秒数”，不能用 t_cur：
-      //   车卡住时 t_cur 被 P4 夹在 (t_proj + max_lead) ≈ 0.3 s，永远到不了 stuck_window(3 s)。
-      const double wall_since_commit = (traj_commit_wall_.nanoseconds() == 0)
-                                           ? 0.0
-                                           : (node_->now() - traj_commit_wall_).seconds();
-      // 【临时止血】reactive 非航点模式下不使用“无进展”作为段结束条件：
-      //   局部轨迹起步阶段期望速度可能很低，3 s 无进展会在机器人还没真正起步时
-      //   直接 reset 到 GEN_NEW_TRAJ。先只保留 hard_cap / 航点 time_done / 安全回调；
-      //   reactive 的失败恢复策略另行设计后再恢复该看门狗。
-      const bool reactive_direct_retry = reactive_mode_ && !isWaypointSequenceMode();
-      const bool no_progress_valid =
-          !reactive_direct_retry && exec_no_progress_ && wall_since_commit >= stuck_window_;
-      // 【V12】hard_cap 必须用墙钟：t_cur 被 P4 夹在 (t_proj + max_lead)，
-      //   永远到不了 duration + finish_timeout_extra_，原判据是死代码。
-      const bool hard_cap =
-          wall_since_commit > info->duration_ + finish_timeout_extra_;
-      // 【V11】航点模式也必须有看门狗：原实现只看 time_done（依赖被夹的 t_cur），
-      //   卡住时永不触发，会永久停在 EXEC_TRAJ。
-      // 注意：这里不再包含 status_is_stop_——到达已由主循环统一收口（见 execFSMCallback 顶部），
-      //   本状态只负责"这一段轨迹是否结束（卡住 / 超时 / 航点走完）"。
-      const bool segment_done =
-          no_progress_valid ||
-          hard_cap ||
-          (isWaypointSequenceMode() && time_done);
-      if (segment_done)
+      if (isWaypointSequenceMode() && time_done)
       {
-        RCLCPP_DEBUG(node_->get_logger(),
-                    "[fsm] event=segment_end rid=%llu traj_id=%d "
-                    "status_stop=%d no_progress=%d hard_cap=%d exec_no_progress=%d "
-                    "wall=%.2fs t_cur=%.2f dur=%.2f best_dist=%.2f goal_dist=%.2f",
-                    static_cast<unsigned long long>(replan_rid_), info->traj_id_,
-                    static_cast<int>(status_is_stop_), static_cast<int>(no_progress_valid),
-                    static_cast<int>(hard_cap), static_cast<int>(exec_no_progress_),
-                    wall_since_commit, t_cur, info->duration_, exec_best_dist_,
-                    (end_pt_ - odom_pos_).norm());
-        // 复位执行进展统计
-        exec_progress_time_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-        exec_best_dist_ = 1e9;
-        exec_best_tproj_ = 0.0;
-        exec_no_progress_ = false;
-
-        // 【快速验证】反应模式不做卡住重试/后撤/放弃：本段结束就直接重新规划。
-        //   注意：上面的 no_progress_valid 在 reactive 非航点模式下已被临时屏蔽，
-        //   因此这里目前只会在 hard_cap 等兜底条件成立时触发，不再由“3 s 无进展”触发。
-        if (reactive_direct_retry)
-        {
-          changeFSMExecState(GEN_NEW_TRAJ, "REACTIVE_RETRY");
-          return;
-        }
-
-        // 航点模式下"撞障碍/被卡住"不是到达：必须先重试/脱困，
-        // 绝不能在卡住时推进航点下标（否则会静默跳过航点）。
-        //   （到达不再走这些分支：已由主循环统一收口）
-        const bool waypoint_stuck = isWaypointSequenceMode() && !time_done;
-
-        // 航点正常走完：还有下一个航点 → 继续前往（先规划成功再推进）
-        if (isWaypointSequenceMode() && !waypoint_stuck &&
-            current_wp_ + 1 < (int)active_waypoints_.size())
+        if (current_wp_ + 1 < (int)active_waypoints_.size())
         {
           const int next_wp = current_wp_ + 1;
           current_wp_ = next_wp;
@@ -3840,53 +3052,20 @@ namespace scan_planner
           changeFSMExecState(GEN_NEW_TRAJ, "FSM");
           return;
         }
-
-        // 航点模式走到最后一个航点 → 按原逻辑结束
-        if (isWaypointSequenceMode() && !waypoint_stuck)
-        {
-          active_waypoints_.clear();
-          current_wp_ = 0;
-          abandonMission("WAYPOINTS_DONE");
-          return;
-        }
-
-        // 【P21】非航点模式（以及"航点模式下的卡住"）：到这里就只剩"卡住/超时"，
-        //   到达已由主循环统一收口，不在本分支处理。
-
-        const char *done_reason = no_progress_valid ? "no_progress" : (hard_cap ? "hard_cap" : "unknown");
-
-        if (stuck_retry_count_ < max_stuck_retry_)
-        {
-          ++stuck_retry_count_;
-          RCLCPP_WARN(node_->get_logger(),
-                      "[fsm] event=stuck_retry rid=%llu reason=%s retry=%d/%d traj_id=%d "
-                      "wall=%.2fs t_cur=%.2f dur=%.2f",
-                      static_cast<unsigned long long>(replan_rid_), done_reason,
-                      stuck_retry_count_, max_stuck_retry_, info->traj_id_,
-                      wall_since_commit, t_cur, info->duration_);
-          // GEN_NEW_TRAJ 内部会重新从 odom 取起点状态
-          changeFSMExecState(GEN_NEW_TRAJ, "STUCK_RETRY");
-          return;
-        }
-
-        if (startBackupEscape(done_reason))
-          return;
-
-        // 重试 + 后撤都失败 → 放弃本段
-        // 【V10】give-up 必须清 status_have_goal_（否则状态话题永远 running）
-        abandonMission("STUCK_GIVEUP");
+        active_waypoints_.clear();
+        current_wp_ = 0;
+        abandonMission("WAYPOINTS_DONE");
         return;
       }
+
       // 离终点已经很近 → 不必重规划，继续走完
-      else if ((end_pt_ - odom_pos_).norm() < no_replan_thresh_)
+      if ((end_pt_ - odom_pos_).norm() < no_replan_thresh_)
       {
-        // cout << "near end" << endl;
         return;
       }
       // 离这条轨迹的起点很近 → 说明刚重规划过，也先不重规划
       else if ((info->start_pos_ - pos).norm() < replan_thresh_)
       {
-        // cout << "near start" << endl;
         return;
       }
       // 其它情况 → 该重新规划了
@@ -3939,14 +3118,13 @@ namespace scan_planner
           reference_tf_stop_ = false;
           reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
           have_new_target_ = true;
-          // 故障已解除：清除重试退避，立即恢复规划
-          resetPlanRetry();
+          // 故障已解除：立即恢复规划
           changeFSMExecState(GEN_NEW_TRAJ, "TF_RECOVERED");
         }
         else if (emergency_expired && stopped)
         {
           // TF 长时间不回来，或跳变后重规划失败且没有新路径：任务无法继续。
-          //   按 EMERGENCY_EXIT 统一收尾（failed + 可选全局重规划），不让状态无限 running。
+          //   按 EMERGENCY_EXIT 统一收尾（failed），不让状态无限 running。
           RCLCPP_ERROR(node_->get_logger(),
                        "[fsm] event=emergency_timeout cause=tf_stop elapsed=%.1fs "
                        "tf_ok=%d",
@@ -4004,13 +3182,10 @@ namespace scan_planner
     data_disp_pub_->publish(data_disp_);
   }
 
-  // 每轮主循环结束后的收尾：如果连续规划失败次数太多，就强制进入紧急停止。
-  // 收尾检查：如果连续失败次数太多，就强制急停并等待新目标
+  // 每轮主循环结束后的收尾：连续规划失败次数达到上限就进入急停。
   // 当前段已经到达局部目标：按航点模式推进，或结束本段
   void SCANReplanFSM::completeCurrentSegment(const char *reason)
   {
-    // 进入新一段：清除重试退避，第一次尝试立即进行
-    resetPlanRetry();
     if (isWaypointSequenceMode() && current_wp_ + 1 < (int)active_waypoints_.size())
     {
       // 【V24】先规划成功再推进下标
@@ -4032,7 +3207,7 @@ namespace scan_planner
     //
     // 但 CLOSE_TO_GOAL 的语义是"起点距**局部目标** <0.2 m"，在 mode1/mode3 下
     // 局部目标只是前方 horizon 处的截断点。若此时离任务真实终点还很远，
-    // 说明局部目标退化了，不能当成任务完成——按一次失败处理，让重试/脱困接管。
+    // 说明局部目标退化了，不能当成任务完成——按一次失败处理。
     //
     // 例外：目标本身被判为"不可达（被障碍占据）"而主动截断了全局轨迹时，
     //   停在截断点就是**正常完成**（本来就去不了原目标），不能当失败无限重试。
@@ -4045,10 +3220,6 @@ namespace scan_planner
         (mission_goal_pt_.head<2>() - odom_pos_.head<2>()).norm() > status_goal_tol_exit_)
     {
       ++replan_fail_count_;
-      // 调用方在进来之前已按"到达"调过一次 notePlanResult(true)，把退避清零了。
-      // 这里判定为退化失败，必须重新记一次失败，否则回 GEN_NEW_TRAJ 会以 10 ms
-      // 一拍热循环重试同一个注定失败的局部目标（无退避）。
-      notePlanResult(false);
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
                            "[fsm] event=close_to_goal_degenerate rid=%llu dist=%.2fm",
                            static_cast<unsigned long long>(replan_rid_),
@@ -4077,7 +3248,6 @@ namespace scan_planner
   void SCANReplanFSM::finishProcess()
   {
     // 重规划期间出现 std::bad_alloc：进程状态已不可信，直接转入急停。
-    // 这里统一处理，避免 GEN_NEW_TRAJ/REPLAN_TRAJ 的失败分支把状态又改回去。
     if (memory_error_latched_)
     {
       memory_error_latched_ = false;
@@ -4088,48 +3258,13 @@ namespace scan_planner
       return;
     }
 
-    // 【连续失败兜底】"目标不可达 / 反复 optimize_failed"这类场景没有出路：
-    //   脱困后撤能挪动一点、replan_fail_count_ 会被清零，于是会无限「退避重试→后撤」。
-    //   consecutive_plan_fails_ 的清零条件要精确说清（很容易记错）：
-    //     · 只在「执行有真实进展（更靠近目标）」或「收到新目标」时清零
-    //       （见 updateExecutionProgress 的 goal_progressed 分支 / armPlannerStatus）；
-    //     · **不**按"规划成功"清零 —— notePlanResult(true) 里明确跳过它，
-    //       否则"规划出短轨迹 → 走一点 → 再失败"的循环会让计数永远攒不起来，
-    //       这个兜底就永远不会触发。因此它能识别出上述死局。
-    // 【快速验证】反应模式不做"连续失败放弃/后撤"，只保留资源异常收尾。
-    if (reactive_mode_)
-      return;
-    if (max_consecutive_plan_fail_ > 0 &&
-        consecutive_plan_fails_ >= max_consecutive_plan_fail_ && have_target_)
+    // 连续规划失败达到 max_replan_fail_count_（原始仓库为 1000）：进入急停。
+    if (replan_fail_count_ >= max_replan_fail_count_)
     {
-      const int fails = consecutive_plan_fails_;
-      RCLCPP_ERROR(node_->get_logger(),
-                   "Planning failed %d times in a row with no success in between; giving up task",
-                   fails);
-      // 顺序很重要：先立失败原因，再 abandonMission。
-      //   abandonMission 会按 !normal_done 把本次收尾判定为"任务失败"，
-      //   并保留这里设下的具体原因（已设好就不会被兜底原因覆盖）。
-      setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
-      abandonMission("CONSECUTIVE_FAIL_LIMIT");
-      return;
-    }
-
-    // 失败次数达到上限：先尝试低速后撤；后撤策略也用尽才急停
-    //   这里再判一次 >0：init 已钳过，但防止未来从别的路径改成员时重新引入 0。
-    if (max_replan_fail_count_ > 0 && replan_fail_count_ >= max_replan_fail_count_)
-    {
-      const int failed = replan_fail_count_;
+      RCLCPP_WARN(node_->get_logger(),
+                  "Replan failed %d times; emergency stop and wait for a new target",
+                  replan_fail_count_);
       replan_fail_count_ = 0;
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=replan_fail_limit rid=%llu fails=%d",
-                  static_cast<unsigned long long>(replan_rid_), failed);
-
-      if (have_target_ && startBackupEscape("planning_fail"))
-        return;
-
-      RCLCPP_WARN(node_->get_logger(),
-                  "[fsm] event=replan_fail_giveup rid=%llu",
-                  static_cast<unsigned long long>(replan_rid_));
       need_hover_stop_ = true;
       flag_escape_emergency_ = true;
       setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
@@ -4139,7 +3274,7 @@ namespace scan_planner
 
   // 进入进程内终态 error。
   //   只在**确定性证据**成立时调用：连最小分配（停车轨迹）都失败，
-  //   说明堆已无可用块，继续规划/请求全局重规划都只会再次失败。
+  //   说明堆已无可用块，继续规划只会再次失败。
   //   进入后恒报 error，不再自动清除（节点重启后内存重建 ⇒ 自然回 idle）。
   void SCANReplanFSM::enterFatalError(const char *reason)
   {
@@ -4322,7 +3457,7 @@ namespace scan_planner
     if (reference_tf_stop_)
       return;
     // 只要还有一条已发布轨迹，就继续监控；WAIT_TARGET（无轨迹）除外。
-    //   后撤/急停只在“已进入急停窗口”时请求停车，不触发重规划。
+    //   急停只在“已进入急停窗口”时请求停车，不触发重规划。
     if (exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
 
@@ -4378,7 +3513,7 @@ namespace scan_planner
           safety_stop_reason_ = ReplanFailure::EMERGENCY_TF_MISSING_COLLISION;
           return;
         }
-        // 后撤轨迹：只允许急停，不允许重规划（避免覆盖后撤）
+
         const double ttc = t - t_cur;
         // 【快速验证 / local_planner 式】检测到碰撞立即在回调内尝试规划一次：
         //   成功 -> 直接 EXEC；失败且 ttc<emergency -> 立即发停车样条进急停；
@@ -4407,15 +3542,6 @@ namespace scan_planner
             return;
           }
           changeFSMExecState(REPLAN_TRAJ, "SAFETY");
-          return;
-        }
-        if (escape_active_)
-        {
-          if (ttc < emergency_time_)
-          {
-            safety_stop_requested_ = true;
-            safety_stop_reason_ = ReplanFailure::EMERGENCY_SAFETY;
-          }
           return;
         }
         // 重规划优先：先置重规划请求；GEN/REPLAN 中已有规划在跑，不重复触发。
@@ -4621,7 +3747,7 @@ namespace scan_planner
                                         init_mode);
     // 明确禁止“本地全局兜底”：局部规划失败时不得用“当前位置 → 终点”的直线
     // 覆盖 global_data_。mode3 的外部 /global_path 始终是唯一权威全局参考；
-    // 失败按正常重试/全局重规划处理，不再在这里改写全局轨迹。
+    // 失败按正常规划重试处理，不再在这里改写全局轨迹。
     if (!plan_success)
     {
       const ReplanFailure reason = planner_manager_->lastFailureReason();
@@ -4632,25 +3758,12 @@ namespace scan_planner
     // “新目标”标志用完即清（它只影响第一次规划）
     have_new_target_ = false;
 
-    // 【P16】新轨迹已生成 → 重置“无进展”看门狗的参考时刻与最近距离。
-    //   否则：之前卡住几秒（重规划连续失败、车没动）之后一旦规划成功，第一次 tick 就会
-    //   命中 exec_no_progress_，于是刚进 EXEC_TRAJ 就被强制结束。
-    // 【P19b】记录这条轨迹的墙钟提交时刻，供 segment_done 的墙钟门槛使用。
     if (plan_success)
     {
       // 新轨迹已经生成：清掉旧轨迹上的安全请求，避免刚避完又因旧请求急停。
       safety_stop_requested_ = false;
       safety_replan_requested_ = false;
       speed_replan_pending_ = false;
-      exec_progress_time_ = node_->now();
-      // 与 updateExecutionProgress 使用同一把尺子：局部目标距离
-      const Eigen::Vector3d goal0 = (local_target_pt_.head<2>().squaredNorm() > 1e-6)
-                                        ? local_target_pt_
-                                     : end_pt_;
-      exec_best_dist_ = (goal0.head<2>() - odom_pos_.head<2>()).norm();
-      exec_best_tproj_ = 0.0;
-      exec_no_progress_ = false;
-      traj_commit_wall_ = node_->now();
     }
 
     // 打印规划结果（ROS 日志，带 rid）
@@ -4857,7 +3970,7 @@ namespace scan_planner
     {
       // 【fatal 的唯一判据】停车轨迹只是一条 3×6 控制点 + 几个 Point 的消息，
       //   总共几百字节~几 KB。连它都分配不出来，说明堆里已没有最小可用块，
-      //   继续规划 / 请求全局重规划 / 收尾都只会再次 bad_alloc。
+      //   继续规划 / 收尾都只会再次 bad_alloc。
       //   这是"确定不可恢复"的证据 → 进入进程内终态 error。
       RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
                             "[fsm] event=emergency_stop_failed rid=%llu traj_id=%d "
@@ -5019,16 +4132,11 @@ namespace scan_planner
     {
       // 参考系跳变：旧轨迹的预测状态已不可信。
       //   不再停车等待新 /global_path：从实测位姿重新规划一次，
-      //   失败走普通重试/脱困，不进入 EMERGENCY_STOP 的等路径分支。
+      //   失败回到普通规划路径，不进入 EMERGENCY_STOP 的等路径分支。
       resume_waypoints_.clear();
       // 到达候选锁存的是跳变前的目标，必须一起作废
       resetArrivalCandidate();
-      // 若跳变发生在后撤过程中，新轨迹已取代后撤：
-      //   清掉 escape_active_，否则 EXEC_TRAJ 会把新轨迹当成后撤轨迹劫持。
-      escape_active_ = false;
-      escape_strategy_ = 0;
       tf_jump_replan_pending_ = true;
-      resetPlanRetry();
       changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
     }
     return true;

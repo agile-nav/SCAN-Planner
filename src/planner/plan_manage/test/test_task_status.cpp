@@ -2,7 +2,6 @@
 
 #include <string>
 
-#include "plan_manage/fsm_param_utils.h"
 #include "plan_manage/task_status.h"
 
 using scan_planner::computeTaskState;
@@ -175,22 +174,10 @@ TEST(TaskStatus, ResumeRebuildRetryStaysRunning)
 TEST(TaskStatusAvailability, RecoverableProblemTruthTable)
 {
   // 无任何故障
-  EXPECT_FALSE(isRecoverableProblem(false, false, false, false));
+  EXPECT_FALSE(isRecoverableProblem(false, false, false));
   // 任一成立即为问题（只影响 JSON 的 problem / problem_since_s）
-  EXPECT_TRUE(isRecoverableProblem(true, false, false, false));   // 短周期失败计数
-  EXPECT_TRUE(isRecoverableProblem(false, true, false, false));   // 重试退避中
-  EXPECT_TRUE(isRecoverableProblem(false, false, true, false));   // resume 待重建
-  EXPECT_TRUE(isRecoverableProblem(false, false, false, true));   // 急停
-  EXPECT_TRUE(isRecoverableProblem(false, false, false, false, true)); // 等全局重规划
-  EXPECT_TRUE(isRecoverableProblem(true, true, true, true));
-}
-
-TEST(FsmParamUtils, MaxReplanFailCountIsClampedToAtLeastOne)
-{
-  // 0 / 负数没有合理语义，启动时统一钳到 1，避免 finishProcess 每拍触发后撤。
-  EXPECT_EQ(scan_planner::sanitizeMaxReplanFailCount(0), 1);
-  EXPECT_EQ(scan_planner::sanitizeMaxReplanFailCount(-7), 1);
-  // 合法值原样保留。
-  EXPECT_EQ(scan_planner::sanitizeMaxReplanFailCount(1), 1);
-  EXPECT_EQ(scan_planner::sanitizeMaxReplanFailCount(20), 20);
+  EXPECT_TRUE(isRecoverableProblem(true, false, false));   // 短周期失败计数
+  EXPECT_TRUE(isRecoverableProblem(false, true, false));   // resume 待重建
+  EXPECT_TRUE(isRecoverableProblem(false, false, true));   // 急停
+  EXPECT_TRUE(isRecoverableProblem(true, true, true));
 }

@@ -2,7 +2,7 @@
 
 这里只锁 common.yaml 的默认策略，不启动节点：
   - emergency_stop_timeout 默认 30s（2s 超时行为由 test_emergency_stop_timeout.py 覆盖）；
-  - max_replan_fail_count 默认合法（>=1，0 没有“不限制”的语义）。
+  - max_replan_fail_count 保持原始仓库的 1000 次兜底。
 """
 
 import os
@@ -24,8 +24,8 @@ def test_emergency_stop_timeout_default_is_30s():
     assert float(planner_params()["fsm.emergency_stop_timeout"]) == 30.0
 
 
-def test_max_replan_fail_count_default_is_valid():
-    assert int(planner_params()["fsm.max_replan_fail_count"]) >= 1
+def test_max_replan_fail_count_keeps_original_1000():
+    assert int(planner_params()["fsm.max_replan_fail_count"]) == 1000
 
 
 def test_speed_limit_default_matches_startup_hard_caps():
@@ -51,10 +51,6 @@ def test_tf_jump_thresholds_are_split_and_positive():
     assert float(params["fsm.reference_tf_jump_horizontal"]) > 0.0
     assert float(params["fsm.reference_tf_jump_vertical"]) > 0.0
     assert float(params["fsm.reference_tf_jump_yaw_deg"]) > 0.0
-
-
-def test_global_replan_wait_timeout_default_is_positive():
-    assert float(planner_params()["fsm.global_replan_wait_timeout"]) > 0.0
 
 
 def test_gated_goal_resets_previous_mission_overrides():
