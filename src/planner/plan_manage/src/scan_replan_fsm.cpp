@@ -4299,7 +4299,7 @@ namespace scan_planner
   // ==========================================================================
   // checkCollisionCallback()：每 50 毫秒被调用一次，负责“安全检查”。
   // 做法：沿着当前局部轨迹往前走，每隔 0.01 秒取一个点，问地图“这里能站人吗”。
-  //   只检查轨迹的前 2/3（因为后段本来就会重规划）。
+  //   检查整条当前局部轨迹。
   //   发现会撞：只置“重规划/急停”请求，不在这里调用规划器；由主循环统一消费。
   // ==========================================================================
   void SCANReplanFSM::checkCollisionCallback()
@@ -4331,14 +4331,9 @@ namespace scan_planner
     constexpr double time_step = 0.01;
     // 这条轨迹已经执行了多久
     double t_cur = (node_->now() - info->start_time_).seconds();
-    // 只检查轨迹的前 2/3（后段本来就会重规划，不必查）
-    double t_2_3 = info->duration_ * 2 / 3;
-    // 从当前时刻往后，逐步前进检查
+    // 从当前时刻往后，逐步检查整条轨迹
     for (double t = t_cur; t < info->duration_; t += time_step)
     {
-      // 一旦越过 2/3 分界点，就停止检查
-      if (t_cur < t_2_3 && t >= t_2_3) // If t_cur < t_2_3, only the first 2/3 partition of the trajectory is considered valid and will get checked.
-        break;
       // P17a：跳过起点附近，避免把机器人自身膨胀层判成碰撞
       if (collision_skip_from_start_ > 0.0 && t - t_cur < collision_skip_from_start_)
         continue;
