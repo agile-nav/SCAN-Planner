@@ -1,9 +1,11 @@
 """没有后继局部轨迹时，控制器必须在到达旧轨迹末端前动态锁存急停。
 
 用例：
-  1. 非最终目标段、没有新轨迹：剩余弧长不足安全停车距离 → fallback_stop 锁存零速；
-  2. 锁存期间到达的“起点远离当前位姿”的轨迹必须被忽略，不能直接恢复执行；
-  3. 起点匹配的新轨迹解除锁存并恢复跟踪；
+  1. 非最终目标段、没有新轨迹：剩余弧长不足安全停车距离 → fallback_stop 锁存零速，
+     并发布带 recovery_id 的 ControllerFallback 请求；
+  2. 锁存期间，不带本次 recovery_id 的轨迹必须被忽略，不能解除锁存；
+  3. 带匹配 recovery_id 的新轨迹解除锁存并恢复跟踪；即使起点远离 odom、
+     B-spline.goal_id 落后，也不得再用固定距离/目标代数硬拒收；
   4. 末端已落在当前最终目标容差内时，即使 B-spline 的 goal_id 落后于当前
      final_goal（目标上下文刷新滞后），也必须按最终段处理，不得提前急停；
   5. 已进入当前最终目标的 final_approach 时，即使当前 B-spline 末端不在目标上
@@ -24,7 +26,7 @@ from geometry_msgs.msg import Point, Twist
 from nav_msgs.msg import Odometry
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from scan_planner_msgs.msg import Bspline, FinalGoal
+from scan_planner_msgs.msg import Bspline, ControllerFallback, FinalGoal
 from std_msgs.msg import String
 
 
@@ -78,7 +80,7 @@ class TestControllerFallbackStop(unittest.TestCase):
         return msg
 
     @staticmethod
-    def make_bspline(node, traj_id, step, goal_id=0, start_x=0.0):
+    def make_bspline(node, traj_id, step, goal_id=0, start_x=0.0, recovery_id=0):
         # 20 个控制点、均匀节点；knot 间隔 0.2s，缩短轨迹速度。
         count = 20
         interval = 0.2
@@ -88,6 +90,7 @@ class TestControllerFallbackStop(unittest.TestCase):
         msg.order = 3
         msg.traj_id = traj_id
         msg.goal_id = goal_id
+        msg.recovery_id = recovery_id
         msg.start_time = node.get_clock().now().to_msg()
         msg.pos_pts = points
         msg.knots = knots
@@ -100,6 +103,7 @@ class TestControllerFallbackStop(unittest.TestCase):
         node = rclpy.create_node("controller_fallback_stop_test", context=self.context)
         cmd_received = []
         diag_received = []
+        fallback_received = []
         node.create_subscription(Twist, "cmd_vel", cmd_received.append, 20)
         diag_qos = QoSProfile(
             depth=1,
@@ -108,6 +112,12 @@ class TestControllerFallbackStop(unittest.TestCase):
         )
         node.create_subscription(
             String, "/closed_loop_controller/diagnostics", diag_received.append, diag_qos
+        )
+        node.create_subscription(
+            ControllerFallback,
+            "planning/controller_fallback",
+            fallback_received.append,
+            diag_qos,
         )
         odom_pub = node.create_publisher(Odometry, "body_pose", 10)
         bspline_pub = node.create_publisher(Bspline, "planning/bspline", 10)
@@ -140,35 +150,70 @@ class TestControllerFallbackStop(unittest.TestCase):
                 odom_pub.publish(self.make_odom())
                 spin_for(0.02)
 
+            # 先给一个远离机器人的最终目标，保证下面的恢复轨迹不会被
+            # final_approach / 到点逻辑截获，同时可以验证 goal_id 已不再参与
+            # 兜底恢复的硬验收。
+            goal = FinalGoal()
+            goal.goal_id = 6
+            goal.valid = True
+            goal.goal = Point(x=-5.0, y=0.0, z=0.0)
+            goal.stamp = node.get_clock().now().to_msg()
+            goal_pub.publish(goal)
+            spin_for(0.3)
+
             # 1) 非最终段 + 剩余弧长 0.051m < 安全余量0.1m，且不会再有新轨迹。
             bspline_pub.publish(self.make_bspline(node, 1, step=0.003))
             self.assertTrue(
                 spin_until(
                     lambda: (d := latest_diag()) is not None
                     and d.get("state") == "fallback_stop"
-                    and d.get("fallback_stop_latched") is True,
+                    and d.get("fallback_stop_latched") is True
+                    and len(fallback_received) > 0,
                     5.0,
                 ),
                 "controller did not latch fallback_stop for a non-final trajectory",
             )
+            fallback_req = fallback_received[-1]
+            self.assertTrue(fallback_req.latched)
+            self.assertGreater(fallback_req.recovery_id, 0)
 
-            # 2) 急停锁存期间，起点离当前位姿10m的轨迹必须被拒绝，不得解除锁存。
-            bspline_pub.publish(self.make_bspline(node, 2, step=0.25, start_x=10.0))
+            # 2) 急停锁存期间，不带本次 recovery_id 的轨迹（起点再接近也不行）必须被忽略。
+            bspline_pub.publish(
+                self.make_bspline(node, 2, step=0.25, start_x=0.0, recovery_id=0)
+            )
             spin_for(2.2)
             after_stale = latest_diag()
             self.assertEqual(after_stale.get("state"), "fallback_stop")
             self.assertTrue(after_stale.get("fallback_stop_latched"))
 
-            # 3) 从当前位姿起、剩余弧长足够的新轨迹应解除锁存并恢复跟踪。
-            bspline_pub.publish(self.make_bspline(node, 3, step=0.25))
+            # 3) 带匹配 recovery_id 的新轨迹应解除锁存并恢复跟踪。故意让起点
+            #    远离 odom、goal_id 落后于当前目标，确认不再用固定距离/目标代数
+            #    做硬拒收。
+            recovery_id = fallback_req.recovery_id
+            bspline_pub.publish(
+                self.make_bspline(
+                    node, 3, step=0.25, goal_id=5, start_x=10.0, recovery_id=recovery_id
+                )
+            )
             self.assertTrue(
                 spin_until(
                     lambda: (d := latest_diag()) is not None
                     and d.get("fallback_stop_latched") is False
-                    and d.get("state") == "track",
+                    and d.get("state") == "track"
+                    and d.get("traj_id") == 3,
                     5.0,
                 ),
-                "controller did not resume after a valid start-matched trajectory",
+                "controller did not resume after a recovery-id-matched trajectory",
+            )
+            self.assertTrue(
+                spin_until(
+                    lambda: any(
+                        (not m.latched) and m.recovery_id == recovery_id
+                        for m in fallback_received
+                    ),
+                    2.0,
+                ),
+                "controller did not publish fallback release for the accepted recovery",
             )
 
             # 4) 当前最终目标有效且轨迹末端就在目标容差内；即使 B-spline 的 goal_id

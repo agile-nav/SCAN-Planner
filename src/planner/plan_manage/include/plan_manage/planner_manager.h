@@ -87,7 +87,8 @@ namespace scan_planner
     // 输入：起点位置/速度/加速度、局部目标位置/速度，以及本轮的初始路径候选来源。
     // 返回：true 表示成功（随后会把这条轨迹发出去），false 表示失败。
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
-                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, ReplanInitMode init_mode);
+                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, ReplanInitMode init_mode,
+                       bool anchor_initial_path_to_start = false);
     // 紧急停止：把轨迹收缩成一个“停在原地”的点（原地刹住）。
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     // 规划“全局轨迹”：给定起点和终点，生成一条大方向轨迹（用多项式表示）。
@@ -169,8 +170,11 @@ namespace scan_planner
 
     // 沿全局参考轨迹采样一条从 start 附近到当前局部目标的引导路径。
     // 供“初始路径主段/剩余轨迹连接段”共用。
+    //   anchor_initial_path_to_start=true：初始路径首点强制取 start（恢复时
+    //   当前 odom/起点），不再只从参考路径投影点开始，保证连接段进入规划。
     bool sampleGlobalGuidePath(const Eigen::Vector3d &start, double ts,
-                               std::vector<Eigen::Vector3d> &points);
+                               std::vector<Eigen::Vector3d> &points,
+                               bool anchor_initial_path_to_start = false);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
     // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
     // 供 guide 兜底与 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。

@@ -182,6 +182,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_controller_final_goal.py TIMEOUT 20)
   add_launch_test(test/test_controller_fallback_stop.py TIMEOUT 30)
   add_launch_test(test/test_planner_final_goal_contract.py TIMEOUT 25)
+  add_launch_test(test/test_planner_controller_fallback.py TIMEOUT 35)
   add_launch_test(test/test_planner_final_arrival_timeout.py TIMEOUT 15)
   add_launch_test(test/test_speed_limit_runtime.py TIMEOUT 25)
 
