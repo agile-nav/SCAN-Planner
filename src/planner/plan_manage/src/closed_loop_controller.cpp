@@ -70,6 +70,31 @@ public:
     final_settle_time_ = declare_parameter<double>("final_settle_time", 1.0);
     // 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead_ = declare_parameter<double>("time_lead", 0.2);
+    // 非最终局部轨迹的后继缺失兜底：按实际速度/剩余弧长动态判断，不再等待轨迹末端
+    // 突然清零。正常收到替换轨迹时不会触发；它只作为执行层兜底。
+    fallback_stop_enabled_ = declare_parameter<bool>("fallback_stop_enabled", true);
+    // 紧急制动减速度、响应延迟和安全余量必须按实际底盘标定；这里用保守默认值。
+    fallback_stop_decel_ = declare_parameter<double>("fallback_stop_decel", 1.5);
+    fallback_stop_latency_ = declare_parameter<double>("fallback_stop_latency", 0.2);
+    fallback_stop_margin_ = declare_parameter<double>("fallback_stop_margin", 0.1);
+    // 急停后才到达的新轨迹必须起点接近当前实际位姿，避免用过期轨迹直接恢复高速。
+    fallback_resume_start_tolerance_ =
+        declare_parameter<double>("fallback_resume_start_tolerance", 0.5);
+    if (fallback_stop_enabled_ &&
+        (!std::isfinite(fallback_stop_decel_) || fallback_stop_decel_ <= 0.0 ||
+         !std::isfinite(fallback_stop_latency_) || fallback_stop_latency_ < 0.0 ||
+         !std::isfinite(fallback_stop_margin_) || fallback_stop_margin_ < 0.0 ||
+         !std::isfinite(fallback_resume_start_tolerance_) ||
+         fallback_resume_start_tolerance_ < 0.0))
+    {
+      RCLCPP_ERROR(
+          get_logger(),
+          "[ctrl] invalid fallback_stop parameters (decel=%.3f latency=%.3f margin=%.3f "
+          "resume_tol=%.3f); fallback disabled",
+          fallback_stop_decel_, fallback_stop_latency_, fallback_stop_margin_,
+          fallback_resume_start_tolerance_);
+      fallback_stop_enabled_ = false;
+    }
     // 外部使能（/motion_enabled）的初始值：真机默认 false（等遥控器 START）；
     // 仿真没有遥控器，launch 把它置 true，否则控制器一直不发 /cmd_vel。
     motion_enabled_default_ = declare_parameter<bool>("motion_enabled_default", false);
@@ -217,6 +242,96 @@ private:
       }
     }
     return t_best;
+  }
+
+  // 为“没有后继轨迹”兜底预计算当前轨迹的弧长/速度缓存：
+  //   旧轨迹的末端是带速的，所以不能等走到末端再把 cmd_vel 置零；必须提前按
+  //   剩余弧长和实际/剩余最大速度判断是否已到必须制动的截止点。
+  //   这里只做一次性采样，供每拍 O(logN) 查询；不依赖规划器。
+  void rebuildTrajectoryArcData()
+  {
+    traj_arc_t_.clear();
+    traj_arc_s_.clear();
+    traj_arc_vmax_suffix_.clear();
+    traj_arc_total_length_ = 0.0;
+    if (!(traj_duration_ > 1e-6))
+      return;
+
+    constexpr double kSampleDt = 0.02;
+    std::vector<double> times;
+    for (double t = 0.0; t < traj_duration_ - 1e-9; t += kSampleDt)
+      times.push_back(t);
+    times.push_back(traj_duration_);
+    if (times.size() < 2)
+      return;
+
+    std::vector<double> speeds;
+    speeds.reserve(times.size());
+    Eigen::Vector3d prev = traj_[0].evaluateDeBoorT(times.front()).head<3>();
+    double arc = 0.0;
+    for (size_t i = 0; i < times.size(); ++i)
+    {
+      const double t = times[i];
+      const Eigen::Vector3d pos = traj_[0].evaluateDeBoorT(t).head<3>();
+      if (i > 0)
+        arc += (pos - prev).head<2>().norm();
+      const double speed = traj_[1].evaluateDeBoorT(t).head<2>().norm();
+      traj_arc_t_.push_back(t);
+      traj_arc_s_.push_back(arc);
+      speeds.push_back(std::isfinite(speed) ? speed : 0.0);
+      prev = pos;
+    }
+    traj_arc_total_length_ = arc;
+
+    // 后缀最大速度：用于保守地估计“剩余轨迹上可能达到的最大速度”。
+    traj_arc_vmax_suffix_.assign(times.size(), 0.0);
+    double running_max = 0.0;
+    for (size_t i = times.size(); i-- > 0;)
+    {
+      running_max = std::max(running_max, speeds[i]);
+      traj_arc_vmax_suffix_[i] = running_max;
+    }
+  }
+
+  // 返回轨迹时刻 t 所在采样区间左端的下标。
+  size_t arcLowerIndex(double t) const
+  {
+    if (traj_arc_t_.empty())
+      return 0;
+    const double tc = std::clamp(t, 0.0, traj_duration_);
+    auto it = std::upper_bound(traj_arc_t_.begin(), traj_arc_t_.end(), tc);
+    if (it == traj_arc_t_.begin())
+      return 0;
+    size_t idx = static_cast<size_t>(it - traj_arc_t_.begin() - 1);
+    if (idx >= traj_arc_t_.size())
+      idx = traj_arc_t_.size() - 1;
+    return idx;
+  }
+
+  // 从机器人实际在轨迹上的投影 t 到轨迹末端的剩余弧长（xy）。
+  double remainingTrajectoryLength(double t) const
+  {
+    if (traj_arc_t_.empty())
+      return 0.0;
+    const double tc = std::clamp(t, 0.0, traj_duration_);
+    const size_t idx = arcLowerIndex(tc);
+    double s = traj_arc_s_[idx];
+    if (idx + 1 < traj_arc_t_.size() && traj_arc_t_[idx + 1] > traj_arc_t_[idx])
+    {
+      const double alpha =
+          std::clamp((tc - traj_arc_t_[idx]) / (traj_arc_t_[idx + 1] - traj_arc_t_[idx]),
+                     0.0, 1.0);
+      s += alpha * (traj_arc_s_[idx + 1] - traj_arc_s_[idx]);
+    }
+    return std::max(0.0, traj_arc_total_length_ - s);
+  }
+
+  // 剩余轨迹（含当前区间）上的最大水平速度，用来留出未来加速的制动余量。
+  double remainingTrajectoryMaxSpeed(double t) const
+  {
+    if (traj_arc_vmax_suffix_.empty())
+      return 0.0;
+    return traj_arc_vmax_suffix_[arcLowerIndex(t)];
   }
 
   // 清除"连续停稳"计时；位置、速度或目标变化时都要重新开始。
@@ -379,9 +494,14 @@ private:
     d.heading_error_threshold = heading_error_threshold_;
     d.goal_valid = goal_valid_;
     d.goal_id = goal_id_;
+    d.traj_goal_id = traj_goal_id_;
     d.final_approach = final_approach_;
     d.final_arrived = final_arrived_;
     d.goal_error = final_goal_error_;
+    d.fallback_stop_latched = fallback_stop_latched_;
+    d.fallback_remaining_length = fallback_last_remaining_length_;
+    d.fallback_required_stop_distance = fallback_last_required_stop_distance_;
+    d.fallback_speed_used = fallback_last_speed_used_;
 
     std_msgs::msg::String msg;
     msg.data = controllerDiagnosticsJson(d);
@@ -420,14 +540,48 @@ private:
     position.setLogger(get_logger());
     // 用消息里的真实节点向量替换
     position.setKnot(knots);
+
+    // 如果正在执行“没有后继轨迹”的兜底急停，不允许一条过期/旧目标的轨迹
+    // 直接把它解除。新轨迹必须起点接近当前实际位姿，且目标上下文匹配。
+    if (fallback_stop_latched_)
+    {
+      if (goal_valid_ && msg->goal_id != goal_id_)
+      {
+        RCLCPP_WARN(get_logger(),
+                    "[ctrl] ignore stale B-spline while fallback latched: traj_id=%lld "
+                    "traj_goal_id=%llu current_goal_id=%llu",
+                    static_cast<long long>(msg->traj_id),
+                    static_cast<unsigned long long>(msg->goal_id),
+                    static_cast<unsigned long long>(goal_id_));
+        return;
+      }
+      if (have_odom_)
+      {
+        const Eigen::Vector3d start_pos = position.evaluateDeBoorT(0.0).head<3>();
+        const double start_offset = (start_pos - odom_pos_).head<2>().norm();
+        if (start_offset > fallback_resume_start_tolerance_)
+        {
+          RCLCPP_WARN(get_logger(),
+                      "[ctrl] ignore stale B-spline while fallback latched: traj_id=%lld "
+                      "start_offset=%.3fm tol=%.3fm",
+                      static_cast<long long>(msg->traj_id), start_offset,
+                      fallback_resume_start_tolerance_);
+          return;
+        }
+      }
+    }
+
+    const bool resumed_from_fallback = fallback_stop_latched_;
+
     // 保存位置曲线和速度曲线
     traj_ = {position, position.getDerivative()};
     // 再求一次导得到加速度曲线，一起存起来
     traj_.push_back(traj_[1].getDerivative());
     // 记录这条轨迹的总时长
     traj_duration_ = traj_[0].getTimeSum();
-    // 记录轨迹编号（用来区分是不是新轨迹）
+    // 记录轨迹编号、目标上下文（用来区分是不是新轨迹、是不是当前目标下的轨迹）
     traj_id_ = msg->traj_id;
+    traj_goal_id_ = msg->goal_id;
     // 把“已执行时间”清零 —— 从新轨迹的起点重新开始跟踪
     exec_time_ = 0.0;
     last_update_time_ = now();
@@ -436,14 +590,27 @@ private:
     final_arrived_ = false;
     final_approach_ = false;
     final_goal_error_ = 0.0;
+    fallback_stop_latched_ = false;
+    fallback_last_remaining_length_ = 0.0;
+    fallback_last_required_stop_distance_ = 0.0;
+    fallback_last_speed_used_ = 0.0;
     resetFinalSettle();
     traj_end_ = traj_[0].evaluateDeBoorT(traj_duration_);
+    rebuildTrajectoryArcData();
     // 标记“已经有轨迹可跟踪了”
     receive_traj_ = true;
-    // 事件日志：每条新轨迹一条，便于和规划器的 traj_id 对齐
+    // 事件日志：每条新轨迹一条，便于和规划器的 traj_id/目标上下文对齐
     RCLCPP_INFO(get_logger(),
-                "[ctrl] event=traj_received traj_id=%lld duration=%.3fs",
-                static_cast<long long>(traj_id_), traj_duration_);
+                "[ctrl] event=traj_received traj_id=%lld goal_id=%llu duration=%.3fs",
+                static_cast<long long>(traj_id_),
+                static_cast<unsigned long long>(traj_goal_id_), traj_duration_);
+    if (resumed_from_fallback)
+    {
+      RCLCPP_INFO(get_logger(),
+                  "[ctrl] event=fallback_stop_resume traj_id=%lld goal_id=%llu",
+                  static_cast<long long>(traj_id_),
+                  static_cast<unsigned long long>(traj_goal_id_));
+    }
   }
 
   // 回调：收到里程计，记录我当前的真实位置和朝向（偏航角）。
@@ -527,6 +694,17 @@ private:
       last_update_time_ = current_time;
       return;
     }
+    // 非最终局部轨迹的后继缺失兜底已触发：保持零速输出，直到收到一条通过
+    // 起点/目标版本校验的新轨迹（回调里解除锁存）。不能继续跟踪旧轨迹。
+    if (fallback_stop_latched_)
+    {
+      diag_state_ = "fallback_stop";
+      resetFinalSettle();
+      publishExecutionFrozen(false);
+      publishStop();
+      last_update_time_ = current_time;
+      return;
+    }
 
     // 距上次计算过了多久
     double dt = (current_time - last_update_time_).seconds();
@@ -583,6 +761,52 @@ private:
     last_update_time_ = current_time;
     last_t_proj_ = t_proj;
     last_lead_ = exec_time_ - t_proj;
+
+    // 执行层兜底：当前轨迹不是“到达最终目标的那一段”，且尚未收到替换轨迹时，
+    // 用剩余弧长与实际/剩余最大速度判断是否已经到达必须制动的截止点。
+    //   - 不要求所有正常轨迹末端零速，也不依赖规划器及时报告失败；
+    //   - 只对当前轨迹末端尚未进入最终目标容差的段生效；最终段交给既有接近/到点流程；
+    //   - 一旦触发就锁存零输出，直到有通过起点/目标版本校验的新轨迹。
+    {
+      const bool goal_context_matches =
+          goal_valid_ && traj_goal_id_ == goal_id_;
+      const bool is_final_goal_segment =
+          goal_context_matches &&
+          (traj_end_ - final_goal_).head<2>().norm() <= finish_dist_;
+      fallback_last_remaining_length_ = 0.0;
+      fallback_last_required_stop_distance_ = 0.0;
+      fallback_last_speed_used_ = 0.0;
+      if (fallback_stop_enabled_ && !is_final_goal_segment)
+      {
+        const double remaining_length = remainingTrajectoryLength(t_proj);
+        const double remaining_vmax = remainingTrajectoryMaxSpeed(t_proj);
+        const double speed_used = std::max(odom_speed_, remaining_vmax);
+        const double required_stop_distance =
+            speed_used * fallback_stop_latency_ +
+            (speed_used * speed_used) / (2.0 * fallback_stop_decel_) +
+            fallback_stop_margin_;
+        fallback_last_remaining_length_ = remaining_length;
+        fallback_last_required_stop_distance_ = required_stop_distance;
+        fallback_last_speed_used_ = speed_used;
+        if (remaining_length <= required_stop_distance)
+        {
+          fallback_stop_latched_ = true;
+          diag_state_ = "fallback_stop";
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 1000,
+              "[ctrl] event=fallback_stop traj_id=%lld goal_id=%llu traj_goal_id=%llu "
+              "remaining=%.3fm stop_dist=%.3fm v_used=%.3f",
+              static_cast<long long>(traj_id_),
+              static_cast<unsigned long long>(goal_id_),
+              static_cast<unsigned long long>(traj_goal_id_),
+              remaining_length, required_stop_distance, speed_used);
+          publishExecutionFrozen(false);
+          publishStop();
+          return;
+        }
+      }
+    }
+
     // 用推进后的时刻重新取目标位置
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     // 轨迹前馈速度（直接取轨迹的一阶导）
@@ -718,6 +942,7 @@ private:
   std::vector<UniformBspline> traj_;
   double traj_duration_{0.0};
   std::int64_t traj_id_{0};
+  std::uint64_t traj_goal_id_{0};
   Eigen::Vector3d odom_pos_{Eigen::Vector3d::Zero()};
   double odom_yaw_{0.0};
   double exec_time_{0.0};
@@ -740,6 +965,22 @@ private:
   double runtime_speed_limit_{0.0};
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;
   double time_lead_{0.2};
+  // “没有后继轨迹”执行层兜底：正常轨迹末端不强制零速；只有非最终目标段
+  // 在安全截止点仍未被替换时，才锁存零输出。
+  bool fallback_stop_enabled_{true};
+  bool fallback_stop_latched_{false};
+  double fallback_stop_decel_{1.5};
+  double fallback_stop_latency_{0.2};
+  double fallback_stop_margin_{0.1};
+  double fallback_resume_start_tolerance_{0.5};
+  double fallback_last_remaining_length_{0.0};
+  double fallback_last_required_stop_distance_{0.0};
+  double fallback_last_speed_used_{0.0};
+  // 当前轨迹弧长/剩余最大速度缓存（收到轨迹时一次性生成）。
+  std::vector<double> traj_arc_t_;
+  std::vector<double> traj_arc_s_;
+  std::vector<double> traj_arc_vmax_suffix_;
+  double traj_arc_total_length_{0.0};
   // 最近一次发布的冻结状态，只用于日志与诊断；每个控制周期都会重新发布。
   bool execution_frozen_state_{false};
   double odom_speed_{0.0};
