@@ -331,6 +331,15 @@ closed_loop_controller:
     final_settle_time: 1.0
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
+    # 非最终目标局部轨迹的后继缺失兜底（执行层）。正常轨迹末端仍可带速；
+    # 只有在没有收到替换轨迹、剩余弧长已不足安全停车距离时才锁存零输出。
+    fallback_stop_enabled: true
+    # 紧急制动减速度(m/s^2)、响应延迟(s)、安全余量(m)：必须按底盘实测标定。
+    fallback_stop_decel: 1.5
+    fallback_stop_latency: 0.2
+    fallback_stop_margin: 0.1
+    # 兜底急停后，新轨迹起点与当前实际位姿的最大允许偏差(m)。
+    fallback_resume_start_tolerance: 0.5
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
     motion_enabled_default: false
 
