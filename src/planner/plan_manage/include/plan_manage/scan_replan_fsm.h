@@ -76,6 +76,9 @@ namespace scan_planner
   {
 
   private:
+    // 单测访问私有初值状态；不参与生产逻辑。
+    friend class SCANReplanFSMTestAccess;
+
     // 状态机的六个状态（下面各自的中文含义见上）
     // enum = 枚举：把一组有名字的整数常量放在一起。
     /* ---------- flag ---------- */
@@ -209,7 +212,9 @@ namespace scan_planner
     // 避免异常继续向外传播导致节点退出。
     bool memory_error_latched_{false};
     FSM_EXEC_STATE exec_state_{INIT};
-    int continuously_called_times_{0};
+    // 当前这轮局部轨迹规划上下文是否已经消耗过 guide 首次尝试。
+    //   只在开始新的局部规划上下文时复位；同状态通知/失败重试不得改变它。
+    bool guide_attempted_for_current_reference_{false};
     // 连续规划失败计数：达到上限后进入急停，等待新目标/恢复。
     int replan_fail_count_{0};
     int max_replan_fail_count_{1000};
@@ -423,10 +428,13 @@ namespace scan_planner
     // 把实测位置投影到当前局部轨迹，返回对应轨迹时刻（P0：仅诊断用）
     double projectOdomToTrajParam(double t_hint) const;
 
-    /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */
-    // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志
+    // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志。
+    //   只有真正的状态切换会重置各状态入口语义；同状态调用不再累计重试次数。
     void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);
-    std::pair<int, SCANReplanFSM::FSM_EXEC_STATE> timesOfConsecutiveStateCalls();
+    // 开始一轮新的局部轨迹生成上下文：归还 guide 的首次尝试机会。
+    void resetGuideAttemptForNewPlanningContext(const char *reason);
+    // GEN_NEW_TRAJ 的初值策略：本上下文第一次调用返回 kGuide，之后返回 kRandom。
+    ReplanInitMode nextGenerationInitMode();
     void printFSMExecState();
 
     void planGlobalTrajbyGivenWps();

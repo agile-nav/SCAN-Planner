@@ -589,6 +589,8 @@ namespace scan_planner
         beginLogicalTask();
       // 新目标 → 运行状态置为 running
       armPlannerStatus();
+      // 新目标是一个新的局部规划上下文。
+      resetGuideAttemptForNewPlanningContext("new_target");
 
       /*** FSM ***/
       // 按当前状态切换：等待中/急停中 → 生成新轨迹；正在执行 → 重新规划
@@ -773,6 +775,8 @@ namespace scan_planner
     RCLCPP_INFO(node_->get_logger(), "[navi_mode=%d] Planning to waypoint %d/%zu: [%.2f, %.2f, %.2f]",
                 navi_mode_, current_wp_ + 1, active_waypoints_.size(), end_pt_(0), end_pt_(1), end_pt_(2));
 
+    // 新航点 = 新的局部规划上下文。
+    resetGuideAttemptForNewPlanningContext("next_waypoint");
     return true;
   }
 
@@ -1221,6 +1225,8 @@ namespace scan_planner
       // 目标变化 → 进入 running（task_id 已在上面的 status_new_goal 分支递增）
       if (status_new_goal)
         armPlannerStatus();
+      // 外部 /global_path 只发一次；每次成功接受都是一条新的参考路径上下文。
+      resetGuideAttemptForNewPlanningContext("new_reference_path");
 
       /*** FSM ***/
       // 【V5】新路径同样能唤醒 EMERGENCY_STOP，但**排除 TF 停机的急停**：
@@ -1544,6 +1550,7 @@ namespace scan_planner
       beginLogicalTask();
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
+        resetGuideAttemptForNewPlanningContext("motion_goal");
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
         armPlannerStatus();
       }
@@ -1583,6 +1590,7 @@ namespace scan_planner
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning to cached goal");
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
+        resetGuideAttemptForNewPlanningContext("motion_cached_goal");
         changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
         armPlannerStatus();
       }
@@ -2178,6 +2186,7 @@ namespace scan_planner
     if (rebuildTaskTarget())
     {
       resume_rebuild_pending_ = false;
+      resetGuideAttemptForNewPlanningContext("resume");
       changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
       armPlannerStatus();  // 立即发 running
       return;
@@ -2614,19 +2623,35 @@ namespace scan_planner
     body_pose_visual_pub_->publish(arr);
   }
 
+  // GEN_NEW_TRAJ 的初值策略：首次 kGuide，消费后本上下文内走 kRandom。
+  //   只有真实的计划上下文复位才能重新给 guide，同状态调用不会改变这里。
+  ReplanInitMode SCANReplanFSM::nextGenerationInitMode()
+  {
+    if (guide_attempted_for_current_reference_)
+      return ReplanInitMode::kRandom;
+    guide_attempted_for_current_reference_ = true;
+    return ReplanInitMode::kGuide;
+  }
+
+  // 开始一轮新的局部轨迹生成上下文：归还 guide 的首次尝试机会。
+  //   reason 仅用于诊断；不影响状态机的其他字段。
+  void SCANReplanFSM::resetGuideAttemptForNewPlanningContext(const char *reason)
+  {
+    const bool was_attempted = guide_attempted_for_current_reference_;
+    guide_attempted_for_current_reference_ = false;
+    if (was_attempted)
+      RCLCPP_DEBUG(node_->get_logger(),
+                   "[fsm] event=guide_attempt_reset reason=%s", reason ? reason : "unknown");
+  }
+
   // 切换状态（例如 GEN_NEW_TRAJ → EXEC_TRAJ），同时打印一行日志。
   // pos_call 只是日志里说明“是谁触发的切换”。
   void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
-
-    // 同一状态的重复调用只累计次数，不打印：
-    //   失败重试会反复进入同一状态，打印 "from X to X" 只会刷屏。
+    // 同一状态的重复调用只表示“再次请求/通知”，不打印，也不累计重试次数。
+    //   guide/random 的初值策略由显式上下文标志决定，不能依赖这里。
     if (new_state == exec_state_)
-    {
-      continuously_called_times_++;
       return;
-    }
-    continuously_called_times_ = 1;
 
     // 急停计时：只在真正进入/离开 EMERGENCY_STOP 时打点，用于兜底超时。
     if (new_state == EMERGENCY_STOP)
@@ -2653,15 +2678,11 @@ namespace scan_planner
     exec_state_ = new_state;
     if (new_state != EXEC_TRAJ)
       speed_replan_pending_ = false;
+    // 真正切换进入 GEN_NEW_TRAJ 就是一轮新的局部轨迹生成；同状态重试不会走到这里。
+    if (new_state == GEN_NEW_TRAJ)
+      resetGuideAttemptForNewPlanningContext("state_enter_gen");
     RCLCPP_INFO(node_->get_logger(), "[fsm] event=state from=%s to=%s trigger=%s",
                 state_str[pre_s].c_str(), state_str[int(new_state)].c_str(), pos_call.c_str());
-  }
-
-  // 返回 <当前状态已经连续被调用了多少次, 当前状态>，用来做重试策略。
-  std::pair<int, SCANReplanFSM::FSM_EXEC_STATE> SCANReplanFSM::timesOfConsecutiveStateCalls()
-  {
-    // 返回 <同一状态连续被调用的次数, 当前状态>
-    return std::pair<int, FSM_EXEC_STATE>(continuously_called_times_, exec_state_);
   }
 
   // 放弃当前任务：清目标、清轨迹、清控制器确认/等待，并让状态话题回到 idle。
@@ -2989,6 +3010,7 @@ namespace scan_planner
           resume_rebuild_fails_ = 0;
           status_reason_ = ReplanFailure::NONE;
           status_reasons_.clear();
+          resetGuideAttemptForNewPlanningContext("resume_retry");
           changeFSMExecState(GEN_NEW_TRAJ, "RESUME_REBUILT");
           RCLCPP_INFO(node_->get_logger(),
                       "[fsm] event=resume_rebuilt rid=%llu retried=%d",
@@ -3112,11 +3134,9 @@ namespace scan_planner
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
       // start_yaw_(1) = start_yaw_(2) = 0.0;
 
-      // 状态连续调用：首次生成新轨迹用 guide；guide 候选失败后，
-      // 后续重试改用真正独立的 random 候选（random 不会再被 guide 分支拦截）。
-      const ReplanInitMode init_mode =
-          timesOfConsecutiveStateCalls().first == 1 ? ReplanInitMode::kGuide
-                                                   : ReplanInitMode::kRandom;
+      // 每条新的局部规划上下文只尝试一次 guide；guide 失败后的同上下文重试走 random。
+      //   guide 是否已尝试只由显式标志决定，不再看同状态被调用了多少次。
+      const ReplanInitMode init_mode = nextGenerationInitMode();
 
       // 交给规划总管规划，返回是否成功
       bool success = callReboundReplan(init_mode);
