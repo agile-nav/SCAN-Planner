@@ -355,7 +355,8 @@ namespace scan_planner
   // 沿全局轨迹从离 start 最近的时刻采样到本次局部目标时刻。
   // 这是初始路径主段和剩余轨迹连接段共用的唯一引导采样入口。
   bool SCANPlannerManager::sampleGlobalGuidePath(
-      const Eigen::Vector3d &start, double ts, std::vector<Eigen::Vector3d> &points)
+      const Eigen::Vector3d &start, double ts, std::vector<Eigen::Vector3d> &points,
+      bool anchor_initial_path_to_start)
   {
     points.clear();
     const double duration = global_data_.global_duration_;
@@ -389,6 +390,9 @@ namespace scan_planner
     // 【起点接入】
     //   guide_start_blend_enable=false：guide 首点直接取当前起点在全局路径上的投影 XYZ；
     //   true：保留 local_planner 式 0.5 m 起点混合。
+    //   anchor_initial_path_to_start=true（恢复路径专用）：无论上述开关如何，
+    //   首点都强制取传入的 start，让当前 odom/恢复起点真正进入初始路径和碰撞检查；
+    //   这里不新增第二个固定距离阈值。
     const bool guide_start_blend_enable = pp_.guide_start_blend_enable_;
     const Eigen::Vector3d raw_start =
         to_world(global_data_.global_traj_.evaluate(t_start));
@@ -400,7 +404,8 @@ namespace scan_planner
       const double blend = std::max(0.0, 1.0 - d / 0.5);
       return p + blend * blend * start_offset;
     };
-    const Eigen::Vector3d guide_start = guide_start_blend_enable ? start : raw_start;
+    const Eigen::Vector3d guide_start =
+        (guide_start_blend_enable || anchor_initial_path_to_start) ? start : raw_start;
     auto collect_with_step = [&](double step, std::vector<Eigen::Vector3d> &out) {
       out.clear();
       out.push_back(guide_start);
@@ -505,7 +510,8 @@ namespace scan_planner
 
   bool SCANPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, ReplanInitMode init_mode)
+                                        Eigen::Vector3d local_target_vel, ReplanInitMode init_mode,
+                                        bool anchor_initial_path_to_start)
   {
 
     // 下面几行只是调试打印：每次调用打一条分隔线并显示起终点
@@ -559,7 +565,8 @@ namespace scan_planner
         const bool request_random = (init_mode == ReplanInitMode::kRandom);
 
         std::vector<Eigen::Vector3d> guide_points;
-        if (request_guide && sampleGlobalGuidePath(start_pt, ts, guide_points))
+        if (request_guide &&
+            sampleGlobalGuidePath(start_pt, ts, guide_points, anchor_initial_path_to_start))
         {
           // 主初始路径直接沿全局参考轨迹采样，不再从起点拉直线到目标。
           RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=global_guide rid=%llu",
@@ -590,10 +597,16 @@ namespace scan_planner
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
           return false;
         }
-        // guide 兜底和 random 的起点也必须落在处理后的全局参考路径上。
+        // guide 兜底和 random 的起点通常落在处理后的全局参考路径上。
+        //   恢复路径要求从当前起点展开时，直接把 start_pt 作为初始路径首点，
+        //   让当前起点到参考路径的连接段也进入优化和碰撞检查。
         Eigen::Vector3d projected_start;
-        if (!projectPointOntoReferencePathXY(current_height_reference_, start_pt.head<2>(),
-                                             projected_start))
+        if (anchor_initial_path_to_start)
+        {
+          projected_start = start_pt;
+        }
+        else if (!projectPointOntoReferencePathXY(current_height_reference_, start_pt.head<2>(),
+                                                  projected_start))
         {
           continuous_failures_count_++;
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;

@@ -90,6 +90,10 @@ namespace scan_planner
     // 自动恢复开关 / 是否需要悬停停下 / 是否正在从急停恢复
     flag_escape_emergency_ = true;
     need_hover_stop_ = false;
+    controller_fallback_pending_ = false;
+    controller_fallback_emergency_ = false;
+    controller_recovery_request_active_ = false;
+    controller_recovery_request_id_ = 0;
     // 连续重规划失败计数器清零
     replan_fail_count_ = 0;
     // 运行状态复位：未收到目标前不发布有效最终目标
@@ -299,6 +303,12 @@ namespace scan_planner
     goal_arrival_sub_ = node_->create_subscription<scan_planner_msgs::msg::GoalArrival>(
         "planning/goal_arrived", rclcpp::QoS(10).reliable(),
         std::bind(&SCANReplanFSM::goalArrivalCallback, this, std::placeholders::_1));
+    // 控制器→FSM：执行层兜底锁存/解除。transient_local 让晚启动的 FSM 也能拿到
+    //   控制器最近一次兜底状态；recovery_id 是恢复轨迹的接受凭据。
+    controller_fallback_sub_ =
+        node_->create_subscription<scan_planner_msgs::msg::ControllerFallback>(
+            "planning/controller_fallback", rclcpp::QoS(1).reliable().transient_local(),
+            std::bind(&SCANReplanFSM::controllerFallbackCallback, this, std::placeholders::_1));
 
     // ---------- 第7步：创建发布器 ----------
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
@@ -877,6 +887,46 @@ namespace scan_planner
                 "[fsm] event=controller_arrival goal_id=%llu traj_id=%lld",
                 static_cast<unsigned long long>(msg->goal_id),
                 static_cast<long long>(msg->traj_id));
+  }
+
+  // 控制器执行层兜底状态回调。
+  //   latched=true  → 记录本次 recovery_id，主循环下一拍进入急停并清掉旧局部轨迹；
+  //   latched=false → 控制器已接受了同编号的恢复轨迹，结束本次恢复标记。
+  // 这里不改 FSM 状态，避免订阅回调打断主循环；只做待处理标记。
+  void SCANReplanFSM::controllerFallbackCallback(
+      const scan_planner_msgs::msg::ControllerFallback::ConstSharedPtr &msg)
+  {
+    if (!msg)
+      return;
+    if (msg->recovery_id == 0)
+      return;
+
+    if (!msg->latched)
+    {
+      if (controller_recovery_request_active_ &&
+          msg->recovery_id == controller_recovery_request_id_)
+      {
+        controller_recovery_request_active_ = false;
+        controller_fallback_pending_ = false;
+        RCLCPP_INFO(node_->get_logger(),
+                    "[fsm] event=controller_fallback_released recovery_id=%llu traj_id=%ld",
+                    static_cast<unsigned long long>(msg->recovery_id),
+                    static_cast<long>(msg->traj_id));
+      }
+      return;
+    }
+
+    if (controller_recovery_request_active_ &&
+        msg->recovery_id == controller_recovery_request_id_)
+      return;  // 同一请求的重复通知（transient_local / 启动重试）
+
+    controller_recovery_request_id_ = msg->recovery_id;
+    controller_recovery_request_active_ = true;
+    controller_fallback_pending_ = true;
+    RCLCPP_WARN(node_->get_logger(),
+                "[fsm] event=controller_fallback_request recovery_id=%llu traj_id=%ld",
+                static_cast<unsigned long long>(msg->recovery_id),
+                static_cast<long>(msg->traj_id));
   }
 
   void SCANReplanFSM::invalidateTaskTarget()
@@ -1551,6 +1601,8 @@ namespace scan_planner
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
     bspline.goal_id = goal_context_seq_;
+    bspline.recovery_id =
+        controller_recovery_request_active_ ? controller_recovery_request_id_ : 0;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
@@ -2589,7 +2641,11 @@ namespace scan_planner
       close_to_goal_wait_since_ = zero;
     }
     else
+    {
       emergency_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+      // 只有“控制器兜底触发的急停”才使用 fail_safe 覆盖策略；离开急停后清掉。
+      controller_fallback_emergency_ = false;
+    }
 
     // 状态名表（下标对应枚举值，仅用于打印）
     static string state_str[7] = {"INIT", "WAIT_TARGET", "GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ", "EMERGENCY_STOP"};
@@ -2860,6 +2916,40 @@ namespace scan_planner
           }
         }
       }
+    }
+
+    // 【控制器执行层兜底】控制器已经提前锁存零输出、并作废了它手上的
+    //   旧局部轨迹。FSM 必须同步：进入现有 EMERGENCY_STOP，用当前位置停车
+    //   轨迹替换 local_data_，避免规划器继续把旧轨迹当作正在执行。
+    //   只处理规划器已经进入可规划状态的情况；INIT/WAIT_TARGET 下保留请求，
+    //   等有目标后再同步。
+    if (controller_fallback_pending_ && have_odom_ &&
+        exec_state_ != INIT && exec_state_ != WAIT_TARGET)
+    {
+      controller_fallback_pending_ = false;
+      controller_fallback_emergency_ = true;
+      need_hover_stop_ = false;
+      close_to_goal_waiting_ = false;
+      final_arrival_waiting_ = false;
+      if (exec_state_ != EMERGENCY_STOP)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[fsm] event=controller_fallback_enter recovery_id=%llu state=%d",
+                    static_cast<unsigned long long>(controller_recovery_request_id_),
+                    static_cast<int>(exec_state_));
+        callEmergencyStop(odom_pos_);
+        flag_escape_emergency_ = false;
+        changeFSMExecState(EMERGENCY_STOP, "CTRL_FALLBACK");
+        return;
+      }
+      // 已经因碰撞/TF 等处于急停：同一次恢复请求仍需保留 id，且按
+      // controller fallback 的恢复策略在停稳后重试规划。
+      callEmergencyStop(odom_pos_);
+      flag_escape_emergency_ = false;
+      RCLCPP_WARN(node_->get_logger(),
+                  "[fsm] event=controller_fallback_in_emergency recovery_id=%llu",
+                  static_cast<unsigned long long>(controller_recovery_request_id_));
+      return;
     }
 
     // 【resume 重建重试】resume 时没能重建出目标：任务仍在（running），
@@ -3256,8 +3346,11 @@ namespace scan_planner
           abandonMission("EMERGENCY_EXIT");
           return;
         }
-        // 普通情况 → 回到 GEN_NEW_TRAJ 重新尝试规划（需要 fail_safe）
-        if (enable_fail_safe_ && odom_vel_.norm() < 0.1)
+        // 普通情况 → 回到 GEN_NEW_TRAJ 重新尝试规划。
+        //   控制器执行层兜底触发的急停，规划器必须继续重试直到恢复轨迹被接受，
+        //   不能被 fail_safe=false 直接判失败；碰撞/TF 等原有急停仍遵守 fail_safe。
+        const bool fallback_retry = controller_fallback_emergency_;
+        if ((enable_fail_safe_ || fallback_retry) && odom_vel_.norm() < 0.1)
           changeFSMExecState(GEN_NEW_TRAJ, "FSM");
         else if (emergency_expired && odom_vel_.norm() < 0.1)
         {
@@ -3426,8 +3519,27 @@ namespace scan_planner
 
     //cout << "info->velocity_traj_=" << info->velocity_traj_.get_control_points() << endl;
 
-    // 参考路径模式下，重规划起点取“当前轨迹上此刻的位置”，
-    // 这样参考系变动时不会因为里程计跳变而抖
+    // 参考路径模式下，正常重规划起点取“当前轨迹上此刻的位置”，
+    // 这样参考系变动时不会因为里程计跳变而抖。
+    // 但 controller 已经兜底锁存且尚未恢复时，旧局部轨迹被判定不可信，
+    // 必须从当前真机位姿重新展开。
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
+        controller_recovery_request_active_)
+    {
+      start_pt_ = odom_pos_;
+      start_vel_ = odom_vel_;
+      start_acc_.setZero();
+      if (!adjustGlobalTargetIfOccupied())
+      {
+        setStatusReason(ReplanFailure::TARGET_OCCUPIED);
+        return false;
+      }
+      if (!tryReplanCandidates(false))
+        return false;
+      return true;
+    }
+
+    // 参考路径模式下的正常重规划：仍沿用参考轨迹预测起点。
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
       // 恢复原先设定：xy 和 z 都取旧局部轨迹在当前时刻的预测位置，
@@ -3773,6 +3885,10 @@ namespace scan_planner
   {
     if (!planner_manager_ || have_new_target_)
       return false;
+    // 控制器已经判定旧局部轨迹不可信、正在等恢复轨迹时必须从当前位置
+    // 重新展开；不能把旧轨迹的剩余段再接进恢复轨迹。
+    if (controller_recovery_request_active_)
+      return false;
     if (!planner_manager_->pp_.reuse_previous_traj_)
       return false;
     const auto &info = planner_manager_->local_data_;
@@ -3850,7 +3966,7 @@ namespace scan_planner
     // 第二步：让规划总管真正规划一条局部轨迹
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-                                        init_mode);
+                                        init_mode, controller_recovery_request_active_);
     // 明确禁止“本地全局兜底”：局部规划失败时不得用“当前位置 → 终点”的直线
     // 覆盖 global_data_。mode3 的外部 /global_path 始终是唯一权威全局参考；
     // 失败按正常规划重试处理，不再在这里改写全局轨迹。
@@ -3964,6 +4080,8 @@ namespace scan_planner
       bspline.start_time = info->start_time_;
       bspline.traj_id = info->traj_id_;
       bspline.goal_id = goal_context_seq_;
+      bspline.recovery_id =
+          controller_recovery_request_active_ ? controller_recovery_request_id_ : 0;
 
       // 把控制点从矩阵搬进消息
       Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
@@ -4066,6 +4184,9 @@ namespace scan_planner
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
     bspline.goal_id = goal_context_seq_;
+    // 急停停车轨迹不是恢复行驶轨迹，不能带恢复请求编号，否则控制器会
+    // 把它误当成“规划器已重新规划完成”而解除兜底。
+    bspline.recovery_id = 0;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
