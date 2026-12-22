@@ -1550,6 +1550,7 @@ namespace scan_planner
     bspline.order = 3;
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
+    bspline.goal_id = goal_context_seq_;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
@@ -3962,6 +3963,7 @@ namespace scan_planner
       // 起始时刻 + 轨迹编号（控制器靠它们判断是不是新轨迹）
       bspline.start_time = info->start_time_;
       bspline.traj_id = info->traj_id_;
+      bspline.goal_id = goal_context_seq_;
 
       // 把控制点从矩阵搬进消息
       Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
@@ -4063,6 +4065,7 @@ namespace scan_planner
     bspline.order = 3;
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
+    bspline.goal_id = goal_context_seq_;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
