@@ -4,8 +4,10 @@
   1. 非最终目标段、没有新轨迹：剩余弧长不足安全停车距离 → fallback_stop 锁存零速；
   2. 锁存期间到达的“起点远离当前位姿”的轨迹必须被忽略，不能直接恢复执行；
   3. 起点匹配的新轨迹解除锁存并恢复跟踪；
-  4. 旧 goal_id 的轨迹即使末端就在最终目标上，也必须触发兜底；
-  5. 目标版本匹配、末端就在最终目标容差内的最终段不触发兜底，正常进入最终到达流程。
+  4. 末端已落在当前最终目标容差内时，即使 B-spline 的 goal_id 落后于当前
+     final_goal（目标上下文刷新滞后），也必须按最终段处理，不得提前急停；
+  5. 已进入当前最终目标的 final_approach 时，即使当前 B-spline 末端不在目标上
+     （例如 CLOSE_TO_GOAL 发出的原地停车轨迹），兜底也不得抢占。
 """
 
 import json
@@ -169,7 +171,8 @@ class TestControllerFallbackStop(unittest.TestCase):
                 "controller did not resume after a valid start-matched trajectory",
             )
 
-            # 4) 当前目标版本不匹配：轨迹末端即使就在目标上，也不能当成最终段。
+            # 4) 当前最终目标有效且轨迹末端就在目标容差内；即使 B-spline 的 goal_id
+            #    落后（目标上下文刷新滞后），仍必须判定为最终段，不能触发兜底。
             goal = FinalGoal()
             goal.goal_id = 7
             goal.valid = True
@@ -181,24 +184,34 @@ class TestControllerFallbackStop(unittest.TestCase):
             self.assertTrue(
                 spin_until(
                     lambda: (d := latest_diag()) is not None
-                    and d.get("state") == "fallback_stop"
-                    and d.get("fallback_stop_latched") is True,
-                    5.0,
-                ),
-                "trajectory from an old goal version was not rejected by fallback",
-            )
-
-            # 5) 目标版本匹配且末端在最终目标容差内：解除锁存并正常最终到达。
-            bspline_pub.publish(self.make_bspline(node, 5, step=0.0, goal_id=7))
-            self.assertTrue(
-                spin_until(
-                    lambda: (d := latest_diag()) is not None
                     and d.get("final_arrived") is True
                     and d.get("state") == "final_arrived"
                     and d.get("fallback_stop_latched") is False,
                     5.0,
                 ),
-                "final segment was incorrectly treated as a no-successor fallback",
+                "final segment with stale goal_id was incorrectly stopped by fallback",
+            )
+
+            # 5) final_approach 优先于兜底：B-spline 末端在机器人当前位置（不在最终目标
+            #    容差内），但机器人距当前最终目标仅0.5m；此时必须由最终接近逻辑接管，
+            #    不能被兜底告警/锁存。这模拟 close_to_goal 发出的原地停车轨迹。
+            goal = FinalGoal()
+            goal.goal_id = 8
+            goal.valid = True
+            goal.goal = Point(x=0.5, y=0.0, z=0.0)
+            goal.stamp = node.get_clock().now().to_msg()
+            goal_pub.publish(goal)
+            spin_for(0.1)
+            bspline_pub.publish(self.make_bspline(node, 5, step=0.0, goal_id=8))
+            self.assertTrue(
+                spin_until(
+                    lambda: (d := latest_diag()) is not None
+                    and d.get("state") == "final_approach"
+                    and d.get("traj_id") == 5
+                    and d.get("fallback_stop_latched") is False,
+                    5.0,
+                ),
+                "fallback preempted final_approach with a non-goal trajectory end",
             )
             self.assertTrue(cmd_received)
         finally:
