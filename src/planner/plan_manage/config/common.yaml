@@ -338,8 +338,8 @@ closed_loop_controller:
     fallback_stop_decel: 1.5
     fallback_stop_latency: 0.2
     fallback_stop_margin: 0.1
-    # 兜底急停后，新轨迹起点与当前实际位姿的最大允许偏差(m)。
-    fallback_resume_start_tolerance: 0.5
+    # 兜底解除不再使用起点距离阈值：恢复轨迹通过 planning/controller_fallback
+    # 的 recovery_id 与控制器本次兜底请求配对。
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
     motion_enabled_default: false
 

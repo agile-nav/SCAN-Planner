@@ -12,6 +12,7 @@
 //   订阅 planning/final_goal —— FSM 给出的最终目标上下文
 //   发布 cmd_vel           —— 速度指令（前进/横移/转向）
 //   发布 planning/execution_frozen —— 告诉规划器“我在原地转向，先暂停轨迹”
+//   发布 planning/controller_fallback —— 执行层兜底锁存/恢复请求（recovery_id）
 //   发布 planning/goal_arrived —— 最终目标附近主动停稳后的到达确认
 // ============================================================================
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <scan_planner_msgs/msg/bspline.hpp>
+#include <scan_planner_msgs/msg/controller_fallback.hpp>
 #include <scan_planner_msgs/msg/final_goal.hpp>
 #include <scan_planner_msgs/msg/goal_arrival.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -77,22 +79,16 @@ public:
     fallback_stop_decel_ = declare_parameter<double>("fallback_stop_decel", 1.5);
     fallback_stop_latency_ = declare_parameter<double>("fallback_stop_latency", 0.2);
     fallback_stop_margin_ = declare_parameter<double>("fallback_stop_margin", 0.1);
-    // 急停后才到达的新轨迹必须起点接近当前实际位姿，避免用过期轨迹直接恢复高速。
-    fallback_resume_start_tolerance_ =
-        declare_parameter<double>("fallback_resume_start_tolerance", 0.5);
     if (fallback_stop_enabled_ &&
         (!std::isfinite(fallback_stop_decel_) || fallback_stop_decel_ <= 0.0 ||
          !std::isfinite(fallback_stop_latency_) || fallback_stop_latency_ < 0.0 ||
-         !std::isfinite(fallback_stop_margin_) || fallback_stop_margin_ < 0.0 ||
-         !std::isfinite(fallback_resume_start_tolerance_) ||
-         fallback_resume_start_tolerance_ < 0.0))
+         !std::isfinite(fallback_stop_margin_) || fallback_stop_margin_ < 0.0))
     {
       RCLCPP_ERROR(
           get_logger(),
-          "[ctrl] invalid fallback_stop parameters (decel=%.3f latency=%.3f margin=%.3f "
-          "resume_tol=%.3f); fallback disabled",
-          fallback_stop_decel_, fallback_stop_latency_, fallback_stop_margin_,
-          fallback_resume_start_tolerance_);
+          "[ctrl] invalid fallback_stop parameters (decel=%.3f latency=%.3f margin=%.3f); "
+          "fallback disabled",
+          fallback_stop_decel_, fallback_stop_latency_, fallback_stop_margin_);
       fallback_stop_enabled_ = false;
     }
     // 外部使能（/motion_enabled）的初始值：真机默认 false（等遥控器 START）；
@@ -119,6 +115,12 @@ public:
     // 最终到点确认：控制器确认停稳后发布一次，FSM 校验 goal_id / traj_id 后收尾
     goal_arrived_pub_ = create_publisher<scan_planner_msgs::msg::GoalArrival>(
         "planning/goal_arrived", rclcpp::QoS(10).reliable());
+    // 执行层兜底→FSM：显式请求规划器丢弃旧局部轨迹并进入急停恢复。
+    //   transient_local 让晚启动/重启的 FSM 也能拿到当前锁存状态；recovery_id
+    //   是控制器接受恢复轨迹的唯一因果凭据，不再用固定距离或 goal_id 猜测。
+    controller_fallback_pub_ =
+        create_publisher<scan_planner_msgs::msg::ControllerFallback>(
+            "planning/controller_fallback", rclcpp::QoS(1).reliable().transient_local());
     // 外部使能：/motion_enabled；false 时不下发 /cmd_vel；默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     motion_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
         "motion_enabled", rclcpp::QoS(10),
@@ -401,6 +403,26 @@ private:
     }
   }
 
+  // 发布执行层兜底状态/恢复请求。
+  //   latched=true：本次 fallback_request_id_ 对应的兜底刚锁存；
+  //   latched=false：该请求已被一条匹配的恢复轨迹解除。
+  void publishControllerFallback(bool latched)
+  {
+    if (!controller_fallback_pub_)
+      return;
+    scan_planner_msgs::msg::ControllerFallback msg;
+    msg.recovery_id = fallback_request_id_;
+    msg.traj_id = traj_id_;
+    msg.latched = latched;
+    msg.stamp = now();
+    controller_fallback_pub_->publish(msg);
+    RCLCPP_INFO(get_logger(),
+                "[ctrl] event=controller_fallback latched=%d recovery_id=%llu traj_id=%lld",
+                static_cast<int>(latched),
+                static_cast<unsigned long long>(fallback_request_id_),
+                static_cast<long long>(traj_id_));
+  }
+
   // 发送一个“停下”的速度指令（可选同时原地转向）。
   // 发送一个“停下”指令（可选同时原地转向）
   void publishStop(double yaw_rate = 0.0)
@@ -541,34 +563,24 @@ private:
     // 用消息里的真实节点向量替换
     position.setKnot(knots);
 
-    // 如果正在执行“没有后继轨迹”的兜底急停，不允许一条过期/旧目标的轨迹
-    // 直接把它解除。新轨迹必须起点接近当前实际位姿，且目标上下文匹配。
-    if (fallback_stop_latched_)
+    // 兜底锁存期间只接受针对本次恢复请求新生成的正常行驶轨迹。
+    //   这里的凭据只能是 recovery_id：
+    //     - 同一最终目标下 goal_id 可以完全相同，无法证明轨迹是“急停后新生成的”；
+    //     - 目标上下文可能晚于轨迹消息到达；
+    //     - 固定起点距离既没有通用尺度，也会和规划器的参考起点/reuse/start_escape
+    //       语义冲突。
+    //   急停停车轨迹不带 recovery_id（为 0），因此不会单独解除锁存。
+    if (fallback_stop_latched_ &&
+        (msg->recovery_id == 0 || msg->recovery_id != fallback_request_id_))
     {
-      if (goal_valid_ && msg->goal_id != goal_id_)
-      {
-        RCLCPP_WARN(get_logger(),
-                    "[ctrl] ignore stale B-spline while fallback latched: traj_id=%lld "
-                    "traj_goal_id=%llu current_goal_id=%llu",
-                    static_cast<long long>(msg->traj_id),
-                    static_cast<unsigned long long>(msg->goal_id),
-                    static_cast<unsigned long long>(goal_id_));
-        return;
-      }
-      if (have_odom_)
-      {
-        const Eigen::Vector3d start_pos = position.evaluateDeBoorT(0.0).head<3>();
-        const double start_offset = (start_pos - odom_pos_).head<2>().norm();
-        if (start_offset > fallback_resume_start_tolerance_)
-        {
-          RCLCPP_WARN(get_logger(),
-                      "[ctrl] ignore stale B-spline while fallback latched: traj_id=%lld "
-                      "start_offset=%.3fm tol=%.3fm",
-                      static_cast<long long>(msg->traj_id), start_offset,
-                      fallback_resume_start_tolerance_);
-          return;
-        }
-      }
+      RCLCPP_WARN(get_logger(),
+                  "[ctrl] ignore B-spline while fallback latched: traj_id=%lld "
+                  "recovery_id=%llu expected_recovery_id=%llu goal_id=%llu",
+                  static_cast<long long>(msg->traj_id),
+                  static_cast<unsigned long long>(msg->recovery_id),
+                  static_cast<unsigned long long>(fallback_request_id_),
+                  static_cast<unsigned long long>(msg->goal_id));
+      return;
     }
 
     const bool resumed_from_fallback = fallback_stop_latched_;
@@ -601,15 +613,20 @@ private:
     receive_traj_ = true;
     // 事件日志：每条新轨迹一条，便于和规划器的 traj_id/目标上下文对齐
     RCLCPP_INFO(get_logger(),
-                "[ctrl] event=traj_received traj_id=%lld goal_id=%llu duration=%.3fs",
+                "[ctrl] event=traj_received traj_id=%lld goal_id=%llu recovery_id=%llu "
+                "duration=%.3fs",
                 static_cast<long long>(traj_id_),
-                static_cast<unsigned long long>(traj_goal_id_), traj_duration_);
+                static_cast<unsigned long long>(traj_goal_id_),
+                static_cast<unsigned long long>(msg->recovery_id), traj_duration_);
     if (resumed_from_fallback)
     {
       RCLCPP_INFO(get_logger(),
-                  "[ctrl] event=fallback_stop_resume traj_id=%lld goal_id=%llu",
+                  "[ctrl] event=fallback_stop_resume traj_id=%lld goal_id=%llu "
+                  "recovery_id=%llu",
                   static_cast<long long>(traj_id_),
-                  static_cast<unsigned long long>(traj_goal_id_));
+                  static_cast<unsigned long long>(traj_goal_id_),
+                  static_cast<unsigned long long>(msg->recovery_id));
+      publishControllerFallback(false);
     }
   }
 
@@ -694,8 +711,8 @@ private:
       last_update_time_ = current_time;
       return;
     }
-    // 非最终局部轨迹的后继缺失兜底已触发：保持零速输出，直到收到一条通过
-    // 起点/目标版本校验的新轨迹（回调里解除锁存）。不能继续跟踪旧轨迹。
+    // 非最终局部轨迹的后继缺失兜底已触发：保持零速输出，直到收到一条带本次
+    // recovery_id 的正常恢复轨迹（回调里解除锁存）。不能继续跟踪旧轨迹。
     if (fallback_stop_latched_)
     {
       diag_state_ = "fallback_stop";
@@ -769,7 +786,8 @@ private:
     //     接近区），就把该段交给既有最终接近/到点逻辑，兜底不得抢占。不能只按轨迹
     //     末端或 B-spline.goal_id 判定：CLOSE_TO_GOAL 时规划器会发原地停车轨迹，
     //     它天然不以最终目标为末端；目标上下文刷新也可能滞后于轨迹实际目标点；
-    //   - 一旦触发就锁存零输出，直到有通过起点/目标版本校验的新轨迹。
+    //   - 一旦触发就锁存零输出，并发布 recovery_id；直到收到带同编号的正常
+    //     恢复轨迹才解除（急停停车轨迹/旧轨迹不带编号，不能误恢复）。
     {
       const bool is_final_goal_segment = final_approach_;
       fallback_last_remaining_length_ = 0.0;
@@ -794,11 +812,15 @@ private:
           RCLCPP_WARN_THROTTLE(
               get_logger(), *get_clock(), 1000,
               "[ctrl] event=fallback_stop traj_id=%lld goal_id=%llu traj_goal_id=%llu "
-              "remaining=%.3fm stop_dist=%.3fm v_used=%.3f",
+              "remaining=%.3fm stop_dist=%.3fm v_used=%.3f recovery_id=%llu",
               static_cast<long long>(traj_id_),
               static_cast<unsigned long long>(goal_id_),
               static_cast<unsigned long long>(traj_goal_id_),
-              remaining_length, required_stop_distance, speed_used);
+              remaining_length, required_stop_distance, speed_used,
+              static_cast<unsigned long long>(fallback_request_id_ + 1));
+          // 先递增再发布：请求编号必须唯一且不能为 0。
+          ++fallback_request_id_;
+          publishControllerFallback(true);
           publishExecutionFrozen(false);
           publishStop();
           return;
@@ -913,6 +935,8 @@ private:
   // 最终目标上下文入口与最终到达确认出口
   rclcpp::Subscription<scan_planner_msgs::msg::FinalGoal>::SharedPtr final_goal_sub_;
   rclcpp::Publisher<scan_planner_msgs::msg::GoalArrival>::SharedPtr goal_arrived_pub_;
+  // 执行层兜底→FSM 的恢复请求发布器与本次请求编号。
+  rclcpp::Publisher<scan_planner_msgs::msg::ControllerFallback>::SharedPtr controller_fallback_pub_;
   // 1 Hz 诊断话题（JSON）
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_pub_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
@@ -968,10 +992,10 @@ private:
   // 在安全截止点仍未被替换时，才锁存零输出。
   bool fallback_stop_enabled_{true};
   bool fallback_stop_latched_{false};
+  std::uint64_t fallback_request_id_{0};
   double fallback_stop_decel_{1.5};
   double fallback_stop_latency_{0.2};
   double fallback_stop_margin_{0.1};
-  double fallback_resume_start_tolerance_{0.5};
   double fallback_last_remaining_length_{0.0};
   double fallback_last_required_stop_distance_{0.0};
   double fallback_last_speed_used_{0.0};
