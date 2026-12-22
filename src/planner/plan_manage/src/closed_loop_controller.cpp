@@ -762,17 +762,16 @@ private:
     last_t_proj_ = t_proj;
     last_lead_ = exec_time_ - t_proj;
 
-    // 执行层兜底：当前轨迹不是“到达最终目标的那一段”，且尚未收到替换轨迹时，
+    // 执行层兜底：尚未进入 final_approach，且未收到替换轨迹时，
     // 用剩余弧长与实际/剩余最大速度判断是否已经到达必须制动的截止点。
     //   - 不要求所有正常轨迹末端零速，也不依赖规划器及时报告失败；
-    //   - 只对当前轨迹末端尚未进入最终目标容差的段生效；最终段交给既有接近/到点流程；
+    //   - 只要控制器已进入当前最终目标的 final_approach（机器人或轨迹末端进入最终
+    //     接近区），就把该段交给既有最终接近/到点逻辑，兜底不得抢占。不能只按轨迹
+    //     末端或 B-spline.goal_id 判定：CLOSE_TO_GOAL 时规划器会发原地停车轨迹，
+    //     它天然不以最终目标为末端；目标上下文刷新也可能滞后于轨迹实际目标点；
     //   - 一旦触发就锁存零输出，直到有通过起点/目标版本校验的新轨迹。
     {
-      const bool goal_context_matches =
-          goal_valid_ && traj_goal_id_ == goal_id_;
-      const bool is_final_goal_segment =
-          goal_context_matches &&
-          (traj_end_ - final_goal_).head<2>().norm() <= finish_dist_;
+      const bool is_final_goal_segment = final_approach_;
       fallback_last_remaining_length_ = 0.0;
       fallback_last_required_stop_distance_ = 0.0;
       fallback_last_speed_used_ = 0.0;
