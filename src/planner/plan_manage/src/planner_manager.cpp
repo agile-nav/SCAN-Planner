@@ -29,6 +29,7 @@
 #include <thread>
 #include <plan_manage/goal_degrade_utils.h>
 #include <plan_manage/guide_sampling_utils.h>
+#include <plan_manage/local_target_utils.h>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 #include <path_searching/reference_height.h>
@@ -525,11 +526,17 @@ namespace scan_planner
                 local_target_pt(0), local_target_pt(1), local_target_pt(2),
                 local_target_vel(0), local_target_vel(1), local_target_vel(2));
 
-    // 【提前退出】起点离目标不到 0.2 米 → 已经到地方了，没必要再规划
-    if ((start_pt - local_target_pt).norm() < 0.2)
+    // 【提前退出】起点与局部目标的 XY 距离 < 0.15m → 已到地方，没必要再规划。
+    //   只看平面距离：z 方向的定位偏置不应影响 close_to_goal 判定。
+    if (scan_planner::closeToGoal2D(start_pt, local_target_pt))
     {
-      RCLCPP_INFO(node_->get_logger(), "[diag] rid=%llu event=close_to_goal start=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f)",
-                  static_cast<unsigned long long>(diag_rid_), start_pt(0), start_pt(1), start_pt(2),
+      const double close_dist_xy =
+          (start_pt.head<2>() - local_target_pt.head<2>()).norm();
+      RCLCPP_INFO(node_->get_logger(),
+                  "[diag] rid=%llu event=close_to_goal dist_xy=%.3f start=(%.2f,%.2f,%.2f) "
+                  "target=(%.2f,%.2f,%.2f)",
+                  static_cast<unsigned long long>(diag_rid_), close_dist_xy,
+                  start_pt(0), start_pt(1), start_pt(2),
                   local_target_pt(0), local_target_pt(1), local_target_pt(2));
       last_failure_ = ReplanFailure::CLOSE_TO_GOAL;
       // 记一次“连续失败”，用于触发退避策略
@@ -1398,6 +1405,144 @@ namespace scan_planner
     stop_traj.setLogger(node_->get_logger());
     updateTrajInfo(stop_traj, node_->now());
 
+    return true;
+  }
+
+  // 最终目标贴近时的收尾连接：从真实起点到最终目标生成一条空间非静止的直线
+  // B 样条。最后一段不能用“原地停车轨迹”占位：那种轨迹没有空间前进量，
+  // 控制器的轨迹时间投影会退化，最终接近永远接管不了。
+  bool SCANPlannerManager::planFinalConnector(const Eigen::Vector3d &start_pt,
+                                             const Eigen::Vector3d &goal_pt)
+  {
+    last_failure_ = ReplanFailure::NONE;
+    if (!node_ || !grid_map_ || !start_pt.allFinite() || !goal_pt.allFinite())
+    {
+      last_failure_ = ReplanFailure::UNKNOWN;
+      return false;
+    }
+
+    const Eigen::Vector3d delta = goal_pt - start_pt;
+    const double horizontal_dist = delta.head<2>().norm();
+    const double path_dist = delta.norm();
+    if (horizontal_dist < 1e-3)
+    {
+      // 平面位置已经在最终目标上，不需要再构造一条零长度曲线；
+      // 由控制器的最终停稳 / GoalArrival 收尾即可。
+      last_failure_ = ReplanFailure::CLOSE_TO_GOAL;
+      return false;
+    }
+
+    // 全段碰撞检查：沿直线按网格分辨率的一半采样，用与运动方向一致的
+    // 机器人足迹检查，起点和终点都包含在内。
+    const double yaw = std::atan2(delta.y(), delta.x());
+    const double res = std::max(0.01, grid_map_->getResolution());
+    const double step = std::max(0.02, 0.5 * res);
+    const int sample_num = std::max(1, static_cast<int>(std::ceil(path_dist / step)));
+    for (int i = 0; i <= sample_num; ++i)
+    {
+      const double alpha = static_cast<double>(i) / static_cast<double>(sample_num);
+      const Eigen::Vector3d p = start_pt + alpha * delta;
+      const int occupancy = grid_map_->getInflateOccupancy(p, yaw);
+      if (occupancy != 0)
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                             "[final_connector] event=blocked rid=%llu sample=%d/%d "
+                             "p=(%.2f,%.2f,%.2f) start=(%.2f,%.2f,%.2f) "
+                             "goal=(%.2f,%.2f,%.2f) occ=%d",
+                             static_cast<unsigned long long>(diag_rid_), i, sample_num,
+                             p(0), p(1), p(2), start_pt(0), start_pt(1), start_pt(2),
+                             goal_pt(0), goal_pt(1), goal_pt(2), occupancy);
+        last_failure_ = ReplanFailure::TARGET_OCCUPIED;
+        return false;
+      }
+    }
+
+    // 直线 B 样条：前三个控制点相同 → 起点零速/零加速，后三个相同 →
+    // 终点零速/零加速。曲线始终落在起终点连线上且首尾严格等于两点。
+    Eigen::MatrixXd control_points(3, 6);
+    for (int i = 0; i < 3; ++i)
+      control_points.col(i) = start_pt;
+    for (int i = 3; i < 6; ++i)
+      control_points.col(i) = goal_pt;
+
+    // 末端连接刻意放慢：目标峰值只取名义速度/加速度上限的 80%。
+    //   本形状（前 3 点相同、后 3 点相同）的实际峰值速度约 2.25*D/T，
+    //   峰值加速度约 9*D/T²；先据此估初值，再按实际曲线求导采样兜底。
+    const double vmax = std::max(0.05, pp_.max_vel_);
+    const double amax = std::max(0.05, pp_.max_acc_);
+    const double vlim = 0.8 * vmax;
+    const double alim = 0.8 * amax;
+    double duration = std::max(
+        0.4,
+        std::max(2.25 * path_dist / vlim,
+                 std::sqrt(9.0 * path_dist / alim)));
+
+    UniformBspline final_traj;
+    bool feasible = false;
+    for (int attempt = 0; attempt < 6; ++attempt)
+    {
+      UniformBspline candidate(control_points, 3, duration / 3.0);
+      candidate.setLogger(node_->get_logger());
+      const double candidate_duration = candidate.getTimeSum();
+      if (!(candidate_duration > 1e-6))
+        break;
+      UniformBspline vel = candidate.getDerivative();
+      UniformBspline acc = vel.getDerivative();
+      constexpr int kFeasibilitySamples = 60;
+      double max_v = 0.0;
+      double max_a = 0.0;
+      for (int s = 0; s <= kFeasibilitySamples; ++s)
+      {
+        const double t = candidate_duration * static_cast<double>(s) /
+                         static_cast<double>(kFeasibilitySamples);
+        max_v = std::max(max_v, vel.evaluateDeBoorT(t).head<3>().norm());
+        max_a = std::max(max_a, acc.evaluateDeBoorT(t).head<3>().norm());
+      }
+      const double ratio = std::max(max_v / vlim, std::sqrt(max_a / alim));
+      if (max_v <= vlim && max_a <= alim)
+      {
+        final_traj = candidate;
+        feasible = true;
+        break;
+      }
+      // 速度按 1/T、加速度按 1/T² 缩放；直接按采样结果拉伸并重试。
+      duration *= std::max(1.25, (std::isfinite(ratio) ? ratio : 2.0) * 1.05);
+    }
+    if (!feasible)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[final_connector] event=infeasible rid=%llu path_dist=%.3f",
+                  static_cast<unsigned long long>(diag_rid_), path_dist);
+      last_failure_ = ReplanFailure::DYNAMIC_INFEASIBLE;
+      return false;
+    }
+
+    const double traj_duration = final_traj.getTimeSum();
+    const double head_err =
+        (final_traj.evaluateDeBoorT(0.0) - start_pt).norm();
+    const double tail_err =
+        (final_traj.evaluateDeBoorT(traj_duration) - goal_pt).norm();
+    if (head_err > 1e-6 || tail_err > 1e-6)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[final_connector] event=head_tail_mismatch rid=%llu "
+                  "head_err=%.6f tail_err=%.6f",
+                  static_cast<unsigned long long>(diag_rid_), head_err, tail_err);
+      last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
+      return false;
+    }
+
+    updateTrajInfo(final_traj, node_->now());
+    continuous_failures_count_ = 0;
+    last_failure_ = ReplanFailure::NONE;
+    RCLCPP_INFO(node_->get_logger(),
+                "[final_connector] event=planned rid=%llu traj_id=%d "
+                "start=(%.2f,%.2f,%.2f) goal=(%.2f,%.2f,%.2f) dist=%.3f "
+                "duration=%.2f",
+                static_cast<unsigned long long>(diag_rid_),
+                local_data_.traj_id_,
+                start_pt(0), start_pt(1), start_pt(2),
+                goal_pt(0), goal_pt(1), goal_pt(2), path_dist, traj_duration);
     return true;
   }
 

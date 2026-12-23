@@ -91,6 +91,10 @@ namespace scan_planner
                        bool anchor_initial_path_to_start = false);
     // 紧急停止：把轨迹收缩成一个“停在原地”的点（原地刹住）。
     bool EmergencyStop(Eigen::Vector3d stop_pos);
+    // 最终段收尾连接：从真实起点到最终目标生成一条空间非静止的直线 B 样条，
+    // 并对全段做足迹碰撞检查。成功时写入 local_data_（traj_id 递增）。
+    bool planFinalConnector(const Eigen::Vector3d &start_pt,
+                            const Eigen::Vector3d &goal_pt);
     // 规划“全局轨迹”：给定起点和终点，生成一条大方向轨迹（用多项式表示）。
     bool planGlobalTraj(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
                         const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);

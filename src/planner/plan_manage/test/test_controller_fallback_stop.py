@@ -8,8 +8,8 @@
      B-spline.goal_id 落后，也不得再用固定距离/目标代数硬拒收；
   4. 末端已落在当前最终目标容差内时，即使 B-spline 的 goal_id 落后于当前
      final_goal（目标上下文刷新滞后），也必须按最终段处理，不得提前急停；
-  5. 已进入当前最终目标的 final_approach 时，即使当前 B-spline 末端不在目标上
-     （例如 CLOSE_TO_GOAL 发出的原地停车轨迹），兜底也不得抢占。
+  5. 已进入当前最终目标的 final_approach 时，即使当前 B-spline 没有空间前进量
+     （异常/占位轨迹边界），兜底也不得抢占最终接近/到点逻辑。
 """
 
 import json
@@ -237,9 +237,10 @@ class TestControllerFallbackStop(unittest.TestCase):
                 "final segment with stale goal_id was incorrectly stopped by fallback",
             )
 
-            # 5) final_approach 优先于兜底：B-spline 末端在机器人当前位置（不在最终目标
-            #    容差内），但机器人距当前最终目标仅0.5m；此时必须由最终接近逻辑接管，
-            #    不能被兜底告警/锁存。这模拟 close_to_goal 发出的原地停车轨迹。
+            # 5) final_approach 优先于兜底：B-spline 无空间前进量（末端仍在机器人
+            #    当前位置），但机器人距当前最终目标仅0.5m；此时必须由最终接近逻辑
+            #    接管，不能被兜底告警/锁存。
+            #    规划器已改为发移动连接轨迹，这里保留控制器侧异常输入边界。
             goal = FinalGoal()
             goal.goal_id = 8
             goal.valid = True

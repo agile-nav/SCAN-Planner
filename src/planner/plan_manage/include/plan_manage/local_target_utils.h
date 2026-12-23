@@ -102,6 +102,17 @@ inline bool targetFarEnough(const Eigen::Vector3d &point, double t, double durat
   return (point - start).head<2>().norm() >= min_target_dist;
 }
 
+// 规划器提前判断是否已到局部目标：只看 XY 平面距离，忽略 z 偏置。
+// 阈值 0.15m；z 方向的定位误差不应影响平面上的 close_to_goal 判定。
+inline constexpr double kCloseToGoalDistXY = 0.15;
+
+inline bool closeToGoal2D(const Eigen::Vector3d &start,
+                          const Eigen::Vector3d &target,
+                          double threshold = kCloseToGoalDistXY)
+{
+  return (start.head<2>() - target.head<2>()).norm() < threshold;
+}
+
 // 局部目标被占时的回退搜索限制。
 //   A2：max_arc_distance 限制“从原局部目标沿全局路径”的 3D 弧长，
 //       不再允许沿整条全局轨迹搜索到远处/另一层。
