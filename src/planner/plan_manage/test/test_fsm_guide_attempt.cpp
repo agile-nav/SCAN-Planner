@@ -10,6 +10,9 @@
 //   原来的实现用“同一状态被连续调用了几次”推断 guide/random，resume / 新路径
 //   等同状态通知会污染计数，使第一次规划错误地跳过 guide。这个测试把策略和
 //   状态切换边界锁住，避免以后再次把同状态通知当作重试。
+//
+// 同时覆盖统一到达等待（final / close-to-goal）的生命周期：目标快照冻结、
+//   期望状态不匹配即清理、轨迹变化使等待失效、确认缓存与等待一起清理。
 // ============================================================================
 #include <gtest/gtest.h>
 
@@ -87,15 +90,72 @@ public:
   {
     return fsm.controller_arrival_received_;
   }
+  static void setExecStateExec(SCANReplanFSM &fsm)
+  {
+    fsm.exec_state_ = SCANReplanFSM::EXEC_TRAJ;
+  }
+  static void attachPlannerManager(SCANReplanFSM &fsm)
+  {
+    fsm.planner_manager_ = std::make_unique<scan_planner::SCANPlannerManager>();
+    fsm.planner_manager_->local_data_.traj_id_ = 0;
+  }
+  static void setLocalTrajId(SCANReplanFSM &fsm, int id)
+  {
+    fsm.planner_manager_->local_data_.traj_id_ = id;
+  }
   static void setFinalArrivalWait(SCANReplanFSM &fsm)
   {
-    fsm.final_arrival_waiting_ = true;
-    fsm.final_arrival_goal_id_ = fsm.goal_context_seq_;
-    fsm.final_arrival_goal_ = fsm.goal_context_goal_;
+    fsm.arrival_wait_ = SCANReplanFSM::ArrivalWait{};
+    fsm.arrival_wait_.kind = SCANReplanFSM::ArrivalWaitKind::FINAL_ACK;
+    fsm.arrival_wait_.since = fsm.node_->now();
+    fsm.arrival_wait_.goal_id = fsm.goal_context_seq_;
+    fsm.arrival_wait_.goal = fsm.goal_context_goal_;
+    fsm.arrival_wait_.traj_id = fsm.planner_manager_
+        ? static_cast<int64_t>(fsm.planner_manager_->local_data_.traj_id_) : -1;
+    fsm.arrival_wait_.expected_state = SCANReplanFSM::EXEC_TRAJ;
+  }
+  static void setCloseToGoalWait(SCANReplanFSM &fsm)
+  {
+    fsm.arrival_wait_ = SCANReplanFSM::ArrivalWait{};
+    fsm.arrival_wait_.kind = SCANReplanFSM::ArrivalWaitKind::CLOSE_CONFIRM;
+    fsm.arrival_wait_.since = fsm.node_->now();
+    fsm.arrival_wait_.goal_id = fsm.goal_context_seq_;
+    fsm.arrival_wait_.goal = fsm.goal_context_goal_;
+    fsm.arrival_wait_.traj_id = fsm.planner_manager_
+        ? static_cast<int64_t>(fsm.planner_manager_->local_data_.traj_id_) : -1;
+    fsm.arrival_wait_.expected_state = fsm.exec_state_;
+  }
+  static void beginFinalArrivalWait(SCANReplanFSM &fsm)
+  {
+    fsm.beginFinalArrivalWait("test_final");
   }
   static bool finalArrivalWaiting(const SCANReplanFSM &fsm)
   {
-    return fsm.final_arrival_waiting_;
+    return fsm.hasFinalArrivalWait();
+  }
+  static bool closeToGoalWaiting(const SCANReplanFSM &fsm)
+  {
+    return fsm.hasCloseToGoalWait();
+  }
+  static bool arrivalWaitContextValid(const SCANReplanFSM &fsm)
+  {
+    return fsm.arrivalWaitContextValid();
+  }
+  static bool ensureArrivalWaitContextValid(SCANReplanFSM &fsm, const char *where)
+  {
+    return fsm.ensureArrivalWaitContextValid(where);
+  }
+  static void endArrivalWait(SCANReplanFSM &fsm, const char *reason)
+  {
+    fsm.endArrivalWait(reason);
+  }
+  static void changeStateToExec(SCANReplanFSM &fsm)
+  {
+    fsm.changeFSMExecState(SCANReplanFSM::EXEC_TRAJ, "test_exec");
+  }
+  static void changeStateToReplan(SCANReplanFSM &fsm)
+  {
+    fsm.changeFSMExecState(SCANReplanFSM::REPLAN_TRAJ, "test_replan");
   }
   static void refreshFinalGoalContext(SCANReplanFSM &fsm)
   {
@@ -278,6 +338,112 @@ TEST(FsmFinalGoalContext, RealTargetChangeAdvancesIdAndCancelsAttempt)
   EXPECT_EQ(scan_planner::SCANReplanFSMTestAccess::goalContextSeq(fsm), 2u);
   EXPECT_DOUBLE_EQ(scan_planner::SCANReplanFSMTestAccess::goalContextIdentityX(fsm), 2.0);
   EXPECT_NEAR(scan_planner::SCANReplanFSMTestAccess::goalContextX(fsm), 2.0, 1e-9);
+}
+
+TEST(FsmArrivalWait, FinalWaitSurvivesExecEntryButEndsOnReplan)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::prepareFinalGoalContext(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setReferenceEnd(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+
+  // 模拟 callReboundReplan(): 在 GEN/REPLAN 中发布最终轨迹并创建等待，随后才切到 EXEC。
+  scan_planner::SCANReplanFSMTestAccess::setReplanState(fsm);
+  scan_planner::SCANReplanFSMTestAccess::beginFinalArrivalWait(fsm);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+  scan_planner::SCANReplanFSMTestAccess::changeStateToExec(fsm);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+
+  // 真正离开 EXEC（例如安全/常规重规划）后，旧最终到达尝试必须结束。
+  scan_planner::SCANReplanFSMTestAccess::changeStateToReplan(fsm);
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+}
+
+TEST(FsmArrivalWait, CloseWaitEndsWhenStateLeavesOwnerState)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setGenState(fsm);
+  scan_planner::SCANReplanFSMTestAccess::setCloseToGoalWait(fsm);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::closeToGoalWaiting(fsm));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+
+  scan_planner::SCANReplanFSMTestAccess::changeStateToReplan(fsm);
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::closeToGoalWaiting(fsm));
+}
+
+TEST(FsmArrivalWait, ContextGuardEndsWaitOnTrajectoryOrStateChange)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::prepareFinalGoalContext(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setReferenceEnd(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+  scan_planner::SCANReplanFSMTestAccess::attachPlannerManager(fsm);
+  scan_planner::SCANReplanFSMTestAccess::setExecStateExec(fsm);
+  scan_planner::SCANReplanFSMTestAccess::beginFinalArrivalWait(fsm);
+
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::arrivalWaitContextValid(fsm));
+  scan_planner::SCANReplanFSMTestAccess::setControllerArrivalReceived(fsm, true);
+  scan_planner::SCANReplanFSMTestAccess::setLocalTrajId(fsm, 1);
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::arrivalWaitContextValid(fsm));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::ensureArrivalWaitContextValid(
+      fsm, "test_traj_changed"));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::controllerArrivalReceived(fsm));
+
+  // 再次建立有效等待，然后模拟一个被漏掉的状态切换（直接改 exec_state_）：
+  //   有效性守卫仍须在消费前把它结束，而不是接受旧 ack 或触发旧超时。
+  scan_planner::SCANReplanFSMTestAccess::beginFinalArrivalWait(fsm);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::arrivalWaitContextValid(fsm));
+  scan_planner::SCANReplanFSMTestAccess::setControllerArrivalReceived(fsm, true);
+  scan_planner::SCANReplanFSMTestAccess::setReplanState(fsm);
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::ensureArrivalWaitContextValid(
+      fsm, "test_state_changed"));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::finalArrivalWaiting(fsm));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::controllerArrivalReceived(fsm));
+}
+
+TEST(FsmArrivalWait, CloseWaitAlsoFreezesGoalContext)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::prepareFinalGoalContext(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setReferenceEnd(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 1.0);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+
+  // 先经历一次同 goal_id 的 TF 位姿漂移。
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 1.08);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+  EXPECT_NEAR(scan_planner::SCANReplanFSMTestAccess::goalContextX(fsm), 1.08, 1e-9);
+
+  scan_planner::SCANReplanFSMTestAccess::setControllerArrivalReceived(fsm, true);
+  scan_planner::SCANReplanFSMTestAccess::setCloseToGoalWait(fsm);
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 1.20);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::closeToGoalWaiting(fsm));
+  EXPECT_NEAR(scan_planner::SCANReplanFSMTestAccess::goalContextX(fsm), 1.08, 1e-9);
+  EXPECT_TRUE(scan_planner::SCANReplanFSMTestAccess::controllerArrivalReceived(fsm));
+
+  // 真正的参考目标换代同样必须结束 close 等待并清掉旧确认。
+  scan_planner::SCANReplanFSMTestAccess::setReferenceEnd(fsm, 2.0);
+  scan_planner::SCANReplanFSMTestAccess::setMissionGoal(fsm, 2.0);
+  scan_planner::SCANReplanFSMTestAccess::refreshFinalGoalContext(fsm);
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::closeToGoalWaiting(fsm));
+  EXPECT_FALSE(scan_planner::SCANReplanFSMTestAccess::controllerArrivalReceived(fsm));
+  EXPECT_EQ(scan_planner::SCANReplanFSMTestAccess::goalContextSeq(fsm), 2u);
 }
 
 int main(int argc, char **argv)
