@@ -29,6 +29,7 @@
 #include <thread>
 #include <plan_manage/goal_degrade_utils.h>
 #include <plan_manage/guide_sampling_utils.h>
+#include <plan_manage/local_target_utils.h>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 #include <path_searching/reference_height.h>
@@ -525,11 +526,17 @@ namespace scan_planner
                 local_target_pt(0), local_target_pt(1), local_target_pt(2),
                 local_target_vel(0), local_target_vel(1), local_target_vel(2));
 
-    // 【提前退出】起点离目标不到 0.2 米 → 已经到地方了，没必要再规划
-    if ((start_pt - local_target_pt).norm() < 0.2)
+    // 【提前退出】起点与局部目标的 XY 距离 < 0.15m → 已到地方，没必要再规划。
+    //   只看平面距离：z 方向的定位偏置不应影响 close_to_goal 判定。
+    if (scan_planner::closeToGoal2D(start_pt, local_target_pt))
     {
-      RCLCPP_INFO(node_->get_logger(), "[diag] rid=%llu event=close_to_goal start=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f)",
-                  static_cast<unsigned long long>(diag_rid_), start_pt(0), start_pt(1), start_pt(2),
+      const double close_dist_xy =
+          (start_pt.head<2>() - local_target_pt.head<2>()).norm();
+      RCLCPP_INFO(node_->get_logger(),
+                  "[diag] rid=%llu event=close_to_goal dist_xy=%.3f start=(%.2f,%.2f,%.2f) "
+                  "target=(%.2f,%.2f,%.2f)",
+                  static_cast<unsigned long long>(diag_rid_), close_dist_xy,
+                  start_pt(0), start_pt(1), start_pt(2),
                   local_target_pt(0), local_target_pt(1), local_target_pt(2));
       last_failure_ = ReplanFailure::CLOSE_TO_GOAL;
       // 记一次“连续失败”，用于触发退避策略

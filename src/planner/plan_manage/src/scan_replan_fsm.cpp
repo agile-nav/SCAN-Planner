@@ -3600,7 +3600,7 @@ namespace scan_planner
       return;
     }
 
-    // CLOSE_TO_GOAL 的语义是"起点距局部目标 <0.2 m"。
+    // CLOSE_TO_GOAL 的语义是"起点与局部目标的 XY 平面距离 <0.15 m"。
     //   在 mode1/3 中，局部目标可能只是前方 horizon 截断点；只有"局部目标就是
     //   任务最终目标（local_target_is_traj_end_）且已进入最终目标范围"时，
     //   才进入等待控制器确认；否则是局部目标退化，回到重规划。
@@ -3627,7 +3627,7 @@ namespace scan_planner
       // 目标上下文会由 updatePlannerStatus() 的 refreshFinalGoalContext() 在本拍/
       // 下一拍发出；这里只进入"等确认"状态，不再自行判到点。
       //   同时给控制器一条原地停车轨迹，保证它在没有可执行最终轨迹时也能做
-      //   最终接近/停稳确认（例如起点已距最终目标 <0.2m，规划器直接 CLOSE_TO_GOAL）。
+      //   最终接近/停稳确认（例如起点已距最终目标 <0.15m，规划器直接 CLOSE_TO_GOAL）。
       if (have_odom_)
         callEmergencyStop(odom_pos_);
       beginCloseToGoalWait("complete_current_segment");
@@ -4010,8 +4010,8 @@ namespace scan_planner
 
     // 【CLOSE_TO_GOAL 自伤修复】推进起点时不能把起点送到局部目标附近：
     //   getLocalTarget 用 min_target_dist(0.30~0.40 m) 校验过距离，
-    //   但 reboundReplan 的早退门槛只有 0.20 m。若这里把起点朝目标推 0.3~0.4 m，
-    //   推完之后距离掉到 0.2 m 以下，规划器就会把自己刚通过校验的目标判成"已到达"。
+    //   但 reboundReplan 的早退门槛是 XY 0.15 m。若这里把起点朝目标推 0.3~0.4 m，
+    //   推完之后 XY 距离掉到 0.15 m 以下，规划器就会把自己刚通过校验的目标判成"已到达"。
     //   因此：任何候选点都必须与局部目标保持 > kMinGoalClearance 的距离。
     const double kMinGoalClearance =
         std::max(0.25, 1.25 * planner_manager_->pp_.ctrl_pt_dist);
