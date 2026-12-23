@@ -10,6 +10,7 @@
 """
 
 import json
+import math
 import os
 import time
 import unittest
@@ -136,6 +137,28 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
             ack.stamp = node.get_clock().now().to_msg()
             return ack
 
+        def is_final_connector(msg, goal_x):
+            # 最终连接：前三个控制点都在当前起点，后三个都在最终目标；
+            # 必须是有空间长度的 B-spline，而不是原地停车占位。
+            if len(msg.pos_pts) != 6:
+                return False
+            for p in msg.pos_pts[:3]:
+                if abs(p.x) > 1e-4 or abs(p.y) > 1e-4 or abs(p.z - 1.0) > 1e-4:
+                    return False
+            for p in msg.pos_pts[3:]:
+                if abs(p.x - goal_x) > 1e-4 or abs(p.y) > 1e-4 or abs(p.z - 1.0) > 1e-4:
+                    return False
+            return True
+
+        def has_no_spatial_progress(msg):
+            if not msg.pos_pts:
+                return True
+            p0 = msg.pos_pts[0]
+            return all(
+                math.hypot(p.x - p0.x, p.y - p0.y) < 1e-4 and abs(p.z - p0.z) < 1e-4
+                for p in msg.pos_pts
+            )
+
         try:
             # 先喂里程计，再下发一个 2m 外的目标
             pump(0.5)
@@ -195,6 +218,7 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
             #   新实现必须一直保持未到达（由控制器负责最终确认）。
             old_goal_id = valid_goal.goal_id
             status_mark = len(statuses)
+            near_bspline_mark = len(bsplines)
             goal2 = PoseStamped()
             goal2.header.frame_id = "world"
             goal2.header.stamp = node.get_clock().now().to_msg()
@@ -218,9 +242,29 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
                 any('"goal_reached"' in msg.data for msg in statuses[status_mark:]),
                 "FSM still reports goal_reached from odometry alone (physical arrival path not removed)",
             )
+            near_goal = latest_valid_goal()
+            self.assertIsNotNone(near_goal)
+            new_bsplines = bsplines[near_bspline_mark:]
+            connectors = [
+                b for b in new_bsplines
+                if b.goal_id == near_goal.goal_id and is_final_connector(b, 0.1)
+            ]
+            self.assertTrue(
+                connectors,
+                "near-goal CLOSE_TO_GOAL did not become a moving final connector B-spline "
+                f"(new_traj_ids={[b.traj_id for b in new_bsplines]})",
+            )
+            self.assertFalse(
+                any(
+                    b.goal_id == near_goal.goal_id and has_no_spatial_progress(b)
+                    for b in new_bsplines
+                ),
+                "FSM sent a stationary placeholder B-spline for final CLOSE_TO_GOAL",
+            )
 
-            # 没有 odom 判据之后，再由"控制器"确认 CLOSE_TO_GOAL 发出的停车轨迹；
+            # 没有 odom 判据之后，再由"控制器"确认最终连接轨迹；
             # FSM 必须能在这个阻塞等待分支里接受匹配的 GoalArrival 并收尾。
+            connector_traj_id = connectors[-1].traj_id
             deadline = time.monotonic() + 4.0
             accepted_close = False
             while time.monotonic() < deadline:
@@ -229,8 +273,8 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
                     accepted_close = True
                     break
                 current_goal = latest_valid_goal()
-                if current_goal is not None and bsplines:
-                    ack_pub.publish(make_ack(current_goal.goal_id, bsplines[-1].traj_id))
+                if current_goal is not None:
+                    ack_pub.publish(make_ack(current_goal.goal_id, connector_traj_id))
             self.assertTrue(
                 accepted_close,
                 "FSM did not accept a matching GoalArrival while waiting on CLOSE_TO_GOAL",
