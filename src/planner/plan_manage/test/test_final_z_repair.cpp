@@ -320,6 +320,68 @@ TEST(FinalZRepair, RoundBudgetIsConfigurable)
   fx.mgr->pp_.z_repair_max_rounds_ = 5;
 }
 
+// ⑥ 最终连接轨迹的 Z 必须来自全局参考路径高度剖面，而不能是起终点线性插值。
+TEST(FinalConnector, UsesGlobalReferenceHeightProfile)
+{
+  auto fx = makeFixture("final_connector_height");
+
+  // 全局参考路径：起点→终点的 Z 相同（均为 0.5），但中间抬升到 0.8。
+  //   这样“起终点线性 Z”是恒定 0.5，而正确实现应让最终连接轨迹的中间控制点
+  //   跟随参考路径抬升；z=0 会落在 map 下边界（被 getInflateOccupancy 判成出图）。
+  std::vector<Eigen::Vector3d> ref_points = {
+      Eigen::Vector3d(0.0, 0.0, 0.5),
+      Eigen::Vector3d(0.5, 0.0, 0.5),
+      Eigen::Vector3d(0.85, 0.0, 0.5),
+      Eigen::Vector3d(0.90, 0.0, 0.8),
+      Eigen::Vector3d(0.95, 0.0, 0.8),
+      Eigen::Vector3d(1.0, 0.0, 0.5)};
+  ASSERT_TRUE(fx.mgr->global_data_.global_traj_.buildSpline(ref_points, 1.0, 0.1));
+  fx.mgr->global_data_.global_duration_ =
+      fx.mgr->global_data_.global_traj_.getTimeSum();
+  ASSERT_GT(fx.mgr->global_data_.global_duration_, 1e-3);
+  fx.mgr->setReferenceTransform(Eigen::Isometry3d::Identity());
+
+  const Eigen::Vector3d start(0.85, 0.0, 0.5);
+  const Eigen::Vector3d goal(1.0, 0.0, 0.5);
+  ASSERT_TRUE(fx.mgr->planFinalConnector(start, goal));
+
+  const Eigen::MatrixXd ctrl = fx.mgr->local_data_.position_traj_.getControlPoint();
+  ASSERT_EQ(ctrl.cols(), 10) << "最终连接轨迹应使用 10 个控制点以承载高度剖面";
+  for (int i = 0; i < 3; ++i)
+  {
+    EXPECT_NEAR(ctrl(0, i), start.x(), 1e-6);
+    EXPECT_NEAR(ctrl(1, i), start.y(), 1e-6);
+    EXPECT_NEAR(ctrl(2, i), start.z(), 1e-6);
+    EXPECT_NEAR(ctrl(0, 9 - i), goal.x(), 1e-6);
+    EXPECT_NEAR(ctrl(1, 9 - i), goal.y(), 1e-6);
+    EXPECT_NEAR(ctrl(2, 9 - i), goal.z(), 1e-6);
+  }
+
+  // 中间控制点 Z 应明显高于“起终点线性插值”（线性应为 0.5）。
+  double max_linear_deviation = 0.0;
+  for (int i = 3; i <= 6; ++i)
+  {
+    const double alpha = static_cast<double>(i - 2) / 5.0;
+    const double z_linear = start.z() + alpha * (goal.z() - start.z());
+    max_linear_deviation =
+        std::max(max_linear_deviation, std::abs(ctrl(2, i) - z_linear));
+  }
+  std::cout << "[final_connector_height] max_linear_deviation="
+            << max_linear_deviation << " z3=" << ctrl(2, 3) << " z4=" << ctrl(2, 4)
+            << " z5=" << ctrl(2, 5) << " z6=" << ctrl(2, 6) << std::endl;
+  EXPECT_GT(max_linear_deviation, 0.03)
+      << "最终连接轨迹 Z 仍是起终点线性插值，未使用全局参考路径高度";
+
+  // pause 会把 global_duration_ 清 0，但 resume-at-goal 在重建全局轨迹前就要
+  // 生成最终连接；只有缓存参考末端与目标一致时才可复用，不能复用到别的目标。
+  fx.mgr->global_data_.global_duration_ = 0.0;
+  ASSERT_TRUE(fx.mgr->planFinalConnector(start, goal))
+      << "缓存全局参考末端与目标一致时，应能支撑 resume-at-goal 的最终连接";
+  const Eigen::Vector3d stale_goal(3.0, 0.0, 0.5);
+  EXPECT_FALSE(fx.mgr->planFinalConnector(start, stale_goal))
+      << "缓存全局参考末端与目标不一致时必须拒绝复用";
+}
+
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);

@@ -50,6 +50,10 @@ struct ControllerDiagnostic
   std::uint64_t traj_goal_id{0};
   bool final_approach{false};
   bool final_arrived{false};
+  bool final_segment{false};
+  bool final_traj_complete{false};
+  bool final_hold_active{false};
+  double final_hold_elapsed{0.0};
   double goal_error{0.0};
   bool fallback_stop_latched{false};
   double fallback_remaining_length{0.0};
@@ -95,6 +99,10 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"goal_id\":" << d.goal_id << ","
       << "\"final_approach\":" << controllerBool(d.final_approach) << ","
       << "\"final_arrived\":" << controllerBool(d.final_arrived) << ","
+      << "\"final_segment\":" << controllerBool(d.final_segment) << ","
+      << "\"final_traj_complete\":" << controllerBool(d.final_traj_complete) << ","
+      << "\"final_hold_active\":" << controllerBool(d.final_hold_active) << ","
+      << "\"final_hold_elapsed\":" << d.final_hold_elapsed << ","
       << "\"goal_error\":" << d.goal_error << ","
       << "\"traj_goal_id\":" << d.traj_goal_id << ","
       << "\"fallback_stop_latched\":" << controllerBool(d.fallback_stop_latched) << ","

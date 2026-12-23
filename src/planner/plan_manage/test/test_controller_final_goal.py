@@ -1,12 +1,13 @@
-"""最终目标上下文 → 控制器主动停车 → GoalArrival 确认。
+"""最终段轨迹完成 + 位置容差 + 零指令保持 → GoalArrival 确认。
 
 只启动 closed_loop_controller，不启动规划器。测试端扮演 FSM + 底盘：
-  1. 先给一条沿 +y 的轨迹，且 odom 朝向与轨迹方向差 > heading 阈值：
-     没有最终目标时控制器应停在 heading_freeze；
-  2. 发布最终目标 FinalGoal（目标就在机器人当前位置附近）：
-     控制器必须绕过航向硬阻塞，主动归零并等停稳，然后发布 GoalArrival；
-  3. 确认 GoalArrival 的 goal_id / traj_id 与输入一致；
-  4. 进入最终接近后，同 goal_id 的目标坐标更新不得改写本次到达判定的目标。
+  1. 发布最终目标，并先给一条 final_segment=false 的普通轨迹，即使机器人停在
+     最终目标上也绝不能发布 GoalArrival；
+  2. 发布 final_segment=true 的最终段轨迹；
+  3. 最终轨迹执行完成前不能确认到达（即使机器人已经在最终轨迹末端）；
+  4. 执行期间同一 goal_id 的目标世界坐标更新不影响固定到达目标（最终轨迹末端）；
+  5. 最终轨迹执行完成后，零指令保持 final_hold_time 才发布 GoalArrival，
+     且 goal_id / traj_id 与当前轨迹一致。
 
 运行：
   colcon test --packages-select scan_planner --ctest-args -R controller_final_goal
@@ -41,8 +42,7 @@ def generate_test_description():
             {
                 "motion_enabled_default": True,
                 "heading_error_threshold": 0.8,
-                "final_settle_time": 0.25,
-                "final_speed_tolerance": 0.1,
+                "final_hold_time": 0.25,
                 "final_approach_radius": 1.0,
                 "finish_dist": 0.15,
             }
@@ -65,6 +65,9 @@ def generate_test_description():
 
 
 class TestControllerFinalGoal(unittest.TestCase):
+    START = Point(x=0.0, y=0.0, z=0.0)
+    FINAL_POINT = Point(x=0.0, y=4.75, z=0.0)
+
     @classmethod
     def setUpClass(cls):
         cls.context = rclpy.context.Context()
@@ -78,7 +81,7 @@ class TestControllerFinalGoal(unittest.TestCase):
     def make_odom(yaw):
         msg = Odometry()
         msg.pose.pose.position.x = 0.0
-        msg.pose.pose.position.y = 0.0
+        msg.pose.pose.position.y = 4.75
         msg.pose.pose.position.z = 0.0
         msg.pose.pose.orientation.x = 0.0
         msg.pose.pose.orientation.y = 0.0
@@ -89,20 +92,39 @@ class TestControllerFinalGoal(unittest.TestCase):
         msg.twist.twist.linear.z = 0.0
         return msg
 
-    @staticmethod
-    def make_bspline(node):
-        # 沿 +y 的运动：odom yaw=0 时 yaw_error≈pi/2，会触发普通航向冻结。
-        points = [Point(x=0.0, y=0.25 * i, z=0.0) for i in range(20)]
-        knots = [-0.3 + 0.1 * i for i in range(20 + 3 + 1)]
+    @classmethod
+    def make_bspline(cls, node, traj_id, final_segment, goal_id=7):
+        # 10 个控制点、均匀节点：前 3 个固定在起点、后 3 个固定在终点，
+        # 曲线首尾严格等于起终点，时长 = (10-3) * 0.1 = 0.7 s。
+        count = 10
+        interval = 0.1
+        points = []
+        for i in range(count):
+            if i < 3:
+                alpha = 0.0
+            elif i >= count - 3:
+                alpha = 1.0
+            else:
+                alpha = (i - 2) / float(count - 5)
+            points.append(
+                Point(
+                    x=cls.START.x + alpha * (cls.FINAL_POINT.x - cls.START.x),
+                    y=cls.START.y + alpha * (cls.FINAL_POINT.y - cls.START.y),
+                    z=cls.START.z + alpha * (cls.FINAL_POINT.z - cls.START.z),
+                )
+            )
+        knots = [-3.0 * interval + interval * i for i in range(count + 3 + 1)]
         msg = Bspline()
         msg.order = 3
-        msg.traj_id = 1
+        msg.traj_id = traj_id
+        msg.goal_id = goal_id
+        msg.final_segment = final_segment
         msg.start_time = node.get_clock().now().to_msg()
         msg.pos_pts = points
         msg.knots = knots
         return msg
 
-    def test_final_goal_bypasses_heading_guard_and_acknowledges(self, proc_info, controller):
+    def test_final_segment_completion_and_zero_command_hold(self, proc_info, controller):
         proc_info.assertWaitForStartup(process=controller, timeout=10)
         node = rclpy.create_node("controller_final_goal_test", context=self.context)
         cmd_received = []
@@ -131,7 +153,6 @@ class TestControllerFinalGoal(unittest.TestCase):
 
         executor = SingleThreadedExecutor(context=self.context)
         executor.add_node(node)
-        # 持续发布“已停在目标处”的里程计：控制器用 odom 速度判断停稳。
         odom_timer = node.create_timer(0.02, lambda: odom_pub.publish(self.make_odom(0.0)))
 
         def spin_for(seconds):
@@ -148,77 +169,65 @@ class TestControllerFinalGoal(unittest.TestCase):
             return predicate()
 
         try:
-            # 先让控制器收到里程计和一条朝向误差很大的轨迹。
             spin_for(0.3)
-            bspline_pub.publish(self.make_bspline(node))
-            self.assertTrue(
-                spin_until(
-                    lambda: any(msg.data for msg in frozen_received),
-                    4.0,
-                ),
-                "setup failed: controller did not enter heading freeze without a final goal",
-            )
-
-            # 尚无最终目标：不得产生 GoalArrival。
-            spin_for(0.5)
-            self.assertFalse(goal_arrivals, "must not confirm arrival without a valid FinalGoal")
-
-            # 此时机器人在最终目标处，odom 速度 0；FinalGoal 应解除航向阻塞并走主动停稳。
             goal = FinalGoal()
             goal.goal_id = 7
             goal.valid = True
-            goal.goal = Point(x=0.0, y=0.0, z=0.0)
+            goal.goal = Point(x=0.0, y=4.75, z=0.0)
             goal.stamp = node.get_clock().now().to_msg()
             goal_pub.publish(goal)
 
-            self.assertTrue(
-                spin_until(lambda: len(goal_arrivals) > 0, 5.0),
-                "controller did not publish GoalArrival after final goal became valid",
+            # 1) 普通轨迹（final_segment=false）即使末端在最终目标处，也不能确认到达。
+            bspline_pub.publish(self.make_bspline(node, 1, False))
+            spin_for(0.9)
+            self.assertEqual(
+                len(goal_arrivals),
+                0,
+                "non-final trajectory must never trigger GoalArrival",
             )
-            arrival = goal_arrivals[-1]
-            self.assertEqual(arrival.goal_id, 7)
-            self.assertEqual(arrival.traj_id, 1)
 
-            # 最终状态必须已退出航向冻结；诊断应报告 final_arrived。
-            self.assertTrue(
-                spin_until(
-                    lambda: any(
-                        json.loads(msg.data).get("final_arrived") is True
-                        and json.loads(msg.data).get("goal_valid") is True
-                        and json.loads(msg.data).get("execution_frozen") is False
-                        for msg in diagnostics
-                    ),
-                    2.5,
-                ),
-                "diagnostics did not report latched final arrival",
+            # 2) 最终段轨迹：必须在轨迹执行完成 + 零指令保持后确认。
+            bspline_pub.publish(self.make_bspline(node, 2, True))
+            spin_for(0.3)
+            # 0.3s < 0.7s 轨迹时长：此时尚未执行完成，不得确认。
+            self.assertEqual(
+                len(goal_arrivals),
+                0,
+                "GoalArrival published before final trajectory completion",
             )
-            self.assertTrue(cmd_received)
-            self.assertEqual(frozen_received[-1].data, False)
 
-            # 到达判定期间，同一 goal_id 的目标坐标更新只是 TF/定位漂移：
-            #   不得改写本轮锁定的目标。随后收到同一目标的下一段轨迹时，
-            #   控制器仍应按原目标再次进行最终停稳确认。
+            # 3) 同一 goal_id 的目标世界坐标漂移：到达目标应固定为最终轨迹末端。
             goal_moved = FinalGoal()
             goal_moved.goal_id = 7
             goal_moved.valid = True
             goal_moved.goal = Point(x=2.0, y=0.0, z=0.0)
             goal_moved.stamp = node.get_clock().now().to_msg()
             goal_pub.publish(goal_moved)
-            spin_for(0.2)
 
-            arrivals_before = len(goal_arrivals)
-            traj2 = self.make_bspline(node)
-            traj2.traj_id = 2
-            bspline_pub.publish(traj2)
+            self.assertTrue(
+                spin_until(lambda: len(goal_arrivals) > 0, 4.0),
+                "controller did not publish GoalArrival after final trajectory completion",
+            )
+            arrival = goal_arrivals[-1]
+            self.assertEqual(arrival.goal_id, 7)
+            self.assertEqual(arrival.traj_id, 2)
+
+            # 4) 诊断确认最终段完成、零指令保持后已锁存到达。
             self.assertTrue(
                 spin_until(
-                    lambda: len(goal_arrivals) > arrivals_before
-                    and goal_arrivals[-1].traj_id == 2,
-                    4.0,
+                    lambda: any(
+                        (d := json.loads(msg.data)).get("final_arrived") is True
+                        and d.get("final_segment") is True
+                        and d.get("final_traj_complete") is True
+                        and d.get("goal_valid") is True
+                        for msg in diagnostics
+                    ),
+                    2.5,
                 ),
-                "same-goal_id pose drift overwrote the locked final target",
+                "diagnostics did not report final segment completion + arrival",
             )
-            self.assertEqual(goal_arrivals[-1].goal_id, 7)
+            self.assertTrue(cmd_received)
+            self.assertFalse(frozen_received[-1].data)
         finally:
             odom_timer.cancel()
             node.destroy_timer(odom_timer)

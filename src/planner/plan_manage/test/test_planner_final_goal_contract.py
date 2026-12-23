@@ -138,14 +138,15 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
             return ack
 
         def is_final_connector(msg, goal_x):
-            # 最终连接：前三个控制点都在当前起点，后三个都在最终目标；
-            # 必须是有空间长度的 B-spline，而不是原地停车占位。
-            if len(msg.pos_pts) != 6:
+            # 最终连接：10 个控制点（前三个在当前起点、后三个在最终目标，
+            # 中间控制点 Z 来自全局路径高度）；必须标记 final_segment，且不是
+            # 原地停车占位。
+            if len(msg.pos_pts) != 10 or not msg.final_segment:
                 return False
             for p in msg.pos_pts[:3]:
                 if abs(p.x) > 1e-4 or abs(p.y) > 1e-4 or abs(p.z - 1.0) > 1e-4:
                     return False
-            for p in msg.pos_pts[3:]:
+            for p in msg.pos_pts[7:]:
                 if abs(p.x - goal_x) > 1e-4 or abs(p.y) > 1e-4 or abs(p.z - 1.0) > 1e-4:
                     return False
             return True

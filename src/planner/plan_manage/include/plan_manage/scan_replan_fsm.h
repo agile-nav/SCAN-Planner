@@ -554,8 +554,8 @@ namespace scan_planner
     void motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     // 当前段已到达局部目标：推进航点或结束本段
     void completeCurrentSegment(const char *reason);
-    // 把 local_data_ 里的当前轨迹打包发布
-    void publishCurrentTrajectory();
+    // 把 local_data_ 里的当前轨迹打包发布；final_segment 表示该轨迹是否最终段。
+    void publishCurrentTrajectory(bool final_segment = false);
     // 向 /local_planner/status 发布状态（空串不发布）
     void publishPlannerStatus(const std::string &state);
     // 同上，但把内存分配失败挡在 FSM 之外（fatal 期间堆可能仍不可用）。

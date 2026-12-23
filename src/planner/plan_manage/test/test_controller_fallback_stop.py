@@ -40,7 +40,7 @@ def generate_test_description():
             {
                 "motion_enabled_default": True,
                 "heading_error_threshold": 0.8,
-                "final_settle_time": 0.3,
+                "final_hold_time": 0.3,
             }
         ],
         output="screen",
@@ -80,7 +80,9 @@ class TestControllerFallbackStop(unittest.TestCase):
         return msg
 
     @staticmethod
-    def make_bspline(node, traj_id, step, goal_id=0, start_x=0.0, recovery_id=0):
+    def make_bspline(
+        node, traj_id, step, goal_id=0, start_x=0.0, recovery_id=0, final_segment=False
+    ):
         # 20 个控制点、均匀节点；knot 间隔 0.2s，缩短轨迹速度。
         count = 20
         interval = 0.2
@@ -91,6 +93,7 @@ class TestControllerFallbackStop(unittest.TestCase):
         msg.traj_id = traj_id
         msg.goal_id = goal_id
         msg.recovery_id = recovery_id
+        msg.final_segment = final_segment
         msg.start_time = node.get_clock().now().to_msg()
         msg.pos_pts = points
         msg.knots = knots
@@ -216,8 +219,9 @@ class TestControllerFallbackStop(unittest.TestCase):
                 "controller did not publish fallback release for the accepted recovery",
             )
 
-            # 4) 当前最终目标有效且轨迹末端就在目标容差内；即使 B-spline 的 goal_id
-            #    落后（目标上下文刷新滞后），仍必须判定为最终段，不能触发兜底。
+            # 4) final_segment=true 的轨迹即使 goal_id 落后（目标上下文刷新滞后），
+            #    也属于最终段，不能被执行层兜底锁存抢占；但 goal_id 不匹配时
+            #    不得确认到达。
             goal = FinalGoal()
             goal.goal_id = 7
             goal.valid = True
@@ -225,13 +229,16 @@ class TestControllerFallbackStop(unittest.TestCase):
             goal.stamp = node.get_clock().now().to_msg()
             goal_pub.publish(goal)
             spin_for(0.3)
-            bspline_pub.publish(self.make_bspline(node, 4, step=0.0, goal_id=6))
+            bspline_pub.publish(
+                self.make_bspline(node, 4, step=0.0, goal_id=6, final_segment=True)
+            )
             self.assertTrue(
                 spin_until(
                     lambda: (d := latest_diag()) is not None
-                    and d.get("final_arrived") is True
-                    and d.get("state") == "final_arrived"
-                    and d.get("fallback_stop_latched") is False,
+                    and d.get("state") == "final_approach"
+                    and d.get("traj_id") == 4
+                    and d.get("fallback_stop_latched") is False
+                    and d.get("final_arrived") is False,
                     5.0,
                 ),
                 "final segment with stale goal_id was incorrectly stopped by fallback",
