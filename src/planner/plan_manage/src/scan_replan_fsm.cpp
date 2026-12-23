@@ -815,6 +815,8 @@ namespace scan_planner
     resetControllerArrivalAck();
     final_arrival_waiting_ = false;
     final_arrival_wait_since_ = zero;
+    final_arrival_goal_id_ = 0;
+    final_arrival_goal_.setZero();
     close_to_goal_waiting_ = false;
     close_to_goal_wait_since_ = zero;
   }
@@ -831,50 +833,105 @@ namespace scan_planner
     return true;
   }
 
-  // 把当前最终目标上下文同步给控制器。只在目标点或有效性真正变化时发布，
-  // 并递增 goal_id：控制器/FSM 双方都以 goal_id 区分不同目标代。
+  // 根据运行模式取“目标身份”的权威定义：
+  //   mode3 且仍是参考系路径时，TF 只负责把它换算到 world，不改变目标身份，
+  //   所以用参考系下的有效终点；其它情况直接用 world 目标。
+  Eigen::Vector3d SCANReplanFSM::finalGoalIdentityPoint() const
+  {
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !global_frame_is_world_)
+      return reference_end_pt_;
+    return mission_goal_pt_;
+  }
+
+  // 把当前最终目标上下文同步给控制器。
+  //   goal_id 只在目标身份（权威系目标点）或有效性变化时换代；
+  //   TF 只改变世界位姿时，保持同一 goal_id、不解除已有到达确认。
+  //   最终到达确认期间锁定本次尝试的 goal_id/位姿，不发布漂移更新。
   void SCANReplanFSM::refreshFinalGoalContext()
   {
     if (!final_goal_pub_)
       return;
+
     const bool valid = isFinalTaskGoalActive();
     const Eigen::Vector3d goal = mission_goal_pt_;
-    bool changed = !goal_context_initialized_ || valid != goal_context_valid_;
-    if (valid && goal_context_valid_ &&
-        (goal.head<2>() - goal_context_goal_.head<2>()).norm() > status_goal_change_eps_)
-    {
-      changed = true;
-    }
-    if (!changed)
+    const Eigen::Vector3d identity = finalGoalIdentityPoint();
+
+    // 目标身份变化：首次初始化、有效性切换、或权威系目标点移动超过阈值。
+    //   注意 mode3 的参考 TF 漂移只改变 goal，不改变 reference_end_pt_，
+    //   因此不会走这个换代分支。
+    const bool valid_changed =
+        !goal_context_initialized_ || valid != goal_context_valid_;
+    const bool identity_changed =
+        valid && goal_context_valid_ &&
+        (identity.head<2>() - goal_context_identity_.head<2>()).norm() >
+            status_goal_change_eps_;
+    const bool context_changed = valid_changed || identity_changed;
+    const bool world_pose_changed =
+        valid && goal_context_valid_ &&
+        (goal.head<2>() - goal_context_goal_.head<2>()).norm() >
+            status_goal_change_eps_;
+
+    if (!context_changed && !world_pose_changed)
       return;
 
-    ++goal_context_seq_;
-    goal_context_initialized_ = true;
-    // 目标上下文变化意味着旧的 GoalArrival 不再对应当前目标。
-    resetControllerArrivalAck();
-    if (valid)
-      goal_context_goal_ = goal;
-    const bool was_valid = goal_context_valid_;
-    goal_context_valid_ = valid;
+    // 到达确认进行中：同一逻辑目标内只允许“冻结本次尝试”的位姿，
+    // 不因 TF 漂移修改 goal_id 或目标位姿。真正的身份/有效性变化仍走换代分支。
+    if (final_arrival_waiting_ && !context_changed)
+      return;
 
+    if (context_changed)
+    {
+      // 真正的目标换代意味着旧到达确认（以及仍在等待的旧到达尝试）全部作废。
+      if (final_arrival_waiting_)
+        resetControllerArrival();
+
+      ++goal_context_seq_;
+      goal_context_initialized_ = true;
+      resetControllerArrivalAck();
+      if (valid)
+      {
+        goal_context_goal_ = goal;
+        goal_context_identity_ = identity;
+      }
+      const bool was_valid = goal_context_valid_;
+      goal_context_valid_ = valid;
+
+      scan_planner_msgs::msg::FinalGoal msg;
+      msg.goal_id = goal_context_seq_;
+      msg.goal.x = goal_context_goal_.x();
+      msg.goal.y = goal_context_goal_.y();
+      msg.goal.z = goal_context_goal_.z();
+      msg.valid = valid;
+      msg.stamp = node_->now();
+      final_goal_pub_->publish(msg);
+
+      // 初始 invalid 消息不刷屏；有效性变化或真实目标换代都记录下来。
+      if (valid || was_valid)
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "[fsm] event=final_goal_ctx goal_id=%llu valid=%d goal=(%.2f,%.2f,%.2f)",
+                    static_cast<unsigned long long>(goal_context_seq_),
+                    static_cast<int>(valid), goal_context_goal_.x(),
+                    goal_context_goal_.y(), goal_context_goal_.z());
+      }
+      return;
+    }
+
+    // 同一逻辑目标内，TF 只改变世界位姿：更新发给控制器的目标坐标，
+    //   但保持 goal_id 不变，也不清除可能已经收到的同代确认。
+    goal_context_goal_ = goal;
     scan_planner_msgs::msg::FinalGoal msg;
     msg.goal_id = goal_context_seq_;
     msg.goal.x = goal_context_goal_.x();
     msg.goal.y = goal_context_goal_.y();
     msg.goal.z = goal_context_goal_.z();
-    msg.valid = valid;
+    msg.valid = true;
     msg.stamp = node_->now();
     final_goal_pub_->publish(msg);
-
-    // 初始 invalid 消息不刷屏；有效性变化或真实目标更新都记录下来。
-    if (valid || was_valid)
-    {
-      RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=final_goal_ctx goal_id=%llu valid=%d goal=(%.2f,%.2f,%.2f)",
-                  static_cast<unsigned long long>(goal_context_seq_),
-                  static_cast<int>(valid), goal_context_goal_.x(),
-                  goal_context_goal_.y(), goal_context_goal_.z());
-    }
+    RCLCPP_DEBUG(node_->get_logger(),
+                 "[fsm] event=final_goal_pose goal_id=%llu goal=(%.2f,%.2f,%.2f)",
+                 static_cast<unsigned long long>(goal_context_seq_),
+                 goal_context_goal_.x(), goal_context_goal_.y(), goal_context_goal_.z());
   }
 
   // 控制器发布最终到达确认。这里只做暂存；真正的接受条件（目标/轨迹/锁定状态）
@@ -1671,12 +1728,21 @@ namespace scan_planner
     const bool problem = isRecoverableProblem(
         replan_fail_count_ != 0, resume_rebuild_pending_, exec_state_ == EMERGENCY_STOP);
 
-    // 任务到点只认控制器确认：goal_id 必须对应当前有效最终目标，traj_id 必须是
-    //   当前执行轨迹，且目标仍然有效。FSM 自身不再看里程计距离/速度，也不再去抖。
+    // 任务到点只认控制器确认：等待最终到达时，必须对应当次到达尝试锁定的
+    //   goal_id/目标点，traj_id 必须是当前执行轨迹；非等待阶段仍按当前上下文校验。
+    //   这样 TF 漂移不能在上一次确认仍在路上时把比较基准换掉。
+    const uint64_t expected_arrival_goal_id =
+        final_arrival_waiting_ ? final_arrival_goal_id_ : goal_context_seq_;
+    const bool arrival_context_stable =
+        !final_arrival_waiting_ ||
+        (final_arrival_goal_id_ == goal_context_seq_ &&
+         (goal_context_goal_.head<2>() - final_arrival_goal_.head<2>()).norm() <=
+             status_goal_change_eps_);
     const bool controller_confirmed =
         status_have_goal_ && !status_is_stop_ && status_target_valid_ &&
         goal_context_valid_ && controller_arrival_received_ &&
-        controller_arrival_goal_id_ == goal_context_seq_ &&
+        controller_arrival_goal_id_ == expected_arrival_goal_id &&
+        arrival_context_stable &&
         planner_manager_ &&
         controller_arrival_traj_id_ ==
             static_cast<std::int64_t>(planner_manager_->local_data_.traj_id_);
@@ -4140,11 +4206,19 @@ namespace scan_planner
             : rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
         if (final_plan)
         {
+          // 锁定本次到达尝试的目标上下文：等待期间不再随 TF 漂移改写。
+          final_arrival_goal_id_ = goal_context_seq_;
+          final_arrival_goal_ = goal_context_goal_;
           RCLCPP_INFO(node_->get_logger(),
                       "[fsm] event=final_arrival_wait rid=%llu goal_id=%llu traj_id=%d",
                       static_cast<unsigned long long>(replan_rid_),
                       static_cast<unsigned long long>(goal_context_seq_),
                       info->traj_id_);
+        }
+        else
+        {
+          final_arrival_goal_id_ = 0;
+          final_arrival_goal_.setZero();
         }
       }
 

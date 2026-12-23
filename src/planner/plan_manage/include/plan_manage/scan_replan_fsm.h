@@ -275,11 +275,16 @@ namespace scan_planner
     // 上一次用于判定的目标点（参考系/map）
     Eigen::Vector3d status_goal_ref_{Eigen::Vector3d::Zero()};
     // ---------- 最终目标上下文与控制器到达确认 ----------
-    // 发给控制器的最终目标代数。目标点/有效性变化时递增；控制器确认必须携带它。
+    // 发给控制器的最终目标代数。只有“目标身份”变化/有效性变化时递增；
+    //   TF 造成的世界位姿漂移不换代。控制器确认必须携带它。
     uint64_t goal_context_seq_{0};
     bool goal_context_valid_{false};
     bool goal_context_initialized_{false};
+    // 发给控制器的最终目标世界位姿（可与 goal_context_seq_ 独立更新）。
     Eigen::Vector3d goal_context_goal_{Eigen::Vector3d::Zero()};
+    // 用于判定目标身份的权威系目标点：mode3 参考系路径用 reference_end_pt_，
+    //   其余情况（mode1/2、world 快照）用 world 系的 mission_goal_pt_。
+    Eigen::Vector3d goal_context_identity_{Eigen::Vector3d::Zero()};
     // 控制器已发布到达确认（等 updatePlannerStatus 做目标/轨迹一致性校验）。
     bool controller_arrival_received_{false};
     uint64_t controller_arrival_goal_id_{0};
@@ -287,6 +292,9 @@ namespace scan_planner
     // 已发出最终轨迹、正在等控制器确认；用于非阻塞的到达超时兜底。
     bool final_arrival_waiting_{false};
     rclcpp::Time final_arrival_wait_since_{0, 0, RCL_ROS_TIME};
+    // 本轮最终到达尝试锁定的目标代号与目标世界位姿；等待期间不随 TF 漂移修改。
+    uint64_t final_arrival_goal_id_{0};
+    Eigen::Vector3d final_arrival_goal_{Eigen::Vector3d::Zero()};
     // 上一次发布状态的时刻，用于心跳
     rclcpp::Time status_last_pub_time_{0, 0, RCL_ROS_TIME};
     // 持续失败/急停的起始时刻（用于 error 去抖）
@@ -456,8 +464,11 @@ namespace scan_planner
     // 当前是否处于"真正的任务最终目标"范围：mode1/3 始终是；mode2 仅最后一个航点。
     bool isFinalTaskGoalActive() const;
     // 根据 mission_goal_pt_ / target_valid / 模式决定是否发布 FinalGoal 上下文。
-    //   只有目标真正变化/有效性变化时才递增 goal_id 并发布。
+    //   只有目标身份真正变化/有效性变化时才递增 goal_id；
+    //   TF 导致的世界位姿漂移只更新 FinalGoal.goal，不换代、不动到达确认。
     void refreshFinalGoalContext();
+    // 返回决定 goal_id 的权威目标点（见 goal_context_identity_ 注释）。
+    Eigen::Vector3d finalGoalIdentityPoint() const;
     // 当前任务目标不再可信：置 target_valid=false 并清控制器确认/等待状态。
     //   新目标/重建任务开始时先调用，只有真正换算成功后才重新置 true。
     void invalidateTaskTarget();
