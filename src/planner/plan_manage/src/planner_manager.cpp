@@ -1432,38 +1432,150 @@ namespace scan_planner
       return false;
     }
 
-    // 全段碰撞检查：沿直线按网格分辨率的一半采样，用与运动方向一致的
-    // 机器人足迹检查，起点和终点都包含在内。
-    const double yaw = std::atan2(delta.y(), delta.x());
-    const double res = std::max(0.01, grid_map_->getResolution());
-    const double step = std::max(0.02, 0.5 * res);
-    const int sample_num = std::max(1, static_cast<int>(std::ceil(path_dist / step)));
-    for (int i = 0; i <= sample_num; ++i)
+    // 最终连接轨迹的 Z 必须跟随全局参考路径高度，不能使用起终点之间的
+    //   线性 Z 插值；否则楼梯/起伏地形上最后一段会切台阶或悬空。
+    auto to_world = [this](const Eigen::Vector3d &reference_point) {
+      return reference_to_world_ * reference_point;
+    };
+    double ref_duration = global_data_.global_duration_;
+    if (!std::isfinite(ref_duration) || ref_duration <= 1e-3)
     {
-      const double alpha = static_cast<double>(i) / static_cast<double>(sample_num);
-      const Eigen::Vector3d p = start_pt + alpha * delta;
-      const int occupancy = grid_map_->getInflateOccupancy(p, yaw);
-      if (occupancy != 0)
+      // pause 会把 global_duration_ 清 0，但 global_traj_ 仍保存暂停前的
+      //   全局参考；resume-at-goal 会在重建全局轨迹前生成最终连接。这里只在
+      //   缓存参考的末端与本次最终目标一致时复用它，避免误用别的旧目标高度。
+      const double cached_duration = global_data_.global_traj_.getTimeSum();
+      bool cached_ok = std::isfinite(cached_duration) && cached_duration > 1e-3;
+      double cached_end_err = std::numeric_limits<double>::infinity();
+      if (cached_ok)
+      {
+        const Eigen::Vector3d cached_end =
+            to_world(global_data_.global_traj_.evaluate(cached_duration));
+        if (!cached_end.allFinite())
+        {
+          cached_ok = false;
+        }
+        else
+        {
+          cached_end_err =
+              (cached_end.head<2>() - goal_pt.head<2>()).norm();
+          cached_ok = cached_end_err <= 0.5;
+        }
+      }
+      if (cached_ok)
+      {
+        ref_duration = cached_duration;
+        RCLCPP_INFO(node_->get_logger(),
+                    "[final_connector] event=use_cached_reference rid=%llu "
+                    "duration=%.2fs end_err=%.3fm",
+                    static_cast<unsigned long long>(diag_rid_), ref_duration,
+                    cached_end_err);
+      }
+      else
       {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                             "[final_connector] event=blocked rid=%llu sample=%d/%d "
-                             "p=(%.2f,%.2f,%.2f) start=(%.2f,%.2f,%.2f) "
-                             "goal=(%.2f,%.2f,%.2f) occ=%d",
-                             static_cast<unsigned long long>(diag_rid_), i, sample_num,
-                             p(0), p(1), p(2), start_pt(0), start_pt(1), start_pt(2),
-                             goal_pt(0), goal_pt(1), goal_pt(2), occupancy);
-        last_failure_ = ReplanFailure::TARGET_OCCUPIED;
+                             "[final_connector] event=unavailable rid=%llu "
+                             "reason=no_global_reference",
+                             static_cast<unsigned long long>(diag_rid_));
+        last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
         return false;
       }
     }
 
-    // 直线 B 样条：前三个控制点相同 → 起点零速/零加速，后三个相同 →
-    // 终点零速/零加速。曲线始终落在起终点连线上且首尾严格等于两点。
-    Eigen::MatrixXd control_points(3, 6);
+    // 找到机器人起点在全局参考路径上的最近投影，作为最终段高度的起点。
+    constexpr double kProjectStep = 0.05;
+    double t_start = 0.0;
+    double best_dist2 = std::numeric_limits<double>::infinity();
+    bool ref_finite = true;
+    auto consider_projection = [&](double t) {
+      const Eigen::Vector3d wp = to_world(global_data_.global_traj_.evaluate(t));
+      if (!wp.allFinite())
+      {
+        ref_finite = false;
+        return;
+      }
+      const double d2 = (wp.head<2>() - start_pt.head<2>()).squaredNorm();
+      if (d2 < best_dist2)
+      {
+        best_dist2 = d2;
+        t_start = t;
+      }
+    };
+    for (double gt = 0.0; gt < ref_duration; gt += kProjectStep)
+      consider_projection(gt);
+    consider_projection(ref_duration);
+    if (!ref_finite)
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                           "[final_connector] event=unavailable rid=%llu "
+                           "reason=non_finite_global_reference",
+                           static_cast<unsigned long long>(diag_rid_));
+      last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+      return false;
+    }
+
+    // 从起点投影到路径末端采样世界系高度折线。
+    const double t_begin =
+        std::min(t_start, std::max(0.0, ref_duration - kProjectStep));
+    std::vector<Eigen::Vector3d> height_reference;
+    constexpr double kHeightSampleStep = 0.02;
+    for (double gt = t_begin; gt < ref_duration - 1e-9; gt += kHeightSampleStep)
+    {
+      const Eigen::Vector3d wp = to_world(global_data_.global_traj_.evaluate(gt));
+      if (!wp.allFinite())
+      {
+        ref_finite = false;
+        break;
+      }
+      height_reference.push_back(wp);
+    }
+    if (ref_finite)
+    {
+      const Eigen::Vector3d wp =
+          to_world(global_data_.global_traj_.evaluate(ref_duration));
+      if (!wp.allFinite())
+      {
+        ref_finite = false;
+      }
+      else
+      {
+        height_reference.push_back(wp);
+      }
+    }
+    if (!ref_finite || height_reference.size() < 2)
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                           "[final_connector] event=unavailable rid=%llu "
+                           "reason=insufficient_height_reference",
+                           static_cast<unsigned long long>(diag_rid_));
+      last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+      return false;
+    }
+
+    // 最终连接轨迹：10 个控制点，前 3 个固定起点、后 3 个固定终点；
+    //   中间控制点 XY 沿起终点连线，Z 取全局参考路径高度剖面，并做首尾高度
+    //   修正使曲线起点/终点严格贴合真实起终点。
+    constexpr int kNumConnectorCtrl = 10;
+    Eigen::MatrixXd control_points(3, kNumConnectorCtrl);
     for (int i = 0; i < 3; ++i)
       control_points.col(i) = start_pt;
-    for (int i = 3; i < 6; ++i)
+    for (int i = kNumConnectorCtrl - 3; i < kNumConnectorCtrl; ++i)
       control_points.col(i) = goal_pt;
+
+    const double z_ref_start =
+        referenceHeightAtXY(height_reference, start_pt.head<2>());
+    const double z_ref_goal =
+        referenceHeightAtXY(height_reference, goal_pt.head<2>());
+    for (int i = 3; i < kNumConnectorCtrl - 3; ++i)
+    {
+      const double alpha =
+          static_cast<double>(i - 2) /
+          static_cast<double>(kNumConnectorCtrl - 5);
+      Eigen::Vector3d p = start_pt + alpha * delta;
+      const double z_ref = referenceHeightAtXY(height_reference, p.head<2>());
+      p.z() = z_ref + (1.0 - alpha) * (start_pt.z() - z_ref_start) +
+              alpha * (goal_pt.z() - z_ref_goal);
+      control_points.col(i) = p;
+    }
 
     // 末端连接刻意放慢：目标峰值只取名义速度/加速度上限的 80%。
     //   本形状（前 3 点相同、后 3 点相同）的实际峰值速度约 2.25*D/T，
@@ -1479,9 +1591,11 @@ namespace scan_planner
 
     UniformBspline final_traj;
     bool feasible = false;
-    for (int attempt = 0; attempt < 6; ++attempt)
+    for (int attempt = 0; attempt < 8; ++attempt)
     {
-      UniformBspline candidate(control_points, 3, duration / 3.0);
+      const double interval =
+          duration / static_cast<double>(kNumConnectorCtrl - 3);
+      UniformBspline candidate(control_points, 3, interval);
       candidate.setLogger(node_->get_logger());
       const double candidate_duration = candidate.getTimeSum();
       if (!(candidate_duration > 1e-6))
@@ -1530,6 +1644,42 @@ namespace scan_planner
                   static_cast<unsigned long long>(diag_rid_), head_err, tail_err);
       last_failure_ = ReplanFailure::PARAMETERIZE_FAILED;
       return false;
+    }
+
+    // 高度剖面会改变最终空间曲线，必须沿实际生成的三维 B 样条做碰撞检查，
+    //   不能再用起终点直线的直线采样替代。采样密度按速度上限保证不超过
+    //   半个地图分辨率的空间步长。
+    const double res = std::max(0.01, grid_map_->getResolution());
+    const double step = std::max(0.02, 0.5 * res);
+    const int collision_samples = std::max(
+        2, static_cast<int>(std::ceil(traj_duration * vlim / step)));
+    Eigen::Vector2d last_dir = delta.head<2>();
+    for (int i = 0; i <= collision_samples; ++i)
+    {
+      const double t = traj_duration * static_cast<double>(i) /
+                       static_cast<double>(collision_samples);
+      const Eigen::Vector3d p = final_traj.evaluateDeBoorT(t);
+      const Eigen::Vector3d p_next = final_traj.evaluateDeBoorT(
+          std::min(traj_duration,
+                   t + traj_duration / static_cast<double>(collision_samples)));
+      const Eigen::Vector2d dir = (p_next - p).head<2>();
+      if (dir.squaredNorm() > 1e-8)
+        last_dir = dir;
+      const double yaw = std::atan2(last_dir.y(), last_dir.x());
+      const int occupancy = grid_map_->getInflateOccupancy(p, yaw);
+      if (occupancy != 0)
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                             "[final_connector] event=blocked rid=%llu sample=%d/%d "
+                             "p=(%.2f,%.2f,%.2f) start=(%.2f,%.2f,%.2f) "
+                             "goal=(%.2f,%.2f,%.2f) occ=%d",
+                             static_cast<unsigned long long>(diag_rid_), i,
+                             collision_samples, p(0), p(1), p(2), start_pt(0),
+                             start_pt(1), start_pt(2), goal_pt(0), goal_pt(1),
+                             goal_pt(2), occupancy);
+        last_failure_ = ReplanFailure::TARGET_OCCUPIED;
+        return false;
+      }
     }
 
     updateTrajInfo(final_traj, node_->now());
