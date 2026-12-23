@@ -76,6 +76,9 @@ namespace scan_planner
   {
 
   private:
+    // 单测访问私有初值状态；不参与生产逻辑。
+    friend class SCANReplanFSMTestAccess;
+
     // 状态机的六个状态（下面各自的中文含义见上）
     // enum = 枚举：把一组有名字的整数常量放在一起。
     /* ---------- flag ---------- */
@@ -101,6 +104,26 @@ namespace scan_planner
       MANUAL_TARGET = 1,
       PRESET_TARGET = 2,
       REFERENCE_PATH = 3,
+    };
+
+    // 控制器到达确认等待：任一时刻最多只有一个。
+    //   FINAL_ACK    = 最终局部轨迹已发出，等待控制器最终到点确认；
+    //   CLOSE_CONFIRM = 机器人已在最终目标附近，已发停车轨迹，等待最终确认。
+    // 等待绑定目标代次/目标位姿/轨迹 id/期望执行状态；任一上下文变化即结束。
+    enum class ArrivalWaitKind
+    {
+      NONE,
+      FINAL_ACK,
+      CLOSE_CONFIRM,
+    };
+    struct ArrivalWait
+    {
+      ArrivalWaitKind kind{ArrivalWaitKind::NONE};
+      rclcpp::Time since{0, 0, RCL_ROS_TIME};
+      uint64_t goal_id{0};
+      int64_t traj_id{-1};
+      Eigen::Vector3d goal{Eigen::Vector3d::Zero()};
+      FSM_EXEC_STATE expected_state{INIT};
     };
 
     // ---------- 规划用的工具对象 ----------
@@ -209,7 +232,9 @@ namespace scan_planner
     // 避免异常继续向外传播导致节点退出。
     bool memory_error_latched_{false};
     FSM_EXEC_STATE exec_state_{INIT};
-    int continuously_called_times_{0};
+    // 当前这轮局部轨迹规划上下文是否已经消耗过 guide 首次尝试。
+    //   只在开始新的局部规划上下文时复位；同状态通知/失败重试不得改变它。
+    bool guide_attempted_for_current_reference_{false};
     // 连续规划失败计数：达到上限后进入急停，等待新目标/恢复。
     int replan_fail_count_{0};
     int max_replan_fail_count_{1000};
@@ -270,18 +295,23 @@ namespace scan_planner
     // 上一次用于判定的目标点（参考系/map）
     Eigen::Vector3d status_goal_ref_{Eigen::Vector3d::Zero()};
     // ---------- 最终目标上下文与控制器到达确认 ----------
-    // 发给控制器的最终目标代数。目标点/有效性变化时递增；控制器确认必须携带它。
+    // 发给控制器的最终目标代数。只有“目标身份”变化/有效性变化时递增；
+    //   TF 造成的世界位姿漂移不换代。控制器确认必须携带它。
     uint64_t goal_context_seq_{0};
     bool goal_context_valid_{false};
     bool goal_context_initialized_{false};
+    // 发给控制器的最终目标世界位姿（可与 goal_context_seq_ 独立更新）。
     Eigen::Vector3d goal_context_goal_{Eigen::Vector3d::Zero()};
+    // 用于判定目标身份的权威系目标点：mode3 参考系路径用 reference_end_pt_，
+    //   其余情况（mode1/2、world 快照）用 world 系的 mission_goal_pt_。
+    Eigen::Vector3d goal_context_identity_{Eigen::Vector3d::Zero()};
     // 控制器已发布到达确认（等 updatePlannerStatus 做目标/轨迹一致性校验）。
     bool controller_arrival_received_{false};
     uint64_t controller_arrival_goal_id_{0};
     int64_t controller_arrival_traj_id_{0};
-    // 已发出最终轨迹、正在等控制器确认；用于非阻塞的到达超时兜底。
-    bool final_arrival_waiting_{false};
-    rclcpp::Time final_arrival_wait_since_{0, 0, RCL_ROS_TIME};
+    // 当前控制器到达尝试（final / close-to-goal）的唯一状态源。
+    //   目标代次、目标位姿、轨迹 id 和期望状态都随它一起创建/失效。
+    ArrivalWait arrival_wait_;
     // 上一次发布状态的时刻，用于心跳
     rclcpp::Time status_last_pub_time_{0, 0, RCL_ROS_TIME};
     // 持续失败/急停的起始时刻（用于 error 去抖）
@@ -314,10 +344,6 @@ namespace scan_planner
     // 【单发事件】本任务已判定"失败终结"，由 abandonMission() **立即发布**
     //   一帧 failed；下一拍 status_have_goal_ 已为 false ⇒ 回落 idle。
     bool status_task_failed_{false};
-    // 规划器报告 CLOSE_TO_GOAL 后的阻塞等待：等控制器确认最终到达。
-    //   该分支不再自行检查里程计距离/速度，只负责等待 controller 的 GoalArrival。
-    bool close_to_goal_waiting_{false};
-    rclcpp::Time close_to_goal_wait_since_{0, 0, RCL_ROS_TIME};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
     std::string status_name_paused_{"stopped"};
@@ -423,10 +449,13 @@ namespace scan_planner
     // 把实测位置投影到当前局部轨迹，返回对应轨迹时刻（P0：仅诊断用）
     double projectOdomToTrajParam(double t_hint) const;
 
-    /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */
-    // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志
+    // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志。
+    //   只有真正的状态切换会重置各状态入口语义；同状态调用不再累计重试次数。
     void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);
-    std::pair<int, SCANReplanFSM::FSM_EXEC_STATE> timesOfConsecutiveStateCalls();
+    // 开始一轮新的局部轨迹生成上下文：归还 guide 的首次尝试机会。
+    void resetGuideAttemptForNewPlanningContext(const char *reason);
+    // GEN_NEW_TRAJ 的初值策略：本上下文第一次调用返回 kGuide，之后返回 kRandom。
+    ReplanInitMode nextGenerationInitMode();
     void printFSMExecState();
 
     void planGlobalTrajbyGivenWps();
@@ -445,11 +474,23 @@ namespace scan_planner
     void resetControllerArrival();
     // 只清确认，不动等待计时（用于目标点变化但仍在同一最终阶段的情况）。
     void resetControllerArrivalAck();
+    // 到达等待的统一生命周期接口：创建时绑定当前目标/轨迹/期望状态，
+    //   结束/上下文失效时一次性清理等待、计时、目标快照和控制器确认。
+    void beginFinalArrivalWait(const char* reason);
+    void beginCloseToGoalWait(const char* reason);
+    void endArrivalWait(const char* reason);
+    bool hasFinalArrivalWait() const;
+    bool hasCloseToGoalWait() const;
+    bool arrivalWaitContextValid() const;
+    bool ensureArrivalWaitContextValid(const char* where);
     // 当前是否处于"真正的任务最终目标"范围：mode1/3 始终是；mode2 仅最后一个航点。
     bool isFinalTaskGoalActive() const;
     // 根据 mission_goal_pt_ / target_valid / 模式决定是否发布 FinalGoal 上下文。
-    //   只有目标真正变化/有效性变化时才递增 goal_id 并发布。
+    //   只有目标身份真正变化/有效性变化时才递增 goal_id；
+    //   TF 导致的世界位姿漂移只更新 FinalGoal.goal，不换代、不动到达确认。
     void refreshFinalGoalContext();
+    // 返回决定 goal_id 的权威目标点（见 goal_context_identity_ 注释）。
+    Eigen::Vector3d finalGoalIdentityPoint() const;
     // 当前任务目标不再可信：置 target_valid=false 并清控制器确认/等待状态。
     //   新目标/重建任务开始时先调用，只有真正换算成功后才重新置 true。
     void invalidateTaskTarget();

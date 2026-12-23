@@ -381,15 +381,35 @@ private:
       }
       goal_valid_ = false;
       final_approach_ = false;
+      final_target_locked_ = false;
       resetFinalSettle();
       return;
     }
 
-    const bool goal_changed = !goal_valid_ || msg->goal_id != goal_id_ ||
+    const bool goal_id_changed = !goal_valid_ || msg->goal_id != goal_id_;
+    const bool goal_changed = goal_id_changed ||
                               (goal - final_goal_).head<2>().norm() > 1e-4;
+
+    // 进入最终接近后，本轮到达判定冻结为当时的目标位姿。
+    //   同一 goal_id 的坐标更新只是定位/TF 漂移，不得在本轮判定中改写目标。
+    //   真正的新目标（goal_id 变化）仍解除锁定并采纳新目标。
+    if (goal_valid_ && final_target_locked_ &&
+        goal_id_ == final_target_goal_id_ && !goal_id_changed)
+    {
+      RCLCPP_DEBUG(get_logger(),
+                   "[ctrl] event=final_goal_pose_ignored goal_id=%llu "
+                   "locked_goal=(%.2f,%.2f,%.2f) new_goal=(%.2f,%.2f,%.2f)",
+                   static_cast<unsigned long long>(goal_id_),
+                   final_goal_.x(), final_goal_.y(), final_goal_.z(),
+                   goal.x(), goal.y(), goal.z());
+      return;
+    }
+
     goal_valid_ = true;
     goal_id_ = msg->goal_id;
     final_goal_ = goal;
+    if (goal_id_changed)
+      final_target_locked_ = false;
     if (goal_changed)
     {
       resetFinalSettle();
@@ -753,6 +773,14 @@ private:
     final_approach_ = goal_valid_ &&
         (goal_distance <= final_approach_radius_ || traj_end_to_goal <= finish_dist_);
 
+    // 第一次进入最终接近时锁定当前目标位姿，之后的同 goal_id 位姿更新
+    //   不再改写本轮到达判定的比较基准。
+    if (final_approach_ && !final_target_locked_)
+    {
+      final_target_locked_ = true;
+      final_target_goal_id_ = goal_id_;
+    }
+
     // 朝向差太多 → 非最终阶段仍然先原地转向，不要往前走；
     //   最终阶段禁止这里提前 return，让控制器可以忽略朝向完成到达/停车。
     if (!final_approach_ && std::abs(yaw_error) > heading_error_threshold_)
@@ -982,6 +1010,9 @@ private:
   Eigen::Vector3d traj_end_{Eigen::Vector3d::Zero()};
   bool final_approach_{false};
   bool final_arrived_{false};
+  // 进入最终接近时锁定目标位姿：同一 goal_id 的后续坐标更新不再改写本次判定。
+  bool final_target_locked_{false};
+  std::uint64_t final_target_goal_id_{0};
   double final_goal_error_{0.0};
   rclcpp::Time final_settle_since_{0, 0, RCL_ROS_TIME};
   // 运行时限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。

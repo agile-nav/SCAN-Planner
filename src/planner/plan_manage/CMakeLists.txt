@@ -150,6 +150,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_global_path_timing Eigen3::Eigen)
   endif()
 
+  # FSM guide 初值策略：同状态通知不能消耗/复位 guide，只有新上下文才重启策略。
+  ament_add_gtest(test_fsm_guide_attempt test/test_fsm_guide_attempt.cpp
+                  src/scan_replan_fsm.cpp src/planner_manager.cpp)
+  if(TARGET test_fsm_guide_attempt)
+    target_include_directories(test_fsm_guide_attempt PRIVATE include)
+    ament_target_dependencies(test_fsm_guide_attempt ${scan_planner_dependencies})
+    target_link_libraries(test_fsm_guide_attempt Eigen3::Eigen)
+  endif()
+
   # Python 单测临时关掉 pytest 插件自动加载，避免环境里的第三方插件干扰
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")

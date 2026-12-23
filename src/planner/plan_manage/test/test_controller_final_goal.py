@@ -5,7 +5,8 @@
      没有最终目标时控制器应停在 heading_freeze；
   2. 发布最终目标 FinalGoal（目标就在机器人当前位置附近）：
      控制器必须绕过航向硬阻塞，主动归零并等停稳，然后发布 GoalArrival；
-  3. 确认 GoalArrival 的 goal_id / traj_id 与输入一致。
+  3. 确认 GoalArrival 的 goal_id / traj_id 与输入一致；
+  4. 进入最终接近后，同 goal_id 的目标坐标更新不得改写本次到达判定的目标。
 
 运行：
   colcon test --packages-select scan_planner --ctest-args -R controller_final_goal
@@ -193,6 +194,31 @@ class TestControllerFinalGoal(unittest.TestCase):
             )
             self.assertTrue(cmd_received)
             self.assertEqual(frozen_received[-1].data, False)
+
+            # 到达判定期间，同一 goal_id 的目标坐标更新只是 TF/定位漂移：
+            #   不得改写本轮锁定的目标。随后收到同一目标的下一段轨迹时，
+            #   控制器仍应按原目标再次进行最终停稳确认。
+            goal_moved = FinalGoal()
+            goal_moved.goal_id = 7
+            goal_moved.valid = True
+            goal_moved.goal = Point(x=2.0, y=0.0, z=0.0)
+            goal_moved.stamp = node.get_clock().now().to_msg()
+            goal_pub.publish(goal_moved)
+            spin_for(0.2)
+
+            arrivals_before = len(goal_arrivals)
+            traj2 = self.make_bspline(node)
+            traj2.traj_id = 2
+            bspline_pub.publish(traj2)
+            self.assertTrue(
+                spin_until(
+                    lambda: len(goal_arrivals) > arrivals_before
+                    and goal_arrivals[-1].traj_id == 2,
+                    4.0,
+                ),
+                "same-goal_id pose drift overwrote the locked final target",
+            )
+            self.assertEqual(goal_arrivals[-1].goal_id, 7)
         finally:
             odom_timer.cancel()
             node.destroy_timer(odom_timer)
