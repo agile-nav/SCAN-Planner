@@ -67,9 +67,16 @@ public:
     // 最终接近区半径：机器人到最终目标或当前轨迹末端到最终目标进入该半径后，
     // 航向保护不再阻塞位置推进，控制器优先完成最终停车。
     final_approach_radius_ = declare_parameter<double>("final_approach_radius", 1.0);
-    // 停稳判定的水平速度阈值与连续保持时间
-    final_speed_tolerance_ = declare_parameter<double>("final_speed_tolerance", 0.05);
-    final_settle_time_ = declare_parameter<double>("final_settle_time", 1.0);
+    // 最终轨迹执行完成且位置进入 finish_dist 后，零指令连续保持时间。
+    //   当前不再使用里程计瞬时速度判停稳；达到该时间后控制器发布 GoalArrival。
+    final_hold_time_ = declare_parameter<double>("final_hold_time", 0.5);
+    if (!std::isfinite(final_hold_time_) || final_hold_time_ <= 0.0)
+    {
+      RCLCPP_ERROR(get_logger(),
+                   "[ctrl] invalid final_hold_time=%.3f; fallback to 0.5s",
+                   final_hold_time_);
+      final_hold_time_ = 0.5;
+    }
     // 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead_ = declare_parameter<double>("time_lead", 0.2);
     // 非最终局部轨迹的后继缺失兜底：按实际速度/剩余弧长动态判断，不再等待轨迹末端
@@ -178,9 +185,9 @@ public:
     RCLCPP_INFO(get_logger(),
                 "[ctrl] event=startup heading_threshold=%.2f max_vx=%.2f max_vy=%.2f "
                 "max_vyaw=%.2f time_forward=%.2f time_lead=%.2f final_radius=%.2f "
-                "final_settle=%.2fs diag_period=1.0s",
+                "final_hold=%.2fs diag_period=1.0s",
                 heading_error_threshold_, max_vx_, max_vy_, max_vyaw_,
-                time_forward_, time_lead_, final_approach_radius_, final_settle_time_);
+                time_forward_, time_lead_, final_approach_radius_, final_hold_time_);
   }
 
 private:
@@ -336,10 +343,12 @@ private:
     return traj_arc_vmax_suffix_[arcLowerIndex(t)];
   }
 
-  // 清除"连续停稳"计时；位置、速度或目标变化时都要重新开始。
-  void resetFinalSettle()
+  // 清除最终到点的零指令保持计时；任何条件失效都重新开始。
+  void resetFinalHold()
   {
-    final_settle_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    final_hold_active_ = false;
+    final_hold_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    final_hold_elapsed_ = 0.0;
   }
 
   // 控制器确认最终到达：只在最终目标附近停稳并保持之后发布一次。
@@ -354,11 +363,12 @@ private:
     msg.stamp = now();
     goal_arrived_pub_->publish(msg);
     RCLCPP_INFO(get_logger(),
-                "[ctrl] event=goal_arrived goal_id=%llu traj_id=%lld goal=(%.2f,%.2f,%.2f) "
+                "[ctrl] event=goal_arrived goal_id=%llu traj_id=%lld target=(%.2f,%.2f,%.2f) "
                 "goal_error=%.3f",
                 static_cast<unsigned long long>(goal_id_),
                 static_cast<long long>(traj_id_),
-                final_goal_.x(), final_goal_.y(), final_goal_.z(), final_goal_error_);
+                arrival_target_.x(), arrival_target_.y(), arrival_target_.z(),
+                final_goal_error_);
   }
 
   // FSM 的最终目标上下文。
@@ -381,38 +391,21 @@ private:
       }
       goal_valid_ = false;
       final_approach_ = false;
-      final_target_locked_ = false;
-      resetFinalSettle();
+      resetFinalHold();
       return;
     }
 
     const bool goal_id_changed = !goal_valid_ || msg->goal_id != goal_id_;
-    const bool goal_changed = goal_id_changed ||
-                              (goal - final_goal_).head<2>().norm() > 1e-4;
-
-    // 进入最终接近后，本轮到达判定冻结为当时的目标位姿。
-    //   同一 goal_id 的坐标更新只是定位/TF 漂移，不得在本轮判定中改写目标。
-    //   真正的新目标（goal_id 变化）仍解除锁定并采纳新目标。
-    if (goal_valid_ && final_target_locked_ &&
-        goal_id_ == final_target_goal_id_ && !goal_id_changed)
-    {
-      RCLCPP_DEBUG(get_logger(),
-                   "[ctrl] event=final_goal_pose_ignored goal_id=%llu "
-                   "locked_goal=(%.2f,%.2f,%.2f) new_goal=(%.2f,%.2f,%.2f)",
-                   static_cast<unsigned long long>(goal_id_),
-                   final_goal_.x(), final_goal_.y(), final_goal_.z(),
-                   goal.x(), goal.y(), goal.z());
-      return;
-    }
+    const double goal_pose_delta = (goal - final_goal_).head<2>().norm();
 
     goal_valid_ = true;
     goal_id_ = msg->goal_id;
     final_goal_ = goal;
+
     if (goal_id_changed)
-      final_target_locked_ = false;
-    if (goal_changed)
     {
-      resetFinalSettle();
+      // 真正换目标：旧的最终轨迹和到达保持状态作废，等待规划器下发新轨迹。
+      resetFinalHold();
       final_approach_ = false;
       RCLCPP_INFO(get_logger(),
                   "[ctrl] event=final_goal goal_id=%llu valid=1 goal=(%.2f,%.2f,%.2f) "
@@ -420,6 +413,18 @@ private:
                   static_cast<unsigned long long>(goal_id_),
                   final_goal_.x(), final_goal_.y(), final_goal_.z(),
                   static_cast<int>(final_arrived_));
+    }
+    else if (goal_pose_delta > 1e-4)
+    {
+      // 同一 goal_id 的世界坐标更新（TF/定位漂移）：不再锁存 FinalGoal 位姿。
+      //   最终到达目标固定在最终轨迹末端 arrival_target_，这里只更新上下文，
+      //   不清零零指令保持计时。
+      RCLCPP_DEBUG(get_logger(),
+                   "[ctrl] event=final_goal_pose_update goal_id=%llu "
+                   "old_goal=(%.2f,%.2f,%.2f) new_goal=(%.2f,%.2f,%.2f)",
+                   static_cast<unsigned long long>(goal_id_),
+                   final_goal_.x(), final_goal_.y(), final_goal_.z(),
+                   goal.x(), goal.y(), goal.z());
     }
   }
 
@@ -539,6 +544,12 @@ private:
     d.traj_goal_id = traj_goal_id_;
     d.final_approach = final_approach_;
     d.final_arrived = final_arrived_;
+    d.final_segment = traj_is_final_;
+    d.final_traj_complete =
+        traj_is_final_ && traj_duration_ > 1e-6 &&
+        exec_time_ >= traj_duration_ - 1e-3;
+    d.final_hold_active = final_hold_active_;
+    d.final_hold_elapsed = final_hold_elapsed_;
     d.goal_error = final_goal_error_;
     d.fallback_stop_latched = fallback_stop_latched_;
     d.fallback_remaining_length = fallback_last_remaining_length_;
@@ -626,18 +637,23 @@ private:
     fallback_last_remaining_length_ = 0.0;
     fallback_last_required_stop_distance_ = 0.0;
     fallback_last_speed_used_ = 0.0;
-    resetFinalSettle();
+    resetFinalHold();
     traj_end_ = traj_[0].evaluateDeBoorT(traj_duration_);
+    // 最终段标记由 FSM 给出；到达目标固定为这条最终轨迹的末端。
+    //   到达判定不再使用会漂移的 FinalGoal 世界坐标，也不再需要目标位姿锁存。
+    traj_is_final_ = msg->final_segment;
+    arrival_target_ = traj_end_;
     rebuildTrajectoryArcData();
     // 标记“已经有轨迹可跟踪了”
     receive_traj_ = true;
     // 事件日志：每条新轨迹一条，便于和规划器的 traj_id/目标上下文对齐
     RCLCPP_INFO(get_logger(),
                 "[ctrl] event=traj_received traj_id=%lld goal_id=%llu recovery_id=%llu "
-                "duration=%.3fs",
+                "duration=%.3fs final_segment=%d",
                 static_cast<long long>(traj_id_),
                 static_cast<unsigned long long>(traj_goal_id_),
-                static_cast<unsigned long long>(msg->recovery_id), traj_duration_);
+                static_cast<unsigned long long>(msg->recovery_id), traj_duration_,
+                static_cast<int>(traj_is_final_));
     if (resumed_from_fallback)
     {
       RCLCPP_INFO(get_logger(),
@@ -687,7 +703,7 @@ private:
     if (!motion_enabled_)
     {
       diag_state_ = "motion_disabled";
-      resetFinalSettle();
+      resetFinalHold();
       publishExecutionFrozen(true);
       last_update_time_ = now();
       publishStop();
@@ -697,7 +713,7 @@ private:
     if (!receive_traj_ || !have_odom_)
     {
       diag_state_ = "no_traj";
-      resetFinalSettle();
+      resetFinalHold();
       publishExecutionFrozen(false);
       // 事件日志：2s 一次，足够定位“为什么不动”，又不会刷屏
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -715,7 +731,7 @@ private:
     if (paused_)
     {
       diag_state_ = "paused";
-      resetFinalSettle();
+      resetFinalHold();
       publishExecutionFrozen(true);
       publishStop();
       last_update_time_ = current_time;
@@ -736,7 +752,7 @@ private:
     if (fallback_stop_latched_)
     {
       diag_state_ = "fallback_stop";
-      resetFinalSettle();
+      resetFinalHold();
       publishExecutionFrozen(false);
       publishStop();
       last_update_time_ = current_time;
@@ -769,23 +785,20 @@ private:
         ? (final_goal_ - odom_pos_).head<2>().norm() : 0.0;
     const double traj_end_to_goal = goal_valid_
         ? (traj_end_ - final_goal_).head<2>().norm() : std::numeric_limits<double>::infinity();
-    final_goal_error_ = goal_distance;
+    const double arrival_distance = (arrival_target_ - odom_pos_).head<2>().norm();
+    final_goal_error_ = traj_is_final_ ? arrival_distance : goal_distance;
+    // 最终段标记直接进入最终接近；普通轨迹仍保留按距离的最终接近提示，
+    //   用于绕过航向硬阻塞/避免执行层兜底抢占。最终到点只认 final_segment 轨迹。
     final_approach_ = goal_valid_ &&
-        (goal_distance <= final_approach_radius_ || traj_end_to_goal <= finish_dist_);
-
-    // 第一次进入最终接近时锁定当前目标位姿，之后的同 goal_id 位姿更新
-    //   不再改写本轮到达判定的比较基准。
-    if (final_approach_ && !final_target_locked_)
-    {
-      final_target_locked_ = true;
-      final_target_goal_id_ = goal_id_;
-    }
+        (traj_is_final_ || goal_distance <= final_approach_radius_ ||
+         traj_end_to_goal <= finish_dist_);
 
     // 朝向差太多 → 非最终阶段仍然先原地转向，不要往前走；
     //   最终阶段禁止这里提前 return，让控制器可以忽略朝向完成到达/停车。
     if (!final_approach_ && std::abs(yaw_error) > heading_error_threshold_)
     {
       diag_state_ = "heading_freeze";
+      resetFinalHold();
       // 告诉规划器“我在转向，先暂停轨迹时钟”
       publishExecutionFrozen(true);
       // 只发转向、不前进
@@ -817,7 +830,7 @@ private:
     //   - 一旦触发就锁存零输出，并发布 recovery_id；直到收到带同编号的正常
     //     恢复轨迹才解除（急停停车轨迹/旧轨迹不带编号，不能误恢复）。
     {
-      const bool is_final_goal_segment = final_approach_;
+      const bool is_final_goal_segment = final_approach_ || traj_is_final_;
       fallback_last_remaining_length_ = 0.0;
       fallback_last_required_stop_distance_ = 0.0;
       fallback_last_speed_used_ = 0.0;
@@ -860,16 +873,17 @@ private:
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     // 轨迹前馈速度（直接取轨迹的一阶导）
     Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
-    if (final_approach_)
+    // 最终段执行完成且目标上下文匹配时，位置闭环直接指向固定的最终轨迹末端；
+    //   最终段未完成前不提前停车（即使已经进入 finish_dist）。
+    const bool final_trajectory_complete =
+        traj_is_final_ && exec_time_ >= traj_duration_ - 1e-3;
+    const bool final_arrival_eligible =
+        traj_is_final_ && goal_valid_ && goal_id_ == traj_goal_id_ &&
+        final_trajectory_complete;
+    if (final_arrival_eligible)
     {
-      // 轨迹时间已到末尾但还没进入容差时，直接以最终目标为位置控制目标，
-      //   不再被轨迹尾段的近零切向困住。
-      const double d = (final_goal_ - odom_pos_).head<2>().norm();
-      if (exec_time_ >= traj_duration_ && d > finish_dist_)
-      {
-        pos_des = final_goal_;
-        vel_des.setZero();
-      }
+      pos_des = arrival_target_;
+      vel_des.setZero();
     }
     // 位置误差 = 应该在的位置 - 实际位置
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
@@ -898,42 +912,45 @@ private:
     // 转向角速度
     command.angular.z = yaw_command;
 
-    if (final_approach_)
+    if (traj_is_final_)
     {
-      // 主动停到最终目标：距离进入容差后直接归零，并等待水平速度稳定。
-      if (goal_distance <= finish_dist_)
+      // 最终到达必须同时满足：最终段轨迹已执行完成、目标上下文匹配、
+      //   机器人位于该轨迹末端 finish_dist 内、连续零指令保持 final_hold_time。
+      if (final_arrival_eligible && arrival_distance <= finish_dist_)
       {
         command = geometry_msgs::msg::Twist();
-        if (odom_speed_ <= final_speed_tolerance_)
+        if (!final_hold_active_)
         {
-          if (final_settle_since_.nanoseconds() == 0)
-            final_settle_since_ = current_time;
-          const double held = (current_time - final_settle_since_).seconds();
-          if (held >= final_settle_time_)
-          {
-            final_arrived_ = true;
-            diag_state_ = "final_arrived";
-            publishGoalArrived();
-          }
-          else
-          {
-            diag_state_ = "final_hold";
-          }
+          final_hold_active_ = true;
+          final_hold_since_ = current_time;
+          final_hold_elapsed_ = 0.0;
         }
         else
         {
-          resetFinalSettle();
+          final_hold_elapsed_ = (current_time - final_hold_since_).seconds();
+        }
+
+        if (final_hold_elapsed_ >= final_hold_time_)
+        {
+          final_arrived_ = true;
+          diag_state_ = "final_arrived";
+          publishGoalArrived();
+        }
+        else
+        {
           diag_state_ = "final_hold";
         }
       }
       else
       {
-        resetFinalSettle();
-        diag_state_ = "final_approach";
+        resetFinalHold();
+        if (final_trajectory_complete)
+          diag_state_ = "final_approach";
       }
     }
     else
     {
+      resetFinalHold();
       // 非最终阶段保留原有的局部轨迹末端停车行为（是否成为任务到点由 FSM/确认协议决定）。
       if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
       {
@@ -1001,20 +1018,21 @@ private:
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
   double final_approach_radius_{1.0};
-  double final_speed_tolerance_{0.05};
-  double final_settle_time_{1.0};
+  double final_hold_time_{0.5};
   // 最终目标上下文与最终到达状态
   bool goal_valid_{false};
   std::uint64_t goal_id_{0};
   Eigen::Vector3d final_goal_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d traj_end_{Eigen::Vector3d::Zero()};
+  // 最终到达目标固定为最终段轨迹末端，不再锁存 FinalGoal 世界位姿。
+  Eigen::Vector3d arrival_target_{Eigen::Vector3d::Zero()};
+  bool traj_is_final_{false};
   bool final_approach_{false};
   bool final_arrived_{false};
-  // 进入最终接近时锁定目标位姿：同一 goal_id 的后续坐标更新不再改写本次判定。
-  bool final_target_locked_{false};
-  std::uint64_t final_target_goal_id_{0};
+  bool final_hold_active_{false};
+  rclcpp::Time final_hold_since_{0, 0, RCL_ROS_TIME};
+  double final_hold_elapsed_{0.0};
   double final_goal_error_{0.0};
-  rclcpp::Time final_settle_since_{0, 0, RCL_ROS_TIME};
   // 运行时限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。
   double runtime_speed_limit_{0.0};
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr speed_limit_sub_;

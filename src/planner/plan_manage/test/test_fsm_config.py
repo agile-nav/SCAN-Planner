@@ -72,8 +72,10 @@ def test_final_arrival_contract_is_owned_by_controller():
     ):
         assert removed not in planner
     assert float(controller["final_approach_radius"]) > float(controller["finish_dist"])
-    assert float(controller["final_speed_tolerance"]) > 0.0
-    assert float(controller["final_settle_time"]) > 0.0
+    # 新契约：最终到点用“最终轨迹完成 + 位置容差 + 零指令保持”，不再使用瞬时速度阈值。
+    assert float(controller["final_hold_time"]) == 0.5
+    assert "final_speed_tolerance" not in controller
+    assert "final_settle_time" not in controller
 
 
 def test_global_path_timing_default_is_disabled():

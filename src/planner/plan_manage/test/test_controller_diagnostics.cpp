@@ -38,6 +38,10 @@ TEST(ControllerDiagnostics, SerializesControlState)
   d.goal_id = 42;
   d.final_approach = true;
   d.final_arrived = true;
+  d.final_segment = true;
+  d.final_traj_complete = true;
+  d.final_hold_active = true;
+  d.final_hold_elapsed = 0.4;
   d.goal_error = 0.04;
 
   const std::string json = controllerDiagnosticsJson(d);
@@ -52,6 +56,10 @@ TEST(ControllerDiagnostics, SerializesControlState)
   EXPECT_NE(json.find("\"goal_id\":42"), std::string::npos);
   EXPECT_NE(json.find("\"final_approach\":true"), std::string::npos);
   EXPECT_NE(json.find("\"final_arrived\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_segment\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_traj_complete\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_hold_active\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_hold_elapsed\":0.400"), std::string::npos);
   EXPECT_NE(json.find("\"goal_error\":0.040"), std::string::npos);
   EXPECT_EQ(json.back(), '}');
 }

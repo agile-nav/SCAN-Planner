@@ -319,16 +319,15 @@ closed_loop_controller:
     max_vx: 1.0
     max_vy: 0.35
     max_vyaw: 1.0
-    # 最终到达容差(米)：控制器进入最终接近后，2D 距离小于它且水平速度稳定在
-    # final_speed_tolerance 以下持续 final_settle_time 秒，才发布 GoalArrival。
+    # 最终到达容差(米)：最终段轨迹已经执行完成后，机器人到最终轨迹末端的
+    # 2D 距离小于它，且零指令连续保持 final_hold_time 秒，才发布 GoalArrival。
     finish_dist: 0.15
     # 最终接近半径(米)：机器人到最终目标或当前轨迹末端到最终目标小于它时，
     # 取消航向保护的硬阻塞，优先完成最终停车。
     final_approach_radius: 1.0
-    # 停稳判定的水平速度阈值(米/秒)。
-    final_speed_tolerance: 0.05
-    # 停稳需要连续保持的时间(秒)。
-    final_settle_time: 1.0
+    # 最终段轨迹执行完成、位置进入 finish_dist 后，零指令需要连续保持的时间(秒)。
+    # 不再使用里程计瞬时速度阈值判停稳（静止时速度估计存在偏置/噪声）。
+    final_hold_time: 0.5
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
     # 非最终目标局部轨迹的后继缺失兜底（执行层）。正常轨迹末端仍可带速；

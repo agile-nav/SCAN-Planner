@@ -1759,7 +1759,7 @@ namespace scan_planner
     }
   }
 
-  void SCANReplanFSM::publishCurrentTrajectory()
+  void SCANReplanFSM::publishCurrentTrajectory(bool final_segment)
   {
     auto info = &planner_manager_->local_data_;
     scan_planner_msgs::msg::Bspline bspline;
@@ -1769,6 +1769,7 @@ namespace scan_planner
     bspline.goal_id = goal_context_seq_;
     bspline.recovery_id =
         controller_recovery_request_active_ ? controller_recovery_request_id_ : 0;
+    bspline.final_segment = final_segment;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
@@ -2471,7 +2472,7 @@ namespace scan_planner
     if (have_odom_ && planner_manager_ &&
         planner_manager_->planFinalConnector(odom_pos_, mission_goal_pt_))
     {
-      publishCurrentTrajectory();
+      publishCurrentTrajectory(true);
       beginFinalArrivalWait("resume_final_connector");
       return true;
     }
@@ -4319,6 +4320,12 @@ namespace scan_planner
       // 取出刚算好的局部轨迹
       auto info = &planner_manager_->local_data_;
 
+      // 最终段标记必须在打包消息前确定：只有任务最终目标范围内的最终段
+      //   才带 final_segment=true，控制器据此等待该轨迹执行完成后再确认到达。
+      //   mode2 中间航点仍由 FSM 推进，不是最终段。
+      const bool final_plan =
+          local_target_is_traj_end_ && isFinalTaskGoalActive();
+
       /* publish traj */
       // 构造要发送的 B 样条消息
       scan_planner_msgs::msg::Bspline bspline;
@@ -4330,6 +4337,7 @@ namespace scan_planner
       bspline.goal_id = goal_context_seq_;
       bspline.recovery_id =
           controller_recovery_request_active_ ? controller_recovery_request_id_ : 0;
+      bspline.final_segment = final_plan;
 
       // 把控制点从矩阵搬进消息
       Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
@@ -4360,8 +4368,6 @@ namespace scan_planner
 
         // 最终轨迹已交给控制器：启动非阻塞的确认超时兜底。
         //   只有"任务最终目标范围内的最终段"才进入等待；mode2 中间航点由 FSM 推进。
-        const bool final_plan =
-            local_target_is_traj_end_ && isFinalTaskGoalActive();
         if (final_plan)
         {
           // 绑定本次到达尝试的目标代次/目标位姿/轨迹；等待期间不随 TF 漂移改写。
@@ -4438,6 +4444,8 @@ namespace scan_planner
     // 急停停车轨迹不是恢复行驶轨迹，不能带恢复请求编号，否则控制器会
     // 把它误当成“规划器已重新规划完成”而解除兜底。
     bspline.recovery_id = 0;
+    // 急停停车轨迹不是最终段，不能触发最终到达确认。
+    bspline.final_segment = false;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
