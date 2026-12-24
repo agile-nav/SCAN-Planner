@@ -71,8 +71,11 @@ def test_final_arrival_contract_is_owned_by_controller():
         "fsm.final_arrival_timeout",
     ):
         assert removed not in planner
+    assert controller["final_arrival_policy"] == "legacy_3099824"
+    assert controller["final_arrival_policy"] in ("current", "legacy_3099824")
+    assert float(controller["finish_dist"]) == 0.1
     assert float(controller["final_approach_radius"]) > float(controller["finish_dist"])
-    # 新契约：最终到点只用“最终轨迹完成 + 位置容差”，不再有保持时间或瞬时速度阈值。
+    # 两种到点判据都不再有保持时间或瞬时速度阈值；FSM 也不再有确认超时。
     assert "final_hold_time" not in controller
     assert "final_speed_tolerance" not in controller
     assert "final_settle_time" not in controller

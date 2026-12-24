@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <Eigen/Eigen>
@@ -62,8 +64,26 @@ public:
     max_vy_ = declare_parameter<double>("max_vy", 0.35);
     // 取参数值与硬上限中的较小者，保证不超过底盘能力
     max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 1.0), kMaxVYawLimit);
-    // 最终到达容差：最终段轨迹执行完成且机器人距轨迹末端小于它，立即确认到达
-    finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
+    // 最终到达容差（米）：两种到点判据共用。
+    //   current 模式比较机器人到最终轨迹末端的距离；
+    //   legacy_3099824 模式比较机器人到最终目标的距离。
+    finish_dist_ = declare_parameter<double>("finish_dist", 0.1);
+    // 到点判据：
+    //   current        = 最终段轨迹执行完成且位置进入 finish_dist 才确认；
+    //   legacy_3099824 = 保留 3099824 的目标锁存/最终接近逻辑，但改成
+    //                    机器人距最终目标 < finish_dist 即确认，不再要求速度阈值和保持时间。
+    // 缺省先使用 legacy_3099824 判据；current 判据仍保留，可由参数/launch 显式切回。
+    final_arrival_policy_name_ =
+        declare_parameter<std::string>("final_arrival_policy", "legacy_3099824");
+    if (final_arrival_policy_name_ == "3099824")
+      final_arrival_policy_name_ = "legacy_3099824";
+    if (final_arrival_policy_name_ == "current")
+      use_legacy_3099824_ = false;
+    else if (final_arrival_policy_name_ == "legacy_3099824")
+      use_legacy_3099824_ = true;
+    else
+      throw std::runtime_error(
+          "final_arrival_policy must be 'current' or 'legacy_3099824'");
     // 最终接近区半径：机器人到最终目标或当前轨迹末端到最终目标进入该半径后，
     // 航向保护不再阻塞位置推进，控制器优先完成最终停车。
     final_approach_radius_ = declare_parameter<double>("final_approach_radius", 1.0);
@@ -175,9 +195,10 @@ public:
     RCLCPP_INFO(get_logger(),
                 "[ctrl] event=startup heading_threshold=%.2f max_vx=%.2f max_vy=%.2f "
                 "max_vyaw=%.2f time_forward=%.2f time_lead=%.2f final_radius=%.2f "
-                "diag_period=1.0s",
+                "final_arrival_policy=%s diag_period=1.0s",
                 heading_error_threshold_, max_vx_, max_vy_, max_vyaw_,
-                time_forward_, time_lead_, final_approach_radius_);
+                time_forward_, time_lead_, final_approach_radius_,
+                final_arrival_policy_name_.c_str());
   }
 
 private:
@@ -333,24 +354,26 @@ private:
     return traj_arc_vmax_suffix_[arcLowerIndex(t)];
   }
 
-  // 控制器确认最终到达：最终轨迹完成且位置进入 finish_dist 后立即发布一次。
+  // 控制器确认最终到达：满足当前到点判据后立即发布一次。
   // FSM 会用 goal_id / traj_id 做最后一层校验，避免旧目标、旧轨迹的确认被消费。
   void publishGoalArrived()
   {
     if (!goal_arrived_pub_)
       return;
+    const Eigen::Vector3d &target =
+        use_legacy_3099824_ ? final_goal_ : arrival_target_;
     scan_planner_msgs::msg::GoalArrival msg;
     msg.goal_id = goal_id_;
     msg.traj_id = traj_id_;
     msg.stamp = now();
     goal_arrived_pub_->publish(msg);
     RCLCPP_INFO(get_logger(),
-                "[ctrl] event=goal_arrived goal_id=%llu traj_id=%lld target=(%.2f,%.2f,%.2f) "
-                "goal_error=%.3f",
+                "[ctrl] event=goal_arrived policy=%s goal_id=%llu traj_id=%lld "
+                "target=(%.2f,%.2f,%.2f) goal_error=%.3f",
+                final_arrival_policy_name_.c_str(),
                 static_cast<unsigned long long>(goal_id_),
                 static_cast<long long>(traj_id_),
-                arrival_target_.x(), arrival_target_.y(), arrival_target_.z(),
-                final_goal_error_);
+                target.x(), target.y(), target.z(), final_goal_error_);
   }
 
   // FSM 的最终目标上下文。
@@ -373,11 +396,25 @@ private:
       }
       goal_valid_ = false;
       final_approach_ = false;
+      final_target_locked_ = false;
       return;
     }
 
     const bool goal_id_changed = !goal_valid_ || msg->goal_id != goal_id_;
     const double goal_pose_delta = (goal - final_goal_).head<2>().norm();
+
+    // legacy_3099824：进入最终接近后锁存目标位姿，本轮内忽略同 goal_id 的漂移更新。
+    if (use_legacy_3099824_ && goal_valid_ && final_target_locked_ &&
+        msg->goal_id == goal_id_ && msg->goal_id == final_target_goal_id_)
+    {
+      RCLCPP_DEBUG(get_logger(),
+                   "[ctrl] event=final_goal_pose_ignored goal_id=%llu "
+                   "locked_goal=(%.2f,%.2f,%.2f) new_goal=(%.2f,%.2f,%.2f)",
+                   static_cast<unsigned long long>(goal_id_),
+                   final_goal_.x(), final_goal_.y(), final_goal_.z(),
+                   goal.x(), goal.y(), goal.z());
+      return;
+    }
 
     goal_valid_ = true;
     goal_id_ = msg->goal_id;
@@ -386,6 +423,8 @@ private:
     if (goal_id_changed)
     {
       // 真正换目标：旧的最终轨迹和到达状态作废，等待规划器下发新轨迹。
+      //   legacy 模式同时解除目标锁存；current 模式本来就不锁存目标位姿。
+      final_target_locked_ = false;
       final_approach_ = false;
       RCLCPP_INFO(get_logger(),
                   "[ctrl] event=final_goal goal_id=%llu valid=1 goal=(%.2f,%.2f,%.2f) "
@@ -396,8 +435,11 @@ private:
     }
     else if (goal_pose_delta > 1e-4)
     {
-      // 同一 goal_id 的世界坐标更新（TF/定位漂移）：不再锁存 FinalGoal 位姿。
-      //   最终到达目标固定在最终轨迹末端 arrival_target_，这里只更新上下文。
+      // 同一 goal_id 的世界坐标更新（TF/定位漂移）：
+      //   current        模式不锁存 FinalGoal 位姿，到达目标固定在最终轨迹末端；
+      //   legacy_3099824 模式若尚未锁存目标，允许接受新位姿并重新进入最终接近。
+      if (use_legacy_3099824_)
+        final_approach_ = false;
       RCLCPP_DEBUG(get_logger(),
                    "[ctrl] event=final_goal_pose_update goal_id=%llu "
                    "old_goal=(%.2f,%.2f,%.2f) new_goal=(%.2f,%.2f,%.2f)",
@@ -498,6 +540,7 @@ private:
     ControllerDiagnostic d;
     d.stamp = current.seconds();
     d.state = diag_state_;
+    d.final_arrival_policy = final_arrival_policy_name_;
     d.traj_id = traj_id_;
     d.receive_traj = receive_traj_;
     d.have_odom = have_odom_;
@@ -522,6 +565,7 @@ private:
     d.goal_id = goal_id_;
     d.traj_goal_id = traj_goal_id_;
     d.final_approach = final_approach_;
+    d.final_target_locked = final_target_locked_;
     d.final_arrived = final_arrived_;
     d.final_segment = traj_is_final_;
     d.final_traj_complete =
@@ -758,12 +802,36 @@ private:
     const double traj_end_to_goal = goal_valid_
         ? (traj_end_ - final_goal_).head<2>().norm() : std::numeric_limits<double>::infinity();
     const double arrival_distance = (arrival_target_ - odom_pos_).head<2>().norm();
-    final_goal_error_ = traj_is_final_ ? arrival_distance : goal_distance;
-    // 最终段标记直接进入最终接近；普通轨迹仍保留按距离的最终接近提示，
-    //   用于绕过航向硬阻塞/避免执行层兜底抢占。最终到点只认 final_segment 轨迹。
-    final_approach_ = goal_valid_ &&
-        (traj_is_final_ || goal_distance <= final_approach_radius_ ||
-         traj_end_to_goal <= finish_dist_);
+    final_goal_error_ = use_legacy_3099824_
+        ? goal_distance
+        : (traj_is_final_ ? arrival_distance : goal_distance);
+    if (use_legacy_3099824_)
+    {
+      // 3099824 判据：最终接近由到最终目标/轨迹末端到最终目标的距离决定，
+      //   不依赖 final_segment 标记；首次进入最终接近时锁存当前 FinalGoal。
+      final_approach_ = goal_valid_ &&
+          (goal_distance <= final_approach_radius_ ||
+           traj_end_to_goal <= finish_dist_);
+      if (final_approach_ && !final_target_locked_)
+      {
+        final_target_locked_ = true;
+        final_target_goal_id_ = goal_id_;
+        RCLCPP_DEBUG(get_logger(),
+                     "[ctrl] event=final_target_locked policy=%s goal_id=%llu "
+                     "goal=(%.2f,%.2f,%.2f)",
+                     final_arrival_policy_name_.c_str(),
+                     static_cast<unsigned long long>(goal_id_),
+                     final_goal_.x(), final_goal_.y(), final_goal_.z());
+      }
+    }
+    else
+    {
+      // current 判据：final_segment 轨迹直接进入最终接近；普通轨迹保留按距离
+      //   的最终接近提示，用于绕过航向硬阻塞/避免执行层兜底抢占。
+      final_approach_ = goal_valid_ &&
+          (traj_is_final_ || goal_distance <= final_approach_radius_ ||
+           traj_end_to_goal <= finish_dist_);
+    }
 
     // 朝向差太多 → 非最终阶段仍然先原地转向，不要往前走；
     //   最终阶段禁止这里提前 return，让控制器可以忽略朝向完成到达/停车。
@@ -801,7 +869,8 @@ private:
     //   - 一旦触发就锁存零输出，并发布 recovery_id；直到收到带同编号的正常
     //     恢复轨迹才解除（急停停车轨迹/旧轨迹不带编号，不能误恢复）。
     {
-      const bool is_final_goal_segment = final_approach_ || traj_is_final_;
+      const bool is_final_goal_segment =
+          use_legacy_3099824_ ? final_approach_ : (final_approach_ || traj_is_final_);
       fallback_last_remaining_length_ = 0.0;
       fallback_last_required_stop_distance_ = 0.0;
       fallback_last_speed_used_ = 0.0;
@@ -851,7 +920,18 @@ private:
     const bool final_arrival_eligible =
         traj_is_final_ && goal_valid_ && goal_id_ == traj_goal_id_ &&
         final_trajectory_complete;
-    if (final_arrival_eligible)
+    if (use_legacy_3099824_)
+    {
+      // legacy_3099824 的轨迹结束兜底：轨迹时钟已到末尾但还没进入最终目标容差时，
+      //   位置目标改为锁存的最终目标，由最后一段位置闭环收敛。
+      if (final_approach_ && exec_time_ >= traj_duration_ &&
+          goal_distance > finish_dist_)
+      {
+        pos_des = final_goal_;
+        vel_des.setZero();
+      }
+    }
+    else if (final_arrival_eligible)
     {
       pos_des = arrival_target_;
       vel_des.setZero();
@@ -883,9 +963,36 @@ private:
     // 转向角速度
     command.angular.z = yaw_command;
 
-    if (traj_is_final_)
+    if (use_legacy_3099824_)
     {
-      // 最终到达必须同时满足：最终段轨迹已执行完成、目标上下文匹配、
+      // 3099824 到点判据（按本分支要求修改）：
+      //   机器人距最终目标进入 finish_dist 后立即停车并发布 GoalArrival。
+      //   不再检查 odom 速度阈值，也不再要求连续保持时间；
+      //   不要求最终段轨迹执行完成，也不使用 final_segment 标记。
+      if (final_approach_)
+      {
+        if (goal_distance < finish_dist_)
+        {
+          command = geometry_msgs::msg::Twist();
+          final_arrived_ = true;
+          diag_state_ = "final_arrived";
+          publishGoalArrived();
+        }
+        else
+        {
+          diag_state_ = "final_approach";
+        }
+      }
+      else if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
+      {
+        // 非最终接近阶段的轨迹末端停车行为沿用 3099824。
+        command = geometry_msgs::msg::Twist();
+        diag_state_ = "finish_stop";
+      }
+    }
+    else if (traj_is_final_)
+    {
+      // current：最终到达必须同时满足：最终段轨迹已执行完成、目标上下文匹配、
       //   机器人位于该轨迹末端 finish_dist 内。满足后立即发 GoalArrival，
       //   不再要求连续零指令保持时间。
       if (final_arrival_eligible && arrival_distance <= finish_dist_)
@@ -969,16 +1076,22 @@ private:
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
   double final_approach_radius_{1.0};
+  // 到点判据选择：current 或 legacy_3099824。
+  std::string final_arrival_policy_name_{"current"};
+  bool use_legacy_3099824_{false};
   // 最终目标上下文与最终到达状态
   bool goal_valid_{false};
   std::uint64_t goal_id_{0};
   Eigen::Vector3d final_goal_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d traj_end_{Eigen::Vector3d::Zero()};
-  // 最终到达目标固定为最终段轨迹末端，不再锁存 FinalGoal 世界位姿。
+  // current 模式下最终到达目标固定为最终段轨迹末端；
+  // legacy_3099824 模式仍以最终目标为基准并锁存其位姿。
   Eigen::Vector3d arrival_target_{Eigen::Vector3d::Zero()};
   bool traj_is_final_{false};
   bool final_approach_{false};
   bool final_arrived_{false};
+  bool final_target_locked_{false};
+  std::uint64_t final_target_goal_id_{0};
   double final_goal_error_{0.0};
   // 运行时限速（0 = 未收到，沿用配置上限）；由 planning/speed_limit 更新。
   double runtime_speed_limit_{0.0};
