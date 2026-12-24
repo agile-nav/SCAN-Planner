@@ -130,7 +130,7 @@ common.yaml → config/robots/<机型>.yaml → 命令行/launch 覆盖
 
 自定义消息：`scan_planner_msgs/msg/Bspline`、`scan_planner_msgs/msg/DataDisp`、`scan_planner_msgs/msg/FinalGoal`、`scan_planner_msgs/msg/GoalArrival`。核心输出话题：`planning/bspline`、`planning/final_goal`、`planning/data_display`、`planning/speed_limit`、`local_path`、`/local_planner/status`、`/local_planner/diagnostics`；控制器返回最终到达确认的话题是 `planning/goal_arrived`。
 
-任务级 `goal_reached` 只由控制器的最终到达判断触发：FSM 通过 `planning/final_goal` 发布当前最终目标（world 系、带 `goal_id`），并在轨迹消息上用 `final_segment=true` 标记最终段；控制器执行完整条最终轨迹后，按最终轨迹末端（而非会随 TF 漂移的 FinalGoal 世界坐标）检查 `finish_dist`，并在连续零指令保持 `final_hold_time`（默认 0.5 s）后发布 `GoalArrival(goal_id, traj_id)`。FSM 校验目标仍有效且轨迹号匹配后才发布 `goal_reached`。FSM 不再用里程计距离/速度自行判到达；等待确认的超时由 `fsm.final_arrival_timeout` 控制。
+任务级 `goal_reached` 只由控制器的最终到达判断触发：FSM 通过 `planning/final_goal` 发布当前最终目标（world 系、带 `goal_id`），并在轨迹消息上用 `final_segment=true` 标记最终段；控制器执行完整条最终轨迹后，按最终轨迹末端（而非会随 TF 漂移的 FinalGoal 世界坐标）检查位置是否进入 `finish_dist`，满足即立即发布 `GoalArrival(goal_id, traj_id)`，不再要求保持时间或速度阈值。FSM 校验目标仍有效且轨迹号匹配后才发布 `goal_reached`；FSM 不再用里程计距离/速度自行判到达，也不再为最终确认设置失败超时。
 
 ### 地图可视化点云降采样
 

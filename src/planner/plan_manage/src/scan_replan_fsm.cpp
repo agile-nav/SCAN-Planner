@@ -179,10 +179,6 @@ namespace scan_planner
 
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
     // 任务到点由控制器判断并发布 GoalArrival；FSM 只做目标/轨迹一致性校验与收尾。
-    final_arrival_timeout_ =
-        load_parameter<double>(node_, "fsm.final_arrival_timeout", 15.0);
-    if (final_arrival_timeout_ <= 0.0)
-      final_arrival_timeout_ = 15.0;
     resume_goal_tol_ = load_parameter<double>(node_, "fsm.resume_goal_tol", 0.20);
     if (resume_goal_tol_ < 0.0)
       resume_goal_tol_ = 0.20;
@@ -795,7 +791,7 @@ namespace scan_planner
     resetControllerArrival();
   }
 
-  // 只清"控制器到达确认"，不改动超时等待计时。
+  // 只清"控制器到达确认"，不改动到达等待的类型和上下文。
   void SCANReplanFSM::resetControllerArrivalAck()
   {
     controller_arrival_received_ = false;
@@ -813,7 +809,7 @@ namespace scan_planner
     return arrival_wait_.kind == ArrivalWaitKind::CLOSE_CONFIRM;
   }
 
-  // 结束一次到达尝试：等待类型、计时、目标/轨迹快照、控制器确认作为一个整体失效。
+  // 结束一次到达尝试：等待类型、目标/轨迹快照、控制器确认作为一个整体失效。
   //   任何状态切换/目标变化/安全事件都只走这里，避免只清了一半。
   void SCANReplanFSM::endArrivalWait(const char* reason)
   {
@@ -827,11 +823,7 @@ namespace scan_planner
     const ArrivalWaitKind old_kind = arrival_wait_.kind;
     const uint64_t old_goal_id = arrival_wait_.goal_id;
     const int64_t old_traj_id = arrival_wait_.traj_id;
-    const rclcpp::Time zero = node_
-        ? rclcpp::Time(0, 0, node_->get_clock()->get_clock_type())
-        : rclcpp::Time(0, 0, RCL_ROS_TIME);
     arrival_wait_ = ArrivalWait{};
-    arrival_wait_.since = zero;
     resetControllerArrivalAck();
 
     RCLCPP_DEBUG(node_ ? node_->get_logger() : rclcpp::get_logger("scan_replan_fsm"),
@@ -849,7 +841,6 @@ namespace scan_planner
   {
     endArrivalWait("superseded_by_final_wait");
     arrival_wait_.kind = ArrivalWaitKind::FINAL_ACK;
-    arrival_wait_.since = node_->now();
     arrival_wait_.goal_id = goal_context_seq_;
     arrival_wait_.traj_id = planner_manager_
         ? static_cast<int64_t>(planner_manager_->local_data_.traj_id_)
@@ -870,7 +861,6 @@ namespace scan_planner
   {
     endArrivalWait("superseded_by_close_wait");
     arrival_wait_.kind = ArrivalWaitKind::CLOSE_CONFIRM;
-    arrival_wait_.since = node_->now();
     arrival_wait_.goal_id = goal_context_seq_;
     arrival_wait_.traj_id = planner_manager_
         ? static_cast<int64_t>(planner_manager_->local_data_.traj_id_)
@@ -1662,9 +1652,6 @@ namespace scan_planner
       return;
     }
     motion_enabled_ = msg->data;
-    // 外部使能切换不算"控制器等待时间"：禁用前/重新启用时都重置到达等待起点。
-    if (arrival_wait_.kind != ArrivalWaitKind::NONE)
-      arrival_wait_.since = node_->now();
     if (!motion_enabled_)
     {
       // 冻结：新目标/新路径由各自回调缓存并置 pending，这里不规划、不改 FSM 状态
@@ -2843,8 +2830,8 @@ namespace scan_planner
     if (new_state == EMERGENCY_STOP)
     {
       emergency_stop_since_ = node_->now();
-      // 进入急停后原最终轨迹/等待上下文已失效：到达等待计时交给急停自己的
-      //   emergency_stop_timeout 兜底；旧到达等待由下面的通用状态转换清理结束。
+      // 进入急停后原最终轨迹/等待上下文已失效：旧到达等待由下面的通用状态转换
+      //   清理结束，不再保留。
     }
     else
     {
@@ -2873,7 +2860,7 @@ namespace scan_planner
   }
 
   // 放弃当前任务：清目标、清轨迹、清控制器确认/等待，并让状态话题回到 idle。
-  //   give-up（STUCK_GIVEUP）与"失败太多"的急停退出都走这里。
+  //   各失败出口（例如"失败太多"的急停退出、resume 失败等）都走这里。
   //   关键点：status_have_goal_ 必须一起清，否则 updatePlannerStatus 会一直报 running。
   void SCANReplanFSM::abandonMission(const char *reason)
   {
@@ -2938,9 +2925,7 @@ namespace scan_planner
       // 给一个与出口对应的具体原因（已由 setStatusReason 设过则不覆盖）
       if (status_reason_ == ReplanFailure::NONE)
       {
-        if (std::string(reason) == "STUCK_GIVEUP")
-          setStatusReason(ReplanFailure::STUCK_GIVEUP);
-        else if (std::string(reason) == "EMERGENCY_EXIT")
+        if (std::string(reason) == "EMERGENCY_EXIT")
           setStatusReason(ReplanFailure::EMERGENCY_EXIT);
         else
           setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
@@ -3228,37 +3213,9 @@ namespace scan_planner
       }
     }
 
-    // 到达等待的超时判断放在安全/兜底/新上下文事件之后：旧等待不能抢在
-    //   已经发生的新上下文处理之前误杀任务。判断前再做一次有效性确认。
-    ensureArrivalWaitContextValid("pre_timeout");
-    if (arrival_wait_.kind != ArrivalWaitKind::NONE &&
-        arrival_wait_.since.nanoseconds() != 0)
-    {
-      const double waited = (node_->now() - arrival_wait_.since).seconds();
-      if (waited > final_arrival_timeout_)
-      {
-        if (hasFinalArrivalWait())
-        {
-          RCLCPP_WARN(node_->get_logger(),
-                      "[fsm] event=final_arrival_timeout rid=%llu waited=%.1fs "
-                      "goal_id=%llu traj_id=%lld reason=no_controller_ack",
-                      static_cast<unsigned long long>(replan_rid_), waited,
-                      static_cast<unsigned long long>(arrival_wait_.goal_id),
-                      static_cast<long long>(arrival_wait_.traj_id));
-        }
-        else
-        {
-          RCLCPP_WARN(node_->get_logger(),
-                      "[fsm] event=close_to_goal_wait_timeout rid=%llu waited=%.1fs "
-                      "goal_id=%llu",
-                      static_cast<unsigned long long>(replan_rid_), waited,
-                      static_cast<unsigned long long>(arrival_wait_.goal_id));
-        }
-        setStatusReason(ReplanFailure::STUCK_GIVEUP);
-        abandonMission("STUCK_GIVEUP");
-        return;
-      }
-    }
+    // 到达等待不再设置失败超时。这里只清理已经失效的等待上下文，避免它
+    //   拦截后续状态分派；有效等待会一直保留，直到控制器确认或上下文切换。
+    ensureArrivalWaitContextValid("pre_wait_dispatch");
 
     // CLOSE_TO_GOAL 后不清目标，只等控制器确认最终到达。
     //   等待只在它绑定于当前状态/目标/轨迹时阻塞状态机；有效性已在上面校验。
@@ -4366,8 +4323,9 @@ namespace scan_planner
         bspline_pub_->publish(bspline);
         publishLocalPath(info->position_traj_);
 
-        // 最终轨迹已交给控制器：启动非阻塞的确认超时兜底。
+        // 最终轨迹已交给控制器：启动非阻塞的最终到达等待。
         //   只有"任务最终目标范围内的最终段"才进入等待；mode2 中间航点由 FSM 推进。
+        //   等待不设失败超时，只由控制器确认或上下文切换结束。
         if (final_plan)
         {
           // 绑定本次到达尝试的目标代次/目标位姿/轨迹；等待期间不随 TF 漂移改写。

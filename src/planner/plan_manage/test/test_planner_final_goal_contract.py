@@ -50,8 +50,6 @@ def generate_test_description():
             {
                 "fsm.navi_mode": 1,
                 "fsm.motion_enabled_default": True,
-                # 给目标留足时间，但不要让测试因规划器自身失败而等太久
-                "fsm.final_arrival_timeout": 8.0,
             },
         ],
         output="screen",

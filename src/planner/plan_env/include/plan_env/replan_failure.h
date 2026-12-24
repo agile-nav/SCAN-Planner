@@ -29,7 +29,7 @@ enum class ReplanFailure
   EMERGENCY_TF_JUMP_FAIL,         // TF 跳变后重规划失败急停
   EMERGENCY_TF_MISSING_COLLISION, // TF 缺失期间又检测到碰撞急停
   MAX_REPLAN_FAIL,                // 连续失败达上限
-  STUCK_GIVEUP,                   // 卡死：重试与后撤都用尽，放弃本段
+  STUCK_GIVEUP,                   // 历史状态值；最终到达等待超时路径已删除，不再产生
   EMERGENCY_EXIT,                 // 急停后无法自动恢复，退出并放弃任务
   MEMORY_ERROR,                   // 重规划期间内存分配失败（std::bad_alloc）
   Z_REPAIR_STUCK,                 // 最终 z 修复：候选搜索无任何改善（启发式放弃）

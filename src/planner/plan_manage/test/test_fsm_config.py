@@ -59,7 +59,6 @@ def test_final_arrival_contract_is_owned_by_controller():
         data = yaml.safe_load(handle) or {}
     planner = data["scan_planner_node"]["ros__parameters"]
     controller = data["closed_loop_controller"]["ros__parameters"]
-    assert float(planner["fsm.final_arrival_timeout"]) > 0.0
     assert float(planner["fsm.resume_goal_tol"]) >= 0.0
     # 旧物理到达判据已迁出 FSM
     for removed in (
@@ -69,11 +68,12 @@ def test_final_arrival_contract_is_owned_by_controller():
         "fsm.status_speed_tol_exit",
         "fsm.status_stop_debounce",
         "fsm.close_to_goal_wait_timeout",
+        "fsm.final_arrival_timeout",
     ):
         assert removed not in planner
     assert float(controller["final_approach_radius"]) > float(controller["finish_dist"])
-    # 新契约：最终到点用“最终轨迹完成 + 位置容差 + 零指令保持”，不再使用瞬时速度阈值。
-    assert float(controller["final_hold_time"]) == 0.5
+    # 新契约：最终到点只用“最终轨迹完成 + 位置容差”，不再有保持时间或瞬时速度阈值。
+    assert "final_hold_time" not in controller
     assert "final_speed_tolerance" not in controller
     assert "final_settle_time" not in controller
 
