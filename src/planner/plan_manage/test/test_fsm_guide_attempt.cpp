@@ -107,7 +107,6 @@ public:
   {
     fsm.arrival_wait_ = SCANReplanFSM::ArrivalWait{};
     fsm.arrival_wait_.kind = SCANReplanFSM::ArrivalWaitKind::FINAL_ACK;
-    fsm.arrival_wait_.since = fsm.node_->now();
     fsm.arrival_wait_.goal_id = fsm.goal_context_seq_;
     fsm.arrival_wait_.goal = fsm.goal_context_goal_;
     fsm.arrival_wait_.traj_id = fsm.planner_manager_
@@ -118,7 +117,6 @@ public:
   {
     fsm.arrival_wait_ = SCANReplanFSM::ArrivalWait{};
     fsm.arrival_wait_.kind = SCANReplanFSM::ArrivalWaitKind::CLOSE_CONFIRM;
-    fsm.arrival_wait_.since = fsm.node_->now();
     fsm.arrival_wait_.goal_id = fsm.goal_context_seq_;
     fsm.arrival_wait_.goal = fsm.goal_context_goal_;
     fsm.arrival_wait_.traj_id = fsm.planner_manager_

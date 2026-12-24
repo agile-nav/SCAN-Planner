@@ -40,7 +40,6 @@ def generate_test_description():
             {
                 "motion_enabled_default": True,
                 "heading_error_threshold": 0.8,
-                "final_hold_time": 0.3,
             }
         ],
         output="screen",

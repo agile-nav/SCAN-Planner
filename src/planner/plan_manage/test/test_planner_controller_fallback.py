@@ -54,7 +54,6 @@ def generate_test_description():
             {
                 "fsm.navi_mode": 1,
                 "fsm.motion_enabled_default": True,
-                "fsm.final_arrival_timeout": 8.0,
                 # 专门覆盖 controller fallback 触发的急停：即使 fail_safe 关闭，
                 # 停稳后也必须继续重规划，不能把等待障碍清除判成任务失败。
                 "fsm.fail_safe": False,

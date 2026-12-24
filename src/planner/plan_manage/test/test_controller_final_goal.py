@@ -1,4 +1,4 @@
-"""最终段轨迹完成 + 位置容差 + 零指令保持 → GoalArrival 确认。
+"""最终段轨迹完成 + 位置容差 → 立即发布 GoalArrival。
 
 只启动 closed_loop_controller，不启动规划器。测试端扮演 FSM + 底盘：
   1. 发布最终目标，并先给一条 final_segment=false 的普通轨迹，即使机器人停在
@@ -6,8 +6,8 @@
   2. 发布 final_segment=true 的最终段轨迹；
   3. 最终轨迹执行完成前不能确认到达（即使机器人已经在最终轨迹末端）；
   4. 执行期间同一 goal_id 的目标世界坐标更新不影响固定到达目标（最终轨迹末端）；
-  5. 最终轨迹执行完成后，零指令保持 final_hold_time 才发布 GoalArrival，
-     且 goal_id / traj_id 与当前轨迹一致。
+  5. 最终轨迹执行完成后，只要位置进入 finish_dist 就立即发布 GoalArrival，
+     不再等待保持时间；goal_id / traj_id 与当前轨迹一致。
 
 运行：
   colcon test --packages-select scan_planner --ctest-args -R controller_final_goal
@@ -42,7 +42,6 @@ def generate_test_description():
             {
                 "motion_enabled_default": True,
                 "heading_error_threshold": 0.8,
-                "final_hold_time": 0.25,
                 "final_approach_radius": 1.0,
                 "finish_dist": 0.15,
             }
@@ -124,7 +123,7 @@ class TestControllerFinalGoal(unittest.TestCase):
         msg.knots = knots
         return msg
 
-    def test_final_segment_completion_and_zero_command_hold(self, proc_info, controller):
+    def test_final_segment_completion_triggers_arrival(self, proc_info, controller):
         proc_info.assertWaitForStartup(process=controller, timeout=10)
         node = rclpy.create_node("controller_final_goal_test", context=self.context)
         cmd_received = []
@@ -186,7 +185,7 @@ class TestControllerFinalGoal(unittest.TestCase):
                 "non-final trajectory must never trigger GoalArrival",
             )
 
-            # 2) 最终段轨迹：必须在轨迹执行完成 + 零指令保持后确认。
+            # 2) 最终段轨迹：必须等轨迹执行完成后才能确认。
             bspline_pub.publish(self.make_bspline(node, 2, True))
             spin_for(0.3)
             # 0.3s < 0.7s 轨迹时长：此时尚未执行完成，不得确认。
@@ -212,7 +211,7 @@ class TestControllerFinalGoal(unittest.TestCase):
             self.assertEqual(arrival.goal_id, 7)
             self.assertEqual(arrival.traj_id, 2)
 
-            # 4) 诊断确认最终段完成、零指令保持后已锁存到达。
+            # 4) 诊断确认最终段完成且已锁存到达。
             self.assertTrue(
                 spin_until(
                     lambda: any(

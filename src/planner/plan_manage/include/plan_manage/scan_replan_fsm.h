@@ -108,7 +108,7 @@ namespace scan_planner
 
     // 控制器到达确认等待：任一时刻最多只有一个。
     //   FINAL_ACK    = 最终局部轨迹已发出，等待控制器最终到点确认；
-    //   CLOSE_CONFIRM = 机器人已在最终目标附近，已发停车轨迹，等待最终确认。
+    //   CLOSE_CONFIRM = 机器人已在最终目标附近、没有新的最终段轨迹，等待最终确认。
     // 等待绑定目标代次/目标位姿/轨迹 id/期望执行状态；任一上下文变化即结束。
     enum class ArrivalWaitKind
     {
@@ -119,7 +119,6 @@ namespace scan_planner
     struct ArrivalWait
     {
       ArrivalWaitKind kind{ArrivalWaitKind::NONE};
-      rclcpp::Time since{0, 0, RCL_ROS_TIME};
       uint64_t goal_id{0};
       int64_t traj_id{-1};
       Eigen::Vector3d goal{Eigen::Vector3d::Zero()};
@@ -160,9 +159,6 @@ namespace scan_planner
     bool speed_replan_pending_{false};
 
     // ---------- 运行状态(running/goal_reached)判定参数 ----------
-    // 等待控制器最终到达确认的超时(秒)。超时说明最终阶段没有形成闭环，
-    //   按任务失败收尾，不能无限停留在 running。
-    double final_arrival_timeout_{15.0};
     // resume 时机器人已在锁存目标附近的快速保持阈值(米)。
     //   仅用于选择"发停车轨迹并等控制器确认"，不是任务到点判据。
     double resume_goal_tol_{0.20};
@@ -472,10 +468,10 @@ namespace scan_planner
     // 清掉控制器到达确认与等待状态。目标失效、参考系跳变、任务边界时调用，
     //   避免用旧目标/旧轨迹的确认产生 goal_reached。
     void resetControllerArrival();
-    // 只清确认，不动等待计时（用于目标点变化但仍在同一最终阶段的情况）。
+    // 只清确认，不动到达等待上下文（用于目标点变化但仍在同一最终阶段的情况）。
     void resetControllerArrivalAck();
     // 到达等待的统一生命周期接口：创建时绑定当前目标/轨迹/期望状态，
-    //   结束/上下文失效时一次性清理等待、计时、目标快照和控制器确认。
+    //   结束/上下文失效时一次性清理等待、目标快照和控制器确认。
     void beginFinalArrivalWait(const char* reason);
     void beginCloseToGoalWait(const char* reason);
     void endArrivalWait(const char* reason);
