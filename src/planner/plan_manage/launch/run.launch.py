@@ -3,6 +3,8 @@
 #
 # 【怎么用】
 #   ros2 launch scan_planner run.launch.py navi_mode:=3 robot:=a2
+#   ros2 launch scan_planner run.launch.py navi_mode:=3 robot:=a2 final_arrival_policy:=current
+#   （不传 final_arrival_policy 时使用 common.yaml 中的值）
 #
 # 【这个文件做的事情】
 #   1. 叠加 common.yaml → 机型档案 → 命令行参数
@@ -46,6 +48,13 @@ def _setup(context):
     keypoints_file = LaunchConfiguration("keypoints_file").perform(context)
     reference_path_file = LaunchConfiguration("reference_path_file").perform(context)
     navi_mode = int(LaunchConfiguration("navi_mode").perform(context))
+    final_arrival_policy = (
+        LaunchConfiguration("final_arrival_policy").perform(context).strip()
+    )
+    if final_arrival_policy not in ("", "current", "legacy_3099824"):
+        raise RuntimeError(
+            "final_arrival_policy must be empty, 'current', or 'legacy_3099824'"
+        )
     speed_limit_text = LaunchConfiguration("speed_limit").perform(context).strip()
     speed_limit_override = None
     if speed_limit_text:
@@ -117,10 +126,15 @@ def _setup(context):
     if speed_limit_override is not None:
         planner_overrides["fsm.speed_limit"] = speed_limit_override
 
+    controller_overrides = {"motion_enabled_default": False}
+    if final_arrival_policy:
+        controller_overrides["final_arrival_policy"] = final_arrival_policy
+
     actions = [
         LogInfo(msg=(
             f"[scan_planner] startup robot={robot} navi_mode={navi_mode} "
             f"sensor={sensor_type} controller={controller_mode} "
+            f"final_arrival_policy={final_arrival_policy or 'from-config'} "
             f"log_level={log_level} init=({init_x:.2f},{init_y:.2f},{init_z:.2f})"
         )),
         Node(
@@ -178,7 +192,7 @@ def _setup(context):
                     common_yaml,
                     _profile_params(profile, "closed_loop_controller"),
                     common,
-                    {"motion_enabled_default": False},
+                    controller_overrides,
                 ],
                 remappings=[
                     ("body_pose", body_pose),
@@ -223,6 +237,7 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument("log_level", default_value="info"),
             DeclareLaunchArgument("speed_limit", default_value=""),
+            DeclareLaunchArgument("final_arrival_policy", default_value=""),
             OpaqueFunction(function=_setup),
         ]
     )

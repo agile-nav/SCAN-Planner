@@ -14,6 +14,7 @@ TEST(ControllerDiagnostics, SerializesControlState)
   ControllerDiagnostic d;
   d.stamp = 1796700000.5;
   d.state = "heading_freeze";
+  d.final_arrival_policy = "legacy_3099824";
   d.traj_id = 7;
   d.receive_traj = true;
   d.have_odom = true;
@@ -37,6 +38,7 @@ TEST(ControllerDiagnostics, SerializesControlState)
   d.goal_valid = true;
   d.goal_id = 42;
   d.final_approach = true;
+  d.final_target_locked = true;
   d.final_arrived = true;
   d.final_segment = true;
   d.final_traj_complete = true;
@@ -45,6 +47,7 @@ TEST(ControllerDiagnostics, SerializesControlState)
   const std::string json = controllerDiagnosticsJson(d);
   EXPECT_NE(json.find("\"schema_version\":1"), std::string::npos);
   EXPECT_NE(json.find("\"state\":\"heading_freeze\""), std::string::npos);
+  EXPECT_NE(json.find("\"final_arrival_policy\":\"legacy_3099824\""), std::string::npos);
   EXPECT_NE(json.find("\"traj_id\":7"), std::string::npos);
   EXPECT_NE(json.find("\"receive_traj\":true"), std::string::npos);
   EXPECT_NE(json.find("\"execution_frozen\":true"), std::string::npos);
@@ -53,6 +56,7 @@ TEST(ControllerDiagnostics, SerializesControlState)
   EXPECT_NE(json.find("\"goal_valid\":true"), std::string::npos);
   EXPECT_NE(json.find("\"goal_id\":42"), std::string::npos);
   EXPECT_NE(json.find("\"final_approach\":true"), std::string::npos);
+  EXPECT_NE(json.find("\"final_target_locked\":true"), std::string::npos);
   EXPECT_NE(json.find("\"final_arrived\":true"), std::string::npos);
   EXPECT_NE(json.find("\"final_segment\":true"), std::string::npos);
   EXPECT_NE(json.find("\"final_traj_complete\":true"), std::string::npos);

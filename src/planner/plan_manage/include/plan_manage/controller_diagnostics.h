@@ -22,6 +22,7 @@ struct ControllerDiagnostic
 {
   double stamp{0.0};
   std::string state{"init"};
+  std::string final_arrival_policy{"current"};
 
   std::int64_t traj_id{0};
   bool receive_traj{false};
@@ -49,6 +50,7 @@ struct ControllerDiagnostic
   std::uint64_t goal_id{0};
   std::uint64_t traj_goal_id{0};
   bool final_approach{false};
+  bool final_target_locked{false};
   bool final_arrived{false};
   bool final_segment{false};
   bool final_traj_complete{false};
@@ -73,6 +75,7 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"schema_version\":1,"
       << "\"stamp\":" << d.stamp << ","
       << "\"state\":\"" << d.state << "\","
+      << "\"final_arrival_policy\":\"" << d.final_arrival_policy << "\","
       << "\"traj_id\":" << d.traj_id << ","
       << "\"receive_traj\":" << controllerBool(d.receive_traj) << ","
       << "\"have_odom\":" << controllerBool(d.have_odom) << ","
@@ -96,6 +99,7 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"goal_valid\":" << controllerBool(d.goal_valid) << ","
       << "\"goal_id\":" << d.goal_id << ","
       << "\"final_approach\":" << controllerBool(d.final_approach) << ","
+      << "\"final_target_locked\":" << controllerBool(d.final_target_locked) << ","
       << "\"final_arrived\":" << controllerBool(d.final_arrived) << ","
       << "\"final_segment\":" << controllerBool(d.final_segment) << ","
       << "\"final_traj_complete\":" << controllerBool(d.final_traj_complete) << ","

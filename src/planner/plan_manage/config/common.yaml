@@ -62,9 +62,10 @@ scan_planner_node:
     fsm.motion_enabled_default: false
 
     # ---- 运行状态(running/goal_reached)判定（发到 /local_planner/status）----
-    # 任务级到点只由控制器确认：控制器在最终轨迹完成且位置进入容差后发布 GoalArrival，
+    # 任务级到点只由控制器确认：控制器按自己的 final_arrival_policy 判据发布 GoalArrival，
     # FSM 校验 goal_id / traj_id / 目标有效性后发布 goal_reached。
-    # 最终到点容差在 closed_loop_controller 中，FSM 不再重复判断距离/速度。
+    # 最终到点容差在 closed_loop_controller 中，FSM 不再重复判断距离/速度，
+    # 也不设置确认失败超时或 STUCK_GIVEUP。
     # resume 时"机器人已经在锁存目标附近"的快速保持阈值(米)。
     # 仅用于选择"发停车轨迹并等控制器确认"而不是重建全局路径；不是到点判据。
     fsm.resume_goal_tol: 0.20
@@ -317,9 +318,14 @@ closed_loop_controller:
     max_vx: 1.0
     max_vy: 0.35
     max_vyaw: 1.0
-    # 最终到达容差(米)：最终段轨迹已经执行完成后，机器人到最终轨迹末端的
-    # 2D 距离小于它就立即发布 GoalArrival；不再要求保持时间或速度阈值。
-    finish_dist: 0.15
+    # 到点判据：
+    #   current        = 最终段轨迹执行完成且到轨迹末端进入 finish_dist 才确认；
+    #   legacy_3099824 = 保留 3099824 的目标锁存/最终接近逻辑，但改为
+    #                    机器人距最终目标进入 finish_dist 即立即确认；
+    #   两种判据都不要求速度阈值或保持时间，FSM 也不设确认失败超时。
+    final_arrival_policy: legacy_3099824
+    # 最终到达容差(米)：两种判据共用。current 比较轨迹末端，legacy 比较最终目标。
+    finish_dist: 0.1
     # 最终接近半径(米)：机器人到最终目标或当前轨迹末端到最终目标小于它时，
     # 取消航向保护的硬阻塞，优先完成最终停车。
     final_approach_radius: 1.0

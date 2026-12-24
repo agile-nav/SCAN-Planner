@@ -130,7 +130,20 @@ common.yaml → config/robots/<机型>.yaml → 命令行/launch 覆盖
 
 自定义消息：`scan_planner_msgs/msg/Bspline`、`scan_planner_msgs/msg/DataDisp`、`scan_planner_msgs/msg/FinalGoal`、`scan_planner_msgs/msg/GoalArrival`。核心输出话题：`planning/bspline`、`planning/final_goal`、`planning/data_display`、`planning/speed_limit`、`local_path`、`/local_planner/status`、`/local_planner/diagnostics`；控制器返回最终到达确认的话题是 `planning/goal_arrived`。
 
-任务级 `goal_reached` 只由控制器的最终到达判断触发：FSM 通过 `planning/final_goal` 发布当前最终目标（world 系、带 `goal_id`），并在轨迹消息上用 `final_segment=true` 标记最终段；控制器执行完整条最终轨迹后，按最终轨迹末端（而非会随 TF 漂移的 FinalGoal 世界坐标）检查位置是否进入 `finish_dist`，满足即立即发布 `GoalArrival(goal_id, traj_id)`，不再要求保持时间或速度阈值。FSM 校验目标仍有效且轨迹号匹配后才发布 `goal_reached`；FSM 不再用里程计距离/速度自行判到达，也不再为最终确认设置失败超时。
+任务级 `goal_reached` 只由控制器的最终到达判断触发：FSM 通过 `planning/final_goal` 发布当前最终目标（world 系、带 `goal_id`），并在 `planning/bspline` 上用 `final_segment=true` 标记最终段；控制器确认后发布 `GoalArrival(goal_id, traj_id)`，FSM 校验目标仍有效且轨迹号匹配后才发布 `goal_reached`。
+
+控制器提供两套到点判据，由 `closed_loop_controller.final_arrival_policy` 选择，均在 `finish_dist`（当前 0.1 m）附近确认：
+
+- `current`：要求 `final_segment` 轨迹执行完成，按最终轨迹末端检查位置，满足即立即确认；
+- `legacy_3099824`：保留 3099824 的目标锁存/最终接近逻辑，机器人距最终目标进入 `finish_dist` 即立即将速度置零并确认，不要求速度阈值、1 s 保持时间或最终段轨迹执行完成。
+
+仓库默认配置当前使用 `legacy_3099824`。使用主启动入口时可直接切换，无需改代码：
+
+```bash
+ros2 launch scan_planner run.launch.py robot:=a2 navi_mode:=3 final_arrival_policy:=current
+```
+
+不传该参数时使用配置文件中的值。FSM 不再用里程计距离/速度自行判到达，也不再为最终确认设置失败超时或 `STUCK_GIVEUP`。
 
 ### 地图可视化点云降采样
 
