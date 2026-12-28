@@ -57,6 +57,16 @@ scan_planner_node:
     fsm.fail_safe: true
     # 连续规划失败超过这个次数，就强制进入紧急停止
     fsm.max_replan_fail_count: 1000
+    # 后继缺失兜底：非最终阶段，剩余轨迹弧长不足安全停车距离时由 FSM 直接进入急停。
+    #   在 FSM 主循环内检查；不额外创建独立 watchdog。该兜底始终启用。
+    # 制动减速度(m/s^2)、响应延迟(s)、安全余量(m)：需按底盘实测标定。
+    fsm.fallback_stop_decel: 1.5
+    fsm.fallback_stop_latency: 0.2
+    fsm.fallback_stop_margin: 0.1
+    # 最终接近豁免：FSM 判定兜底时，用这两个值与控制器的最终接近状态保持一致。
+    #   必须与 closed_loop_controller 的 final_approach_radius / finish_dist 同步。
+    fsm.fallback_stop_final_approach_radius: 1.0
+    fsm.fallback_stop_finish_dist: 0.1
     # /motion_enabled 的初始值：真机必须等遥控器 START(默认 false)；
     # 仿真没有遥控器，run.launch.py 的 auto_enable=true 会在仿真下把它置 true，否则不会动。
     fsm.motion_enabled_default: false
@@ -331,15 +341,6 @@ closed_loop_controller:
     final_approach_radius: 1.0
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
-    # 非最终目标局部轨迹的后继缺失兜底（执行层）。正常轨迹末端仍可带速；
-    # 只有在没有收到替换轨迹、剩余弧长已不足安全停车距离时才锁存零输出。
-    fallback_stop_enabled: true
-    # 紧急制动减速度(m/s^2)、响应延迟(s)、安全余量(m)：必须按底盘实测标定。
-    fallback_stop_decel: 1.5
-    fallback_stop_latency: 0.2
-    fallback_stop_margin: 0.1
-    # 兜底解除不再使用起点距离阈值：恢复轨迹通过 planning/controller_fallback
-    # 的 recovery_id 与控制器本次兜底请求配对。
     # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
     motion_enabled_default: false
 
