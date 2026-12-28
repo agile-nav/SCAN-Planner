@@ -55,10 +55,6 @@ struct ControllerDiagnostic
   bool final_segment{false};
   bool final_traj_complete{false};
   double goal_error{0.0};
-  bool fallback_stop_latched{false};
-  double fallback_remaining_length{0.0};
-  double fallback_required_stop_distance{0.0};
-  double fallback_speed_used{0.0};
 };
 
 inline const char *controllerBool(bool value)
@@ -104,11 +100,7 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"final_segment\":" << controllerBool(d.final_segment) << ","
       << "\"final_traj_complete\":" << controllerBool(d.final_traj_complete) << ","
       << "\"goal_error\":" << d.goal_error << ","
-      << "\"traj_goal_id\":" << d.traj_goal_id << ","
-      << "\"fallback_stop_latched\":" << controllerBool(d.fallback_stop_latched) << ","
-      << "\"fallback_remaining_length\":" << d.fallback_remaining_length << ","
-      << "\"fallback_required_stop_distance\":" << d.fallback_required_stop_distance << ","
-      << "\"fallback_speed_used\":" << d.fallback_speed_used
+      << "\"traj_goal_id\":" << d.traj_goal_id
       << "}";
   return out.str();
 }

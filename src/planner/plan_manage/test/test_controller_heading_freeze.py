@@ -8,7 +8,7 @@
        /cmd_vel.linear≈0、/cmd_vel.angular.z>0、/planning/execution_frozen=true；
     3. 诊断话题应出现 state=heading_freeze，且 yaw_error>阈值；
     4. 把 body_pose 的 yaw 转到 +90°，控制器应释放冻结：
-       execution_frozen=false，诊断 state 回到 track/finish_stop。
+       execution_frozen=false，诊断 state 回到 track。
 
   这不是“无轨迹也原地转”的测试；无轨迹时控制器保持不动是正确行为。
 
@@ -203,12 +203,12 @@ class TestControllerHeadingFreeze(unittest.TestCase):
             self.assertTrue(
                 spin_until(
                     lambda: any(
-                        json.loads(msg.data).get("state") in ("track", "finish_stop")
+                        json.loads(msg.data).get("state") == "track"
                         for msg in diag_received
                     ),
                     3.0,
                 ),
-                "diagnostics did not return to track/finish_stop",
+                "diagnostics did not return to track",
             )
         finally:
             executor.remove_node(node)

@@ -60,7 +60,6 @@
 #include <plan_env/replan_failure.h>
 #include <plan_manage/task_status.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
-#include <scan_planner_msgs/msg/controller_fallback.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
 #include <scan_planner_msgs/msg/final_goal.hpp>
 #include <scan_planner_msgs/msg/goal_arrival.hpp>
@@ -174,6 +173,13 @@ namespace scan_planner
     //   覆盖 fail_safe=false 的碰撞急停、以及 TF 跳变后重规划失败且没有新路径的急停，
     //   避免任务永远停在 running + problem。
     double emergency_stop_timeout_{30.0};
+    // FSM 侧的后继缺失兜底：非最终阶段，剩余轨迹弧长不足安全停车距离时直接急停。
+    double fallback_stop_decel_{1.5};
+    double fallback_stop_latency_{0.2};
+    double fallback_stop_margin_{0.1};
+    // 最终接近豁免参数（与控制器最终接近使用同一组数值）。
+    double fallback_stop_final_approach_radius_{1.0};
+    double fallback_stop_finish_dist_{0.1};
     rclcpp::Time emergency_stop_since_{0, 0, RCL_ROS_TIME};
     // 心跳频率(Hz)：周期性重发当前状态；0 表示关闭
     double status_heartbeat_hz_{1.0};
@@ -214,16 +220,17 @@ namespace scan_planner
     rclcpp::Time last_health_log_time_{0, 0, RCL_ROS_TIME};
     rclcpp::Time last_diag_pub_time_{0, 0, RCL_ROS_TIME};
     bool enable_fail_safe_{true}, need_hover_stop_{false};
-    // 控制器执行层兜底触发的恢复：
-    //   - controller_fallback_pending_：收到了新的控制器锁存请求，主循环待处理；
-    //   - controller_fallback_emergency_：当前急停是 controller fallback 触发的，
-    //     停稳后必须重试规划，不能被 fail_safe=false 直接判失败；
-    //   - controller_recovery_request_active_：当前有一个尚未被控制器确认解除的
-    //     recovery_id；恢复期间的正常轨迹要带它，且要按当前起点重规划。
-    bool controller_fallback_pending_{false};
-    bool controller_fallback_emergency_{false};
-    bool controller_recovery_request_active_{false};
-    std::uint64_t controller_recovery_request_id_{0};
+    // FSM 自行触发的兜底急停：停稳后即使 fail_safe=false 也要重试规划；
+    // 在生成新的正常局部轨迹前，从当前真机位姿重新展开并禁止复用旧/急停轨迹。
+    bool fallback_stop_recovery_{false};
+    // 当前局部轨迹是否是任务最终段（FSM 发布时记录，用于兜底判定豁免）。
+    bool current_traj_is_final_segment_{false};
+    // 兜底判定用的局部轨迹弧长/速度缓存（按 traj_id 重建）。
+    std::vector<double> fallback_arc_t_;
+    std::vector<double> fallback_arc_s_;
+    std::vector<double> fallback_arc_vmax_suffix_;
+    double fallback_arc_total_length_{0.0};
+    int fallback_arc_traj_id_{-1};
     // 重规划分配失败（std::bad_alloc）后置位；下一次收尾统一转 EMERGENCY_STOP，
     // 避免异常继续向外传播导致节点退出。
     bool memory_error_latched_{false};
@@ -405,8 +412,6 @@ namespace scan_planner
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motion_enabled_sub_;
     // 控制器→FSM：最终到达确认（goal_id / traj_id）
     rclcpp::Subscription<scan_planner_msgs::msg::GoalArrival>::SharedPtr goal_arrival_sub_;
-    // 控制器→FSM：执行层兜底状态/恢复请求（recovery_id）
-    rclcpp::Subscription<scan_planner_msgs::msg::ControllerFallback>::SharedPtr controller_fallback_sub_;
     // FSM→控制器：最终目标上下文（仅在任务目标变化/有效性变化时发布）
     rclcpp::Publisher<scan_planner_msgs::msg::FinalGoal>::SharedPtr final_goal_pub_;
     // 任务控制：/mission/control（pause 停 / resume 继续）
@@ -442,8 +447,14 @@ namespace scan_planner
     void abandonMission(const char *reason);
     // 全局轨迹是否可用（navi_mode=3 下 resume 前必须为真）
     bool hasUsableGlobalTraj() const;
-    // 把实测位置投影到当前局部轨迹，返回对应轨迹时刻（P0：仅诊断用）
+    // 把实测位置投影到当前局部轨迹，返回对应轨迹时刻（时间冻结与兜底判定共用）
     double projectOdomToTrajParam(double t_hint) const;
+    // FSM 侧后继缺失兜底：检查剩余弧长是否已不足安全停车距离。
+    bool maybeTriggerFallbackStop();
+    void rebuildFallbackArcData();
+    double fallbackRemainingLength(double t) const;
+    double fallbackRemainingMaxSpeed(double t) const;
+    bool fallbackFinalApproachActive() const;
 
     // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志。
     //   只有真正的状态切换会重置各状态入口语义；同状态调用不再累计重试次数。
@@ -609,9 +620,6 @@ namespace scan_planner
     void executionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     // 控制器发布最终到达确认
     void goalArrivalCallback(const scan_planner_msgs::msg::GoalArrival::ConstSharedPtr &msg);
-    // 控制器执行层兜底锁存→规划器恢复请求
-    void controllerFallbackCallback(
-        const scan_planner_msgs::msg::ControllerFallback::ConstSharedPtr &msg);
     // 启动自检：冻结信号（/planning/execution_frozen）的发布者数量
     void checkExecutionFrozenLink();
 
