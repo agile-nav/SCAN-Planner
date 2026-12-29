@@ -3405,7 +3405,8 @@ namespace scan_planner
     case REPLAN_TRAJ:
     {
       // 从当前轨迹出发重新规划。
-      //   TF 跳变后的第一次：从实测里程计状态起算，避免用已失效的轨迹预测。
+      //   TF 跳变后的第一次：从实测里程计状态起算，避免用已失效的轨迹预测；
+      //   候选顺序与 mode3 正常重规划一致，先 guide，失败后同轮尝试 random。
       bool success;
       if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && tf_jump_replan_pending_)
       {
@@ -3413,7 +3414,7 @@ namespace scan_planner
         start_pt_ = odom_pos_;
         start_vel_ = odom_vel_;
         start_acc_.setZero();
-        success = callReboundReplan(ReplanInitMode::kGuide);
+        success = tryReplanCandidates(false);
       }
       else
       {
@@ -3805,9 +3806,8 @@ namespace scan_planner
         setStatusReason(ReplanFailure::TARGET_OCCUPIED);
         return false;
       }
-      // 候选顺序：同一目标下先 reuse（若可用），再 guide，最后 random。
-      // reuse 不可用时直接跳过，不产生无意义的优化失败。
-      if (!tryReplanCandidates(reuseCandidateAvailable()))
+      // mode3 正常重规划不再复用旧局部轨迹：先 guide，失败后同轮尝试 random。
+      if (!tryReplanCandidates(false))
         return false;
 
       return true;
