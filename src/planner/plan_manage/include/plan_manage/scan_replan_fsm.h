@@ -245,6 +245,10 @@ namespace scan_planner
 
     Eigen::Vector3d odom_pos_{Eigen::Vector3d::Zero()}, odom_vel_{Eigen::Vector3d::Zero()},
         odom_acc_{Eigen::Vector3d::Zero()}; // odometry state
+    // odom 速度差分 + 一阶低通得到的加速度估计（供 mode3 起点状态使用）。
+    bool have_last_odom_for_acc_{false};
+    rclcpp::Time last_odom_acc_time_{0, 0, RCL_ROS_TIME};
+    Eigen::Vector3d last_odom_vel_for_acc_{Eigen::Vector3d::Zero()};
     Eigen::Quaterniond odom_orient_{Eigen::Quaterniond::Identity()};
 
     Eigen::Vector3d init_pt_{Eigen::Vector3d::Zero()}, start_pt_{Eigen::Vector3d::Zero()},
@@ -448,6 +452,10 @@ namespace scan_planner
     bool emitEmergencyStopIfPending();
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
+    // mode3 所有局部规划的统一起点状态：当前 odom 的位置/速度/加速度。
+    void setStartStateFromOdomActual();
+    // 起点 footprint 严格检查（当前 odom、当前 yaw、当前膨胀地图）。
+    bool startFootprintValid() const;
     // 放弃当前任务（give-up / 急停退出）：清目标并复位状态话题
     void abandonMission(const char *reason);
     // 全局轨迹是否可用（navi_mode=3 下 resume 前必须为真）

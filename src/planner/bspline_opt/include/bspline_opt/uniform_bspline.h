@@ -141,7 +141,7 @@ inline Eigen::VectorXd evaluateDeBoorT(const double &t) const
     // 3D B-spline interpolation of points in point_set, with boundary vel&acc
     // constraints
     // input : (K+2) points with boundary vel/acc; ts
-    // output: (K+6) control_pts
+    // output: (K+2) control_pts
 // 【拟合】给一串点 + 起点/终点的速度和加速度，反解出 B 样条的控制点。
 // 这是“把 A* 规划的一串点变成光滑曲线”的关键一步。
     // 输入: ts 相邻控制点时间间隔; point_set 一串三维点; start_end_derivative 起终点速度/加速度(4 个)

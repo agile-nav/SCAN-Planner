@@ -33,6 +33,7 @@
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 #include <path_searching/reference_height.h>
+#include <path_searching/dyn_a_star.h>
 
 namespace scan_planner
 {
@@ -434,6 +435,87 @@ namespace scan_planner
     return points.size() >= 7;
   }
 
+  // mode3：从当前 odom 起点经固定起点的 A* 连接，接到全局参考上连接代价
+  // 最小的 merge；然后沿全局参考走到当前局部目标。
+  //   - merge 只在参考采样点上选择，local target 不作为 merge（否则退化为直接 A*）；
+  //   - 参考尾巴不做碰撞预过滤，交给既有优化/碰撞检查；
+  //   - A* 起点固定，不自动脱困；起点 footprint 已由 FSM 严格检查。
+  bool SCANPlannerManager::sampleGuideFromOdom(const Eigen::Vector3d &start, double ts,
+                                                std::vector<Eigen::Vector3d> &points)
+  {
+    points.clear();
+    if (!reference_guide_mode_ || !grid_map_ || !bspline_optimizer_rebound_ ||
+        !bspline_optimizer_rebound_->a_star_)
+      return false;
+
+    std::vector<Eigen::Vector3d> guide_points;
+    if (!sampleGlobalGuidePath(start, ts, guide_points, false))
+      return false;
+    if (guide_points.size() < 2)
+      return false;
+
+    // 最后一个点是当前局部目标，不能当 merge；否则 guide 就不再是
+    // “沿全局参考走一段再离开”，而退化为直接 A* 到局部目标。
+    std::vector<Eigen::Vector3d> merge_candidates(guide_points.begin(), guide_points.end() - 1);
+
+    auto &a_star = bspline_optimizer_rebound_->a_star_;
+    a_star->setDiagContext(diag_rid_, 90, diag_verbose_);
+    const ASTAR_RET ret = a_star->AstarSearchToGoalSet(
+        grid_map_->getResolution(), start, merge_candidates);
+    if (ret != ASTAR_RET::SUCCESS)
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_connector] event=astar_failed rid=%llu goals=%zu",
+                           static_cast<unsigned long long>(diag_rid_), merge_candidates.size());
+      return false;
+    }
+    const int merge_idx = a_star->getLastGoalIndex();
+    if (merge_idx < 0 || merge_idx >= static_cast<int>(merge_candidates.size()))
+      return false;
+    const std::vector<Eigen::Vector3d> connector = a_star->getPath();
+    if (connector.empty())
+      return false;
+
+    auto append_unique = [&](const Eigen::Vector3d &pt) {
+      if (!pt.allFinite())
+        return;
+      if (!points.empty() && (points.back() - pt).norm() < 1e-3)
+        return;
+      points.push_back(pt);
+    };
+
+    append_unique(start);
+    // 连接段保留精确起点与精确 merge 点；中间取 A* 路径点。
+    //   A* 的首点就是起点所在格心、末点是 merge 所在格心，均不用来替代实际点。
+    for (size_t i = 1; i + 1 < connector.size(); ++i)
+      append_unique(connector[i]);
+    append_unique(merge_candidates[merge_idx]);
+
+    // 全局参考尾巴：从选中的 merge 之后继续到当前局部目标。
+    for (size_t i = static_cast<size_t>(merge_idx) + 1; i < guide_points.size(); ++i)
+      append_unique(guide_points[i]);
+
+    // 三次 B 样条参数化至少需要 4 个初始点；这里只检查数学下限，
+    // 不再额外施加与 merge 选择无关的距离/点数门槛。
+    if (points.size() < 4)
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_connector] event=too_few_points rid=%llu points=%zu merge=%d",
+                           static_cast<unsigned long long>(diag_rid_), points.size(), merge_idx);
+      return false;
+    }
+
+    RCLCPP_INFO(node_->get_logger(),
+                "[guide_connector] event=merge_selected rid=%llu merge_idx=%d goals=%zu "
+                "cost=%.3f points=%zu start=(%.2f,%.2f,%.2f) merge=(%.2f,%.2f,%.2f)",
+                static_cast<unsigned long long>(diag_rid_), merge_idx, merge_candidates.size(),
+                a_star->getLastSearchCost(), points.size(),
+                start(0), start(1), start(2),
+                merge_candidates[merge_idx](0), merge_candidates[merge_idx](1),
+                merge_candidates[merge_idx](2));
+    return true;
+  }
+
   // 给 A* 提供当前局部视野对应的参考高度。
   //   - 数据来自当前 global_data_.global_traj_（mode3 时就是外部 /global_path 生成的参考），
   //     先经当前 reference_to_world_ 转到 world；
@@ -570,11 +652,20 @@ namespace scan_planner
         const bool request_guide = (init_mode == ReplanInitMode::kGuide);
 
         std::vector<Eigen::Vector3d> guide_points;
-        if (request_guide &&
-            sampleGlobalGuidePath(start_pt, ts, guide_points, anchor_initial_path_to_start))
+        bool guide_sampled = false;
+        if (request_guide)
         {
-          // 主初始路径直接沿全局参考轨迹采样，不再从起点拉直线到目标。
-          RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=global_guide rid=%llu",
+          guide_sampled = reference_guide_mode_
+                              ? sampleGuideFromOdom(start_pt, ts, guide_points)
+                              : sampleGlobalGuidePath(start_pt, ts, guide_points,
+                                                      anchor_initial_path_to_start);
+        }
+        if (guide_sampled)
+        {
+          // mode3 guide 由 odom→A* 连接、最小代价 merge、参考尾巴组成；
+          // 其它模式保留从参考投影点采样的旧入口。
+          RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=%s rid=%llu",
+                      reference_guide_mode_ ? "global_guide_merge" : "global_guide",
                       static_cast<unsigned long long>(diag_rid_));
           double zmin = 1e9, zmax = -1e9;
           for (const auto &pt : guide_points) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }
@@ -586,7 +677,7 @@ namespace scan_planner
         }
         else
         {
-        // guide 候选必须由 sampleGlobalGuidePath 成功构造；采样失败即失败，
+        // guide 候选必须由当前模式的 guide 采样/连接成功构造；失败即失败，
         // 不再退回普通 polynomial，由 FSM 继续尝试 random 候选。
         if (request_guide)
         {
@@ -609,7 +700,7 @@ namespace scan_planner
         //   恢复路径要求从当前起点展开时，直接把 start_pt 作为初始路径首点，
         //   让当前起点到参考路径的连接段也进入优化和碰撞检查。
         Eigen::Vector3d projected_start;
-        if (anchor_initial_path_to_start)
+        if (anchor_initial_path_to_start || reference_guide_mode_)
         {
           projected_start = start_pt;
         }

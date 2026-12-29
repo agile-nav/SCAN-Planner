@@ -311,7 +311,7 @@ void UniformBspline::lengthenTime(const double &ratio)
 // 【拟合】建立线性方程组并求解，得到控制点：
 //   每个已知点对应一个“控制点的加权平均”方程（权重 1:4:1）
 //   起点/终点的速度和加速度各给一个约束方程
-//   解这个方程组就得到 (K+6) 个控制点。
+//   解这个方程组并强制精确边界后得到 (K+2) 个控制点。
   void UniformBspline::parameterizeToBspline(const double &ts, const vector<Eigen::Vector3d> &point_set,
                                              const vector<Eigen::Vector3d> &start_end_derivative,
                                              Eigen::MatrixXd &ctrl_pts,
@@ -402,6 +402,37 @@ void UniformBspline::lengthenTime(const double &ratio)
     ctrl_pts.row(0) = px.transpose();
     ctrl_pts.row(1) = py.transpose();
     ctrl_pts.row(2) = pz.transpose();
+
+    // 精确边界：起终点前三/后三控制点不再由最小二乘决定，而由位置、速度、
+    // 加速度直接反解。对均匀三次 B 样条：
+    //   P0 = p - ts*v + (ts^2/3)*a
+    //   P1 = p - (ts^2/6)*a
+    //   P2 = p + ts*v + (ts^2/3)*a
+    // 终点三控制点采用同一公式（端点速度方向相同）。优化器会锁定首尾三个
+    // 控制点，因此这些约束在后续优化中保持不变。
+    const double ts2 = ts * ts;
+    auto boundary_control_points = [&](const Eigen::Vector3d &pos,
+                                       const Eigen::Vector3d &vel,
+                                       const Eigen::Vector3d &acc,
+                                       Eigen::Vector3d &c0,
+                                       Eigen::Vector3d &c1,
+                                       Eigen::Vector3d &c2) {
+      c0 = pos - ts * vel + (ts2 / 3.0) * acc;
+      c1 = pos - (ts2 / 6.0) * acc;
+      c2 = pos + ts * vel + (ts2 / 3.0) * acc;
+    };
+    Eigen::Vector3d start_cp0, start_cp1, start_cp2;
+    Eigen::Vector3d end_cp0, end_cp1, end_cp2;
+    boundary_control_points(point_set.front(), start_end_derivative[0],
+                            start_end_derivative[2], start_cp0, start_cp1, start_cp2);
+    boundary_control_points(point_set.back(), start_end_derivative[1],
+                            start_end_derivative[3], end_cp0, end_cp1, end_cp2);
+    ctrl_pts.col(0) = start_cp0;
+    ctrl_pts.col(1) = start_cp1;
+    ctrl_pts.col(2) = start_cp2;
+    ctrl_pts.col(K - 1) = end_cp0;
+    ctrl_pts.col(K) = end_cp1;
+    ctrl_pts.col(K + 1) = end_cp2;
 
     // cout << "[B-spline]: parameterization ok." << endl;
   }

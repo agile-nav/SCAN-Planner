@@ -104,6 +104,8 @@ namespace scan_planner
                                  GlobalPathTiming *timing = nullptr);
     // 全局参考来自外部 /global_path（true）还是本地 planGlobalTraj（false）。
     void setGlobalReferenceFromExternal(bool value) { global_reference_from_external_ = value; }
+    // mode3 的 guide 从当前 odom 经 A* 连接全局参考，而不是从参考投影开始。
+    void setReferenceGuideMode(bool enabled) { reference_guide_mode_ = enabled; }
 
     // 初始化：读参数、建地图、创建优化器。由状态机在程序启动时调用一次。
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
@@ -165,6 +167,9 @@ namespace scan_planner
     bool global_traj_use_spline_{false};
     double global_traj_ramp_length_{1.0};
     bool global_reference_from_external_{false};
+    // current navi_mode 是否为外部全局参考路径模式（mode3）。
+    // 只用它选择 mode3 的 guide 起点连接方式，不用于按 FSM 状态做分支。
+    bool reference_guide_mode_{false};
 
     // 最近一次 reboundReplan 失败的原因（供状态话题使用）
     ReplanFailure last_failure_{ReplanFailure::NONE};
@@ -179,6 +184,9 @@ namespace scan_planner
     bool sampleGlobalGuidePath(const Eigen::Vector3d &start, double ts,
                                std::vector<Eigen::Vector3d> &points,
                                bool anchor_initial_path_to_start = false);
+    // mode3：odom → A* 连接 → 代价最优 merge → 全局参考尾巴。
+    bool sampleGuideFromOdom(const Eigen::Vector3d &start, double ts,
+                             std::vector<Eigen::Vector3d> &points);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
     // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
     // 供 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。

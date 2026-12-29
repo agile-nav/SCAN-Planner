@@ -212,3 +212,43 @@ TEST(UniformBspline, ValidatesIncomingKnotVector)
   nan(5) = std::nan("");
   EXPECT_FALSE(scan_planner::UniformBspline::isValidKnotVector(6, 3, nan));
 }
+
+// 测试 10：参数化必须先满足精确的起终点位置、速度、加速度。
+//   这些边界由控制点直接反解，不允许被最小二乘“平均掉”。
+TEST(UniformBspline, ParameterizeEnforcesExactEndpointState)
+{
+  const double ts = 0.2;
+  std::vector<Eigen::Vector3d> points;
+  for (int i = 0; i < 10; ++i)
+  {
+    points.emplace_back(0.5 * i, 0.1 * std::sin(0.7 * i), 0.2);
+  }
+  std::vector<Eigen::Vector3d> derivatives(4);
+  derivatives[0] = Eigen::Vector3d(0.8, 0.2, 0.0);
+  derivatives[1] = Eigen::Vector3d(0.3, -0.1, 0.0);
+  derivatives[2] = Eigen::Vector3d(0.1, -0.2, 0.0);
+  derivatives[3] = Eigen::Vector3d(-0.1, 0.05, 0.0);
+
+  Eigen::MatrixXd ctrl;
+  scan_planner::UniformBspline::parameterizeToBspline(
+      ts, points, derivatives, ctrl, rclcpp::get_logger("test_uniform_bspline"));
+  ASSERT_EQ(ctrl.cols(), static_cast<int>(points.size()) + 2);
+
+  scan_planner::UniformBspline spline(ctrl, 3, ts);
+  const double duration = spline.getTimeSum();
+  ASSERT_GT(duration, 0.0);
+  auto velocity = spline.getDerivative();
+  auto acceleration = velocity.getDerivative();
+
+  const Eigen::Vector3d &p0 = points.front();
+  const Eigen::Vector3d &p1 = points.back();
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    EXPECT_NEAR(spline.evaluateDeBoorT(0.0)(axis), p0(axis), 1e-9);
+    EXPECT_NEAR(spline.evaluateDeBoorT(duration)(axis), p1(axis), 1e-9);
+    EXPECT_NEAR(velocity.evaluateDeBoorT(0.0)(axis), derivatives[0](axis), 1e-9);
+    EXPECT_NEAR(velocity.evaluateDeBoorT(duration)(axis), derivatives[1](axis), 1e-9);
+    EXPECT_NEAR(acceleration.evaluateDeBoorT(0.0)(axis), derivatives[2](axis), 1e-9);
+    EXPECT_NEAR(acceleration.evaluateDeBoorT(duration)(axis), derivatives[3](axis), 1e-9);
+  }
+}
