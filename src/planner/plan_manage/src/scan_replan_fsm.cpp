@@ -102,6 +102,7 @@ namespace scan_planner
     status_goal_valid_ = false;
     status_fatal_ = false;
     status_task_failed_ = false;
+    status_task_canceled_ = false;
     have_resume_goal_ = false;
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
@@ -205,7 +206,7 @@ namespace scan_planner
     status_heartbeat_hz_ = load_parameter<double>(node_, "fsm.status_heartbeat_hz", 1.0);
     status_goal_change_eps_ = load_parameter<double>(node_, "fsm.status_goal_change_eps", 0.05);
     status_name_disabled_ = load_parameter<std::string>(node_, "fsm.status_name_disabled", "disabled");
-    status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "stopped");
+    status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "pause");
     // 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     stop_traj_on_finish_ = load_parameter<bool>(node_, "fsm.stop_traj_on_finish", true);
     // 急停最长持续时间(秒)：超时后按 EMERGENCY_EXIT 收尾，避免任务永久 running+problem。
@@ -1078,7 +1079,7 @@ namespace scan_planner
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
     // 任务已经结束：最后一条 /global_path 属于旧任务，不能再被
-    //   applyExternalResume()/motionEnabledCallback() 当成"待恢复任务"重放。
+    //   motionEnabledCallback() 当成"待恢复任务"重放。
     //   这不是缓存清理，而是把"路径"与"任务"的生命周期绑定在一起。
     last_global_path_.reset();
   }
@@ -1733,6 +1734,7 @@ namespace scan_planner
     need_hover_stop_ = false;
     // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
     status_task_failed_ = false;
+    status_task_canceled_ = false;
     resetControllerArrival();
     status_have_goal_ = true;
     status_is_stop_ = false;
@@ -1905,8 +1907,9 @@ namespace scan_planner
   //
   // 【设计】status 只描述**任务生命周期**，只由事件驱动迁移（不做时间推断）：
   //   · error       ← 确定性不可恢复（连停车轨迹都分配失败）
-  //   · stopped     ← 外部 /mission/control=pause（且确有任务在跑）
   //   · failed      ← 任务终结且未成功（单发，下一拍回落 idle）
+  //   · cancel      ← /mission/control=cancel 清理完当前任务（单发，下一拍回落 idle）
+  //   · pause       ← 外部 /mission/control=pause（且确有任务在跑）
   //   · idle        ← 无目标 / 已到达
   //   · running     ← 有目标、未到达、未失败
   //   · goal_reached← 控制器确认最终到达，且 goal_id/traj_id 校验通过（单发）
@@ -1935,6 +1938,7 @@ namespace scan_planner
     in.externally_stopped = externally_stopped_;
     in.has_task = status_have_goal_;
     in.task_failed = status_task_failed_;
+    in.task_canceled = status_task_canceled_;
     in.reached = status_is_stop_;
     in.target_valid = status_target_valid_;
 
@@ -1972,9 +1976,9 @@ namespace scan_planner
     }
 
     const TaskState state = computeTaskState(in);
-    // stopped 的名字可由参数覆盖（下游要兼容旧的 "stopped" 时改参数即可）
+    // pause 的名字可由参数覆盖（下游要兼容旧的状态名时改参数即可）
     const std::string name =
-        (state == TaskState::Stopped) ? status_name_paused_ : taskStateName(state);
+        (state == TaskState::Paused) ? status_name_paused_ : taskStateName(state);
     // 比较对象必须是"门控后的实际状态"，与 status_last_state_ 的存储口径一致，
     //   否则 disabled/paused 期间每 10 ms 都会被判成一次切换并重发。
     const std::string effective = gateStatusNameForStatus(name);
@@ -1987,6 +1991,9 @@ namespace scan_planner
     // 【单发语义】failed 只有确认发出去之后才消费标记：发不出去（堆紧张）就留给下一拍补发。
     if (state == TaskState::Failed && published)
       status_task_failed_ = false;
+    // cancel 同样是单发事件：确认发出后才清除标记，发不出去下一拍补发。
+    if (state == TaskState::Canceled && published)
+      status_task_canceled_ = false;
     // goal_reached 只有确认发出去之后才收口；与 failed 的单发语义保持一致。
     //   若本帧发布失败（堆紧张），下一拍仍会算出 GoalReached 并补发。
     if (state == TaskState::GoalReached && published)
@@ -2031,9 +2038,9 @@ namespace scan_planner
     const bool changed = (out != status_last_state_);
     // state_since 只在真正发生状态切换时更新；同一状态的心跳沿用它。
     const rclcpp::Time state_since = changed ? now : status_state_since_;
-    // 单发事件序号：只有 failed / goal_reached 占用序号；只有发布成功后才提交，
+    // 单发事件序号：只有 failed / goal_reached / cancel 占用序号；只有发布成功后才提交，
     //   这样发布失败时下一拍会用同一个序号重试，不会让订阅端看到两套编号。
-    const bool is_event = (out == "failed" || out == "goal_reached");
+    const bool is_event = (out == "failed" || out == "goal_reached" || out == "cancel");
     const uint64_t next_event_seq = event_seq_ + (is_event ? 1u : 0u);
     // 记账放在拼 JSON 之前：保证 failed / goal_reached 这一帧里的 fail_events /
     //   last_fail_reason 就是"本次事件"，而不是上一次的。
@@ -2090,7 +2097,7 @@ namespace scan_planner
 
   // “如果没有门控，本该报什么状态”：只读、无副作用，供 JSON 的 inner 字段使用。
   //   门控（未使能/暂停）期间用于诊断"本来应该是什么状态"。
-  //   注意：这里只看稳定态，单发的 failed / goal_reached 不参与（它们不需要 inner）；
+  //   注意：这里只看稳定态，单发的 failed / goal_reached / cancel 不参与（它们不需要 inner）；
   //   与 updatePlannerStatus 共用同一个纯函数，避免两套判定各自漂移。
   std::string SCANReplanFSM::statusInnerState() const
   {
@@ -2293,15 +2300,14 @@ namespace scan_planner
       status_reasons_.push_back(r);
   }
 
-  // 任务控制回调：/mission/control → "pause"（清轨迹停住）/ "resume"（重建并继续）
+  // 任务控制回调：/mission/control → pause / resume / cancel
   void SCANReplanFSM::missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg)
   {
     if (!msg)
       return;
 
-    // 【进程内终态】进入 error 后不再响应 pause/resume：
+    // 【进程内终态】进入 error 后不再响应任务控制命令：
     //   此时 FSM 已完全停手（execFSMCallback / checkCollisionCallback 都 early-return），
-    //   pause/resume 只会改 externally_stopped_、触发 callEmergencyStop 重建轨迹，
     //   而"必须重启节点"的终态不该再被外部控制改动。
     if (status_fatal_)
     {
@@ -2313,171 +2319,136 @@ namespace scan_planner
 
     if (msg->data == "pause")
     {
-      if (!externally_stopped_)
-        applyExternalStop();
+      if (!externally_stopped_ && status_have_goal_)
+        applyPauseCommand();
     }
     else if (msg->data == "resume")
     {
-      if (externally_stopped_)
-        applyExternalResume();
+      if (externally_stopped_ && status_have_goal_)
+        applyResumeCommand();
+    }
+    else if (msg->data == "cancel")
+    {
+      // cancel 结束当前任务，并清除可能的暂停状态；fatal 时前面已忽略。
+      applyCancelCommand();
     }
   }
 
-  // 外部停止：清全局参考轨迹 + 清局部轨迹（机器人由控制器停住）；局部地图照常更新。
-  //   同时锁存"本次任务实际要去的点"，resume 时用它继续原任务（mode1/2 的主路径）。
-  void SCANReplanFSM::applyExternalStop()
+  // 外部 pause：保留当前任务上下文，切到急停状态，并复用急停处理的前半段
+  //   生成并发布原地静止轨迹。暂停期间由 externally_stopped_ 门控阻断主循环，
+  //   不进入 EMERGENCY_STOP 的自动恢复、fail_safe 或超时逻辑。
+  void SCANReplanFSM::applyPauseCommand()
   {
     externally_stopped_ = true;
-    // pause 期间不计入急停超时；若停在 EMERGENCY_STOP，resume 时重新打点。
-    emergency_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 立即刹车：给控制器发一条“停在原地”的轨迹。
-    // 不这样做的话，控制器手上还握着上一条局部轨迹，会【走完那一小段】才停。
-    // 还没有里程计时不发（此时 odom_pos_ 未初始化）；控制器没里程计本来就会发 0 速度。
+    flag_escape_emergency_ = true;
+    changeFSMExecState(EMERGENCY_STOP, "PAUSE");
     if (have_odom_)
-      callEmergencyStop(odom_pos_);
-    // 【锁存任务目标】必须在清 end_pt_/global_data_ 之前取，且与最终目标同一口径：
-    //   目标被 adjust 回退后，resume 使用更新后的 mission_goal_pt_。
-    //   否则用 mission_goal_pt_（降级后它已被改写成落点）。
-    //   没有任务目标时必须清掉旧锁存，否则 resume 会把上一个已完成的任务重新拉起来。
-    // 只有"目标真的换算到 world 系"过才锁存：mission_goal_pt_ 在 TF 从未就绪时
-    //   还是初值 (0,0,0)，锁存它会让 resume 把机器人往世界原点拉。
-    if (status_have_goal_)
-    {
-      if (status_target_valid_)
-      {
-        resume_goal_pt_ = mission_goal_pt_;
-        // 只校验有限性：世界原点 (0,0,0) 是合法目标，不能拿坐标值当"有没有目标"的标志
-        have_resume_goal_ = resume_goal_pt_.allFinite();
-      }
-      // 任务存在但目标还没换算到 world（典型：mode3 的参考 TF 尚未就绪）：
-      //   last_global_path_ / resume_waypoints_ 是 resume 重建的唯一依据，必须保留。
-      //   这里不能走下面的“无任务清理”分支，否则 TF 恢复后也无法接回任务。
-      //   但旧的 resume_goal 锁存可能是上一个任务的，且当前也没有暂停期间的新目标
-      //   → 清掉它，避免 resume 把机器人拉回旧目标。
-      if (!pending_goal_)
-        have_resume_goal_ = false;
-    }
-    else if (!pending_goal_)
-    {
-      // 没有在跑的任务、也没有暂停期间缓存的新目标：pause 无从锁存，
-      //   顺手清掉可能残留的旧锁存，避免 resume 时用上一个任务的目标把机器人拉起来。
-      have_resume_goal_ = false;
-      resume_waypoints_.clear();
-      // 同理，任务结束后的最后一条 /global_path 也不能留到 resume：
-      //   它是旧任务的路径，不是"暂停中的任务"的路径。
-      //   例外：暂停期间确实收到了一条新路径（pending_path_），它才是待恢复任务。
-      if (!pending_path_)
-        last_global_path_.reset();
-    }
-    // 【裁剪 world 快照】路径若曾被截断，快照只保留到可达点的前缀，
-    //   否则 resume 第 2 级会把轨迹重新拉回不可达的原终点。
-    if (!status_fatal_)
-      status_reasons_.clear();  // 终态 error 后保留原因，供上报
-    // 清全局参考轨迹
-    planner_manager_->global_data_.global_duration_ = 0.0;
-    planner_manager_->global_data_.last_progress_time_ = 0.0;
-    reference_end_pt_.setZero();
-    end_pt_.setZero();
-    end_vel_.setZero();
-    // 目标已清空：最终目标上下文必须先失效，等新路径重新换算后再置位
-    status_target_valid_ = false;
-    have_target_ = false;
-    have_new_target_ = false;
-    trigger_ = false;
-    // 参考 TF 的停机/跳变状态属于"这一次执行"：暂停后轨迹已清，恢复会重建任务，
-    //   必须一起复位（见 resetReferenceTfStopState，含参考系跳变检测的基准）。
-    resetReferenceTfStopState();
-    resume_rebuild_pending_ = false;
-    resume_rebuild_fails_ = 0;
-    // 暂停时若正处于"等控制器确认"，后面的 resetControllerArrival() 会统一清掉
-    //   到达等待；resume 会重建任务，这里是"重新开始"。
-    need_hover_stop_ = false;
-    // 清局部轨迹
-    planner_manager_->local_data_.duration_ = 0.0;
-    planner_manager_->local_data_.start_time_ =
-        rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-    // 状态 → paused（立即发一次，之后 1Hz）。
-    //   但 idle 时按下 pause 不构成"任务暂停"（任务还没开始），按规格维持 idle，
-    //   此时不发 stopped，避免上层误以为有任务被挂起。
+      emitEmergencyStopIfPending();
+    else
+      flag_escape_emergency_ = false;
     resetControllerArrival();
     if (status_have_goal_)
       publishPlannerStatus(status_name_paused_);
     RCLCPP_WARN(node_->get_logger(),
-                "External STOP: global/local trajectories cleared; local map kept");
+                "External PAUSE: stop trajectory published, FSM state=EMERGENCY_STOP");
   }
 
-  // 外部继续：把任务从 stopped 放回 running。
-  //
-  //   前提：只有"确实处于停止中、且有任务"时才需要恢复。
-  //     无任务的 resume（例如 idle 下 pause 再 resume）是空操作，不应产生任何状态变化。
-  //   重建顺序（rebuildTaskTarget()，resume 与"resume 重试"共用）：
-  //     ① 参考 TF 可用 && 有缓存的外部路径（mode3）→ 重放 pathCallback，跟随最新定位修正
-  //     ② 参考 TF 不可用 && 有 world 系路径快照 → 直接用快照拟合全局轨迹，不再需要 TF
-  //     ③ 有锁存的任务目标（mode1/2 主路径，也覆盖前两级都失败的情况）
-  //   重建成功 → running（GEN_NEW_TRAJ）；
-  //   重建不出来 → 也回 running，只是带 resume_rebuild_pending_ 进入重建重试，
-  //     由 execFSMCallback 反复重建、预算（resume_rebuild_fails_）用尽后才 abandonMission 收尾。
-  //   —— resume 是"继续"动作，不是一次规划尝试，所以绝不在这里直接判 failed。
-  void SCANReplanFSM::applyExternalResume()
+  // 外部 resume：解除暂停门控并切回 GEN_NEW_TRAJ。
+  //   当前任务的全局参考、目标与局部轨迹均保留；GEN_NEW_TRAJ 现有逻辑会从
+  //   真机当前 odom 位置重新生成新轨迹，不使用急停的恢复/超时分支。
+  void SCANReplanFSM::applyResumeCommand()
   {
     externally_stopped_ = false;
-    status_is_stop_ = false;  // 恢复后重新判定是否到达
-    // 暂停期间缓存的新目标/新路径属于新逻辑任务；同一任务 resume 不增加 task_id。
-    //   路径分支由 pathCallback() 的 status_new_goal 负责计数，这里只处理"仅新目标"。
-    const bool pending_new_goal = pending_goal_ && !pending_path_;
-    if (pending_new_goal)
-      beginLogicalTask();
-    // 若暂停前就在急停，恢复后重新开始计算急停超时（pause 时长不计入）。
-    if (exec_state_ == EMERGENCY_STOP)
-      emergency_stop_since_ = node_->now();
-    // 恢复：立即尝试规划
-    if (!status_fatal_)
-      status_reasons_.clear();  // 终态 error 后保留原因，供上报
+    changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
+    if (status_have_goal_)
+      publishPlannerStatus("running");
+    RCLCPP_INFO(node_->get_logger(),
+                "External RESUME: pause gating cleared, FSM state=GEN_NEW_TRAJ");
+  }
 
-    // 【空操作判定】没有任务就没有"恢复"可言（idle 下 pause→resume）。
-    //   若继续往下走，会因四级全空而误判为"恢复失败"，而此刻本就没有任务。
-    //   注意：last_global_path_ 只在"暂停期间确实收到新路径"（pending_path_）时
-    //   才算待恢复任务；任务结束后残留的旧路径不能触发 resume。
-    if (!status_have_goal_)
-    {
-      const bool pending_path_available =
-          pending_path_ && last_global_path_ && !last_global_path_->poses.empty();
-      // 但仍允许"pause 期间缓存了新目标/新路径"的情形恢复它。
-      if (!have_resume_goal_ && resume_waypoints_.size() < 2 && !pending_path_available)
-      {
-        RCLCPP_INFO(node_->get_logger(),
-                    "External RESUME: no task to resume; staying idle");
-        return;
-      }
-    }
+  // 外部 cancel：先复用急停前半段发送静止轨迹，再清除当前任务与规划状态，
+  //   最后切到 WAIT_TARGET 并单发上报 cancel。不进入急停恢复/超时分支。
+  void SCANReplanFSM::applyCancelCommand()
+  {
+    flag_escape_emergency_ = true;
+    changeFSMExecState(EMERGENCY_STOP, "CANCEL");
+    if (have_odom_)
+      emitEmergencyStopIfPending();
+    else
+      flag_escape_emergency_ = false;
 
-    // 【状态语义】resume 只负责把任务从 stopped 放回 running：
-    //   能重建出目标就继续执行；重建不出来**也不在这里判 failed**——resume 是"继续"
-    //   动作，不是一次规划尝试。失败必须由任务进行中的重建重试来判
-    //   （见 execFSMCallback 的 resume 重建重试：有独立预算，用尽才 abandonMission）。
-    if (resumeAsArrivalIfAtGoal())
-    {
-      resume_rebuild_pending_ = false;
+    // 停车轨迹都发不出去时已进入进程内 error，不能用 cancel 覆盖终态。
+    if (status_fatal_)
       return;
-    }
-    if (rebuildTaskTarget())
+
+    externally_stopped_ = false;
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    need_hover_stop_ = false;
+    fallback_stop_recovery_ = false;
+    current_traj_is_final_segment_ = false;
+    memory_error_latched_ = false;
+
+    status_have_goal_ = false;
+    status_target_valid_ = false;
+    status_is_stop_ = false;
+    status_task_failed_ = false;
+    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    status_reason_ = ReplanFailure::NONE;
+    status_reasons_.clear();
+    replan_fail_count_ = 0;
+
+    resetControllerArrival();
+    resetReferenceTfStopState();
+    clearResumeLatch();
+    clearMissionGoalState();
+
+    // 清全局参考轨迹与目标/局部执行上下文（地图保留）。
+    planner_manager_->global_data_.global_duration_ = 0.0;
+    planner_manager_->global_data_.last_progress_time_ = 0.0;
+    planner_manager_->global_data_.local_traj_.clear();
+    planner_manager_->global_data_.local_start_time_ = -1.0;
+    planner_manager_->global_data_.local_end_time_ = -1.0;
+    planner_manager_->global_data_.time_increase_ = 0.0;
+    planner_manager_->global_data_.last_time_inc_ = 0.0;
+    planner_manager_->local_data_.duration_ = 0.0;
+    planner_manager_->local_data_.start_time_ =
+        rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+
+    reference_end_pt_.setZero();
+    end_pt_.setZero();
+    end_vel_.setZero();
+    mission_goal_pt_.setZero();
+    local_target_pt_.setZero();
+    local_target_vel_.setZero();
+    local_target_is_traj_end_ = false;
+    start_pt_.setZero();
+    start_vel_.setZero();
+    start_acc_.setZero();
+    status_goal_ref_.setZero();
+    planning_reference_to_world_.setIdentity();
+    global_frame_is_world_ = false;
+    resume_goal_pt_.setZero();
+    have_resume_goal_ = false;
+    last_target_failure_ = ReplanFailure::NONE;
+
+    if (isWaypointSequenceMode())
     {
-      resume_rebuild_pending_ = false;
-      resetGuideAttemptForNewPlanningContext("resume");
-      changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
-      armPlannerStatus();  // 立即发 running
-      return;
+      active_waypoints_.clear();
+      current_wp_ = 0;
     }
 
-    // 重建不出来但任务还在：回 running，由主循环继续尝试重建
-    changeFSMExecState(WAIT_TARGET, "RESUME_PENDING");
-    armPlannerStatus();             // 先清任务状态并立即发 running
-    resume_rebuild_pending_ = true; // armPlannerStatus 会清它，所以必须在后面置位
-    setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
+    changeFSMExecState(WAIT_TARGET, "CANCEL");
+
+    // cancel 与 failed / goal_reached 一样是单发事件：立即发出一次，
+    //   发布成功才清标记；失败则下一拍由 updatePlannerStatus() 补发。
+    status_task_canceled_ = true;
+    if (publishPlannerStatusSafe("cancel"))
+      status_task_canceled_ = false;
+
     RCLCPP_WARN(node_->get_logger(),
-                "External RESUME: target not rebuilt yet; retrying in running "
-                "(rebuild attempts budget = %d)",
-                kMaxResumeRebuildAttempts);
+                "External CANCEL: trajectories/task cleared, FSM state=WAIT_TARGET");
   }
 
   // 重建本任务的全局参考轨迹（resume 首次尝试与"resume 重建重试"共用，保证判定一致）。
@@ -2937,6 +2908,19 @@ namespace scan_planner
     if (was_attempted)
       RCLCPP_DEBUG(node_->get_logger(),
                    "[fsm] event=guide_attempt_reset reason=%s", reason ? reason : "unknown");
+  }
+
+  // 急停处理的前半段：需要时生成并发布一次静止急停轨迹。
+  //   只在 flag_escape_emergency_ 为 true（表示还没有发送过）时执行；
+  //   发送后立即清零，避免同一轮急停重复发轨迹。
+  bool SCANReplanFSM::emitEmergencyStopIfPending()
+  {
+    if (!flag_escape_emergency_)
+      return false;
+
+    callEmergencyStop(odom_pos_);
+    flag_escape_emergency_ = false;
+    return true;
   }
 
   // 切换状态（例如 GEN_NEW_TRAJ → EXEC_TRAJ），同时打印一行日志。
@@ -3603,11 +3587,7 @@ namespace scan_planner
       }
 
       // 刚进入急停：先把轨迹收缩成“停在原地”（只做一次）
-      if (flag_escape_emergency_) // Avoiding repeated calls
-      {
-        callEmergencyStop(odom_pos_);
-      }
-      else
+      if (!emitEmergencyStopIfPending())
       {
         // 【V6】fail_safe=false 也必须有出口：否则 EMERGENCY_STOP 会永久停住，
         //   只能重启节点。这里改成"失败太多 → 放弃任务"，其它情况仍需 fail_safe。

@@ -29,16 +29,18 @@ TEST(TaskStatus, NamesAndSingleShot)
   EXPECT_STREQ(taskStateName(TaskState::Idle), "idle");
   EXPECT_STREQ(taskStateName(TaskState::Running), "running");
   EXPECT_STREQ(taskStateName(TaskState::GoalReached), "goal_reached");
-  EXPECT_STREQ(taskStateName(TaskState::Stopped), "stopped");
+  EXPECT_STREQ(taskStateName(TaskState::Paused), "pause");
   EXPECT_STREQ(taskStateName(TaskState::Failed), "failed");
+  EXPECT_STREQ(taskStateName(TaskState::Canceled), "cancel");
   EXPECT_STREQ(taskStateName(TaskState::Error), "error");
 
   // 单发事件不参与心跳；稳定态参与
   EXPECT_TRUE(taskStateIsSingleShot(TaskState::GoalReached));
   EXPECT_TRUE(taskStateIsSingleShot(TaskState::Failed));
+  EXPECT_TRUE(taskStateIsSingleShot(TaskState::Canceled));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Idle));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Running));
-  EXPECT_FALSE(taskStateIsSingleShot(TaskState::Stopped));
+  EXPECT_FALSE(taskStateIsSingleShot(TaskState::Paused));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Error));
 }
 
@@ -88,7 +90,7 @@ TEST(TaskStatus, PauseNeedsAnActiveTask)
   // 任务进行中按 pause → stopped
   TaskStatusInput in = runningTask();
   in.externally_stopped = true;
-  EXPECT_EQ(computeTaskState(in), TaskState::Stopped);
+  EXPECT_EQ(computeTaskState(in), TaskState::Paused);
 
   // idle 时按 pause → 维持 idle，不产生 stopped
   TaskStatusInput idle;
@@ -135,11 +137,27 @@ TEST(TaskStatus, FailedBeforeReached)
   EXPECT_EQ(computeTaskState(in), TaskState::Failed);
 }
 
+TEST(TaskStatus, CanceledOutranksPausedAndIdle)
+{
+  TaskStatusInput in;
+  in.task_canceled = true;
+  // cancel 清理任务后通常 has_task=false，仍必须先报 cancel 而不是 idle。
+  EXPECT_EQ(computeTaskState(in), TaskState::Canceled);
+
+  in.has_task = true;
+  in.externally_stopped = true;
+  EXPECT_EQ(computeTaskState(in), TaskState::Canceled);
+
+  // failed 的既有优先语义不变；正常流程下 cancel 会先清掉 failed 标记。
+  in.task_failed = true;
+  EXPECT_EQ(computeTaskState(in), TaskState::Failed);
+}
+
 TEST(TaskStatusPublish, TransitionPublishesImmediately)
 {
   // 状态变化 → 立即发，与心跳无关
   EXPECT_TRUE(statusNeedsPublish("running", "idle", false, false));
-  EXPECT_TRUE(statusNeedsPublish("stopped", "running", false, false));
+  EXPECT_TRUE(statusNeedsPublish("pause", "running", false, false));
 }
 
 TEST(TaskStatusPublish, HeartbeatOnlyForStableStates)

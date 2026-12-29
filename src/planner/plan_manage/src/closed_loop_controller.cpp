@@ -131,21 +131,6 @@ public:
           if (msg && std::isfinite(msg->data) && msg->data > 0.0)
             runtime_speed_limit_ = msg->data;
         });
-    // 任务控制：/mission/control（"pause" 停 / "resume" 继续）；命令类话题，不锁存
-    mission_control_sub_ = create_subscription<std_msgs::msg::String>(
-        "/mission/control", rclcpp::QoS(10).reliable(),
-        [this](const std_msgs::msg::String::ConstSharedPtr msg) {
-          if (msg->data == "pause" && !paused_)
-          {
-            paused_ = true;
-            RCLCPP_WARN(get_logger(), "[ctrl] event=paused paused=1");
-          }
-          else if (msg->data == "resume" && paused_)
-          {
-            paused_ = false;
-            RCLCPP_INFO(get_logger(), "[ctrl] event=paused paused=0");
-          }
-        });
     // 1 Hz 诊断话题（纯观测）：事件日志之外，把连续变化的控制量也留下来。
     //   transient_local：晚加入的订阅者也能拿到最近一帧。
     diagnostics_pub_ = create_publisher<std_msgs::msg::String>(

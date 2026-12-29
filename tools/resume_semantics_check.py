@@ -166,7 +166,7 @@ class ResumeProbe(Node):
     def problems(self):
         return [r for r in self.records if r[2].get("problem")]
 
-    def task_ids(self, states=("running", "stopped", "goal_reached", "failed")):
+    def task_ids(self, states=("running", "pause", "goal_reached", "failed")):
         return [r[2].get("task_id") for r in self.records if r[1] in states]
 
 
@@ -214,7 +214,7 @@ def case1_normal_pause_resume(probe):
         probe.goal(xy[0] + 1.5, xy[1])
     wait_until(probe, lambda: probe.has("running"), 15.0, "任务进入 running")
     probe.control("pause")
-    got_stopped = wait_until(probe, lambda: probe.has("stopped"), 10.0, "pause 后进入 stopped")
+    got_stopped = wait_until(probe, lambda: probe.has("pause"), 10.0, "pause 后进入 pause")
     probe.control("resume")
     got_running = wait_until(
         probe, lambda: probe.seq()[-1:] == ["running"], 10.0, "resume 后回到 running")
@@ -274,7 +274,7 @@ def _start_broken_task(probe):
 
 def _pause_then_resume(probe):
     probe.control("pause")
-    stopped = wait_until(probe, lambda: probe.seq()[-1:] == ["stopped"], 10.0, "进入 stopped")
+    stopped = wait_until(probe, lambda: probe.seq()[-1:] == ["pause"], 10.0, "进入 pause")
     probe.records.clear()
     probe.control("resume")
     probe.pump(3.0)
