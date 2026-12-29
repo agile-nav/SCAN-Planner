@@ -39,7 +39,7 @@ namespace scan_planner
   enum class ReplanInitMode
   {
     kReuse = 0,   // 复用当前局部轨迹的剩余段
-    kGuide = 1,   // 从当前全局参考轨迹构造 guide（必要时保留非随机 polynomial 兜底）
+    kGuide = 1,   // 从当前全局参考轨迹构造 guide（采样失败即失败，由 FSM 尝试 random）
     kRandom = 2   // 独立随机 XY 初始路径，z 使用当前全局参考高度
   };
 
@@ -181,7 +181,7 @@ namespace scan_planner
                                bool anchor_initial_path_to_start = false);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
     // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
-    // 供 guide 兜底与 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
+    // 供 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
     bool updateAStarHeightReference(const Eigen::Vector3d &start);
     // 最近一次重规划使用的当前局部高度参考（world 系），由上面的函数刷新。
     std::vector<Eigen::Vector3d> current_height_reference_;

@@ -247,7 +247,6 @@ namespace scan_planner
     bool guide_start_blend_enable_{false};
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
-    bool local_poly_fallback_{true};
     // 全局参考路径点数预算：0=关闭；>=20 生效。
     //   在 planGlobalTrajWaypoints / planGlobalTraj 里、minSnapTraj 之前做
     //   预算内 Douglas-Peucker 保形抽稀，防止稠密长路径把单线程执行器阻塞到分钟级。

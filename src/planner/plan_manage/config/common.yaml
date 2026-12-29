@@ -216,7 +216,6 @@ scan_planner_node:
     manager.guide_start_blend_enable: false
     # mode3 局部初始路径策略
     fsm.reuse_previous_traj: true
-    fsm.local_poly_fallback: true
     # ---- 全局参考路径点数预算（防止稠密长路径把 minSnapTraj 拖到分钟级）----
     # 0 = 关闭（保持旧行为）；>=20 生效。
     # mode3 的 /global_path 按 0.5 m 抽稀后，400 m 约 800 点；限制到 80 点后
