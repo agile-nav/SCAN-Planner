@@ -441,6 +441,8 @@ namespace scan_planner
     bool reuseCandidateAvailable();
     void handleReplanMemoryError(double plan_ms);
     bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
+    // 急停处理的前半段：仅在 flag_escape_emergency_ 置位时发送一次静止停车轨迹。
+    bool emitEmergencyStopIfPending();
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
     // 放弃当前任务（give-up / 急停退出）：清目标并复位状态话题

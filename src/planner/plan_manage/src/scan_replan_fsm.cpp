@@ -2939,6 +2939,19 @@ namespace scan_planner
                    "[fsm] event=guide_attempt_reset reason=%s", reason ? reason : "unknown");
   }
 
+  // 急停处理的前半段：需要时生成并发布一次静止急停轨迹。
+  //   只在 flag_escape_emergency_ 为 true（表示还没有发送过）时执行；
+  //   发送后立即清零，避免同一轮急停重复发轨迹。
+  bool SCANReplanFSM::emitEmergencyStopIfPending()
+  {
+    if (!flag_escape_emergency_)
+      return false;
+
+    callEmergencyStop(odom_pos_);
+    flag_escape_emergency_ = false;
+    return true;
+  }
+
   // 切换状态（例如 GEN_NEW_TRAJ → EXEC_TRAJ），同时打印一行日志。
   // pos_call 只是日志里说明“是谁触发的切换”。
   void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
@@ -3603,11 +3616,7 @@ namespace scan_planner
       }
 
       // 刚进入急停：先把轨迹收缩成“停在原地”（只做一次）
-      if (flag_escape_emergency_) // Avoiding repeated calls
-      {
-        callEmergencyStop(odom_pos_);
-      }
-      else
+      if (!emitEmergencyStopIfPending())
       {
         // 【V6】fail_safe=false 也必须有出口：否则 EMERGENCY_STOP 会永久停住，
         //   只能重启节点。这里改成"失败太多 → 放弃任务"，其它情况仍需 fail_safe。
