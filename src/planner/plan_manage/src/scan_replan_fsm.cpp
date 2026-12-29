@@ -268,6 +268,9 @@ namespace scan_planner
     // 规划总管：真正算轨迹的对象（内部会建地图、建优化器）
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
+    // mode3 的 guide 采用 odom→A* 连接→最小连接代价 merge→全局参考尾巴。
+    // 这是规划模式属性，不是某个 FSM 状态内的临时上下文。
+    planner_manager_->setReferenceGuideMode(navi_mode_ == NAVI_MODE::REFERENCE_PATH);
 
     // 运行时限速：默认值应与启动硬顶一致；否则在启动时就直接下调到配置值。
     {
@@ -1436,7 +1439,32 @@ namespace scan_planner
     odom_vel_(1) = msg->twist.twist.linear.y;
     odom_vel_(2) = msg->twist.twist.linear.z;
 
-    //odom_acc_ = estimateAcc( msg );
+    // 由 odom 线速度差分估计加速度，并做一阶低通，供 mode3 规划起点使用。
+    //   时间间隔异常（重复时间戳、回调停顿、时钟跳变）时清零，避免尖峰。
+    const rclcpp::Time odom_now = node_->now();
+    if (have_last_odom_for_acc_)
+    {
+      const double dt = (odom_now - last_odom_acc_time_).seconds();
+      if (dt > 1e-3 && dt < 0.2)
+      {
+        const Eigen::Vector3d raw_acc =
+            (odom_vel_ - last_odom_vel_for_acc_) / dt;
+        constexpr double kAccFilterTau = 0.10;  // 一阶低通时间常数(s)
+        const double alpha = 1.0 - std::exp(-dt / kAccFilterTau);
+        odom_acc_ = (1.0 - alpha) * odom_acc_ + alpha * raw_acc;
+      }
+      else
+      {
+        odom_acc_.setZero();
+      }
+    }
+    else
+    {
+      odom_acc_.setZero();
+    }
+    last_odom_vel_for_acc_ = odom_vel_;
+    last_odom_acc_time_ = odom_now;
+    have_last_odom_for_acc_ = true;
 
     // 更新当前姿态（四元数）
     odom_orient_.w() = msg->pose.pose.orientation.w;
@@ -3411,9 +3439,7 @@ namespace scan_planner
       if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && tf_jump_replan_pending_)
       {
         tf_jump_replan_pending_ = false;
-        start_pt_ = odom_pos_;
-        start_vel_ = odom_vel_;
-        start_acc_.setZero();
+        setStartStateFromOdomActual();
         success = tryReplanCandidates(false);
       }
       else
@@ -3755,8 +3781,9 @@ namespace scan_planner
     publishPlannerStatusSafe("error");
   }
 
-  // 从“当前轨迹”出发重新规划：
-  // 起点用当前位置，速度/加速度从当前轨迹上取，然后重新规划到终点。
+  // 从当前位置重新规划：
+  //   mode3 的起点状态直接来自当前 odom；
+  //   其它模式保留历史行为（位置 odom、速度/加速度尽量沿用旧轨迹）。
   // 这是最常见的重规划方式（比如检测到障碍时）。
   bool SCANReplanFSM::planFromCurrentTraj()
   {
@@ -3770,34 +3797,11 @@ namespace scan_planner
 
     //cout << "info->velocity_traj_=" << info->velocity_traj_.get_control_points() << endl;
 
-    // 参考路径模式下，正常重规划起点取“当前轨迹上此刻的位置”，
-    // 这样参考系变动时不会因为里程计跳变而抖。
-    // 但 controller 已经兜底锁存且尚未恢复时，旧局部轨迹被判定不可信，
-    // 必须从当前真机位姿重新展开。
-    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
-        fallback_stop_recovery_)
-    {
-      start_pt_ = odom_pos_;
-      start_vel_ = odom_vel_;
-      start_acc_.setZero();
-      if (!adjustGlobalTargetIfOccupied())
-      {
-        setStatusReason(ReplanFailure::TARGET_OCCUPIED);
-        return false;
-      }
-      if (!tryReplanCandidates(false))
-        return false;
-      return true;
-    }
-
-    // 参考路径模式下的正常重规划：仍沿用参考轨迹预测起点。
+    // 参考路径模式下，所有局部规划的规划起点都取当前真机 odom 状态。
+    //   不再用旧局部轨迹预测位置/速度/加速度，也不再依赖是否处于恢复路径。
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
-      // 恢复原先设定：xy 和 z 都取旧局部轨迹在当前时刻的预测位置，
-      // 不强制把起点 z 对齐实测 odom；速度/加速度仍沿用旧轨迹。
-      start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
-      start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
-      start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
+      setStartStateFromOdomActual();
 
       // 【原始策略】每次 mode3 REPLAN 前先检查任务终点；末端被占则沿轨迹回退，
       //   直接改 end_pt_；不再在这里做目标附近降级。
@@ -3806,7 +3810,7 @@ namespace scan_planner
         setStatusReason(ReplanFailure::TARGET_OCCUPIED);
         return false;
       }
-      // mode3 正常重规划不再复用旧局部轨迹：先 guide，失败后同轮尝试 random。
+      // mode3 只使用 guide → random，禁用 reuse。
       if (!tryReplanCandidates(false))
         return false;
 
@@ -3864,11 +3868,35 @@ namespace scan_planner
     return true;
   }
 
+  // mode3 所有局部规划的统一起点状态。
+  void SCANReplanFSM::setStartStateFromOdomActual()
+  {
+    start_pt_ = odom_pos_;
+    start_vel_ = odom_vel_;
+    start_acc_ = odom_acc_;
+  }
+
+  // 起点 footprint 严格检查：用当前 odom 位置、当前 odom yaw 与当前膨胀地图。
+  bool SCANReplanFSM::startFootprintValid() const
+  {
+    if (!have_odom_ || !planner_manager_ || !planner_manager_->grid_map_)
+      return false;
+    return planner_manager_->grid_map_->getInflateOccupancy(odom_pos_, getOdomYaw()) == 0;
+  }
+
   // 决定“起点”用哪套数据：默认用里程计；
   // 如果当前已有轨迹且在时间范围内，就用轨迹上的速度/加速度，让衔接更平滑。
   void SCANReplanFSM::setStartStateFromOdomOrCurrentTraj()
   {
-    // 默认方案：起点用里程计的位置和速度，加速度设为 0
+    // mode3：所有局部规划的起点位置/速度/加速度都直接取当前 odom。
+    //   不再用旧局部轨迹的速度/加速度覆盖，保证规划起点就是真机当前状态。
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+    {
+      setStartStateFromOdomActual();
+      return;
+    }
+
+    // 其它模式保留历史行为：位置 odom、速度 odom、加速度初始 0。
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
     start_acc_.setZero();
@@ -4220,11 +4248,24 @@ namespace scan_planner
       return false;
     }
 
-    // 第二步：起点脱困（方向取自"起点 → 局部目标"，所以必须在取到局部目标之后）。
-    //   起点若落在膨胀层里，就推向最近的自由格，别让 A*/优化器从一个"本来就撞着"的点出发。
-    //   注意：它对推进距离做了上限，保证推完之后仍满足 reboundReplan 的最小目标距离，
-    //   否则会出现"自己把起点推到目标旁边 → 被判 CLOSE_TO_GOAL"的自伤。
-    pushStartPtOutOfInflation();
+    // 第二步：mode3 严格检查当前 odom 起点的 footprint；
+    //   起点不可用就按规划失败处理，绝不把规划起点挪到参考路径或附近自由格。
+    //   mode1/2 仍保留历史的起点脱困行为。
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+    {
+      if (!startFootprintValid())
+      {
+        const ReplanFailure reason = ReplanFailure::START_IN_OBSTACLE;
+        setStatusReason(reason);
+        log_replan_failure(reason);
+        recordReplanResult(false, reason, plan_ms());
+        return false;
+      }
+    }
+    else
+    {
+      pushStartPtOutOfInflation();
+    }
 
     // 第二步：让规划总管真正规划一条局部轨迹
     bool plan_success =
