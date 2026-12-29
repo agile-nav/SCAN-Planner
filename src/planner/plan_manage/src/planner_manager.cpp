@@ -81,7 +81,6 @@ namespace scan_planner
     };
     pp_.guide_start_blend_enable_ = get_bool("manager.guide_start_blend_enable", false);
     pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
-    pp_.local_poly_fallback_ = get_bool("fsm.local_poly_fallback", true);
     // 全局参考路径点数预算：防止 mode3 稠密长路径在 minSnapTraj 里阻塞分钟级。
     //   0 = 关闭（保持旧行为）；>=20 生效。具体算法见 reference_path_utils.h。
     pp_.global_path_max_points_ = get_int("fsm.global_path_max_points", 80);
@@ -546,7 +545,7 @@ namespace scan_planner
 
     // A* 的碰撞查询高度必须跟随当前全局参考路径。每轮都刷新，
     // 失败时由 A* 按缺失参考明确失败，不能用上一轮或旧的线性平面高度。
-    // guide 兜底与 random 初始路径的 z 也会复用这份当前参考高度。
+    // random 初始路径的 z 也会复用这份当前参考高度。
     const bool have_height_reference = updateAStarHeightReference(start_pt);
 
     // 开始计时（分别统计 准备/优化/细化 三个阶段）
@@ -569,7 +568,6 @@ namespace scan_planner
       if (init_mode != ReplanInitMode::kReuse)
       {
         const bool request_guide = (init_mode == ReplanInitMode::kGuide);
-        const bool request_random = (init_mode == ReplanInitMode::kRandom);
 
         std::vector<Eigen::Vector3d> guide_points;
         if (request_guide &&
@@ -588,15 +586,18 @@ namespace scan_planner
         }
         else
         {
-        // guide 采样失败时才允许非随机 polynomial 兜底；
-        // random 是独立候选，不受 local_poly_fallback_ 门控。
-        if (request_guide && !pp_.local_poly_fallback_)
+        // guide 候选必须由 sampleGlobalGuidePath 成功构造；采样失败即失败，
+        // 不再退回普通 polynomial，由 FSM 继续尝试 random 候选。
+        if (request_guide)
         {
           continuous_failures_count_++;
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                               "[rebo replan] event=guide_unavailable rid=%llu",
+                               static_cast<unsigned long long>(diag_rid_));
           return false;
         }
-        // guide 兜底和 random 的 z 都必须来自当前全局参考高度。
+        // random 候选的 z 必须来自当前全局参考高度；
         // 没有参考高度时不能退回线性 z。
         if (!have_height_reference)
         {
@@ -604,7 +605,7 @@ namespace scan_planner
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
           return false;
         }
-        // guide 兜底和 random 的起点通常落在处理后的全局参考路径上。
+        // random 候选的起点通常落在处理后的全局参考路径上。
         //   恢复路径要求从当前起点展开时，直接把 start_pt 作为初始路径首点，
         //   让当前起点到参考路径的连接段也进入优化和碰撞检查。
         Eigen::Vector3d projected_start;
@@ -619,8 +620,7 @@ namespace scan_planner
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
           return false;
         }
-        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=%s rid=%llu",
-                    request_random ? "random" : "polynomial",
+        RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=random rid=%llu",
                     static_cast<unsigned long long>(diag_rid_));
         // gl_traj 是一条多项式轨迹，作为后续优化的“初始猜测”
         PolynomialTraj gl_traj;
@@ -630,13 +630,7 @@ namespace scan_planner
         // 估算走完这段需要多少秒（按最大速度、最大加速度做梯形速度估计）
         double time = pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist ? sqrt(dist / pp_.max_acc_) : (dist - pow(pp_.max_vel_, 2) / pp_.max_acc_) / pp_.max_vel_ + 2 * pp_.max_vel_ / pp_.max_acc_;
 
-        // guide 候选（或 guide 采样失败后的非随机兜底）用普通五次多项式
-        if (request_guide)
-        {
-          gl_traj = PolynomialTraj::one_segment_traj_gen(projected_start, start_vel, start_acc, local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), time);
-        }
         // random 候选：只随机 XY，z 由当前全局参考高度决定
-        else
         {
           // 构造一个水平方向单位向量（垂直于起点→目标方向）
           Eigen::Vector3d horizon_dir = ((projected_start - local_target_pt).cross(Eigen::Vector3d(0, 0, 1)));
@@ -698,7 +692,7 @@ namespace scan_planner
         start_end_derivatives.push_back(local_target_vel);
         start_end_derivatives.push_back(gl_traj.evaluateAcc(0));
         start_end_derivatives.push_back(gl_traj.evaluateAcc(t));
-        // guide 兜底和 random 的 XY 来源不同，但 z 都来自当前全局参考高度。
+        // random 候选的 XY 来源随机，但 z 来自当前全局参考高度。
         if (!applyReferenceHeightToInitialPath(point_set, current_height_reference_,
                                                projected_start, local_target_pt))
         {
@@ -709,8 +703,7 @@ namespace scan_planner
         double zmin = 1e9, zmax = -1e9;
         for (const auto &pt : point_set) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }
         RCLCPP_INFO(node_->get_logger(),
-                    "[z-source] %s z=[%.2f,%.2f] points=%zu rid=%llu",
-                    request_random ? "random_reference" : "polynomial_reference",
+                    "[z-source] random_reference z=[%.2f,%.2f] points=%zu rid=%llu",
                     zmin, zmax, point_set.size(), static_cast<unsigned long long>(diag_rid_));
         }
       }
@@ -884,7 +877,7 @@ namespace scan_planner
 
     // STEP 2：各候选的 z 已在上方按来源处理：
     //   reuse 保留旧轨迹高度；guide 采样成功使用全局引导高度；
-    //   guide 兜底和 random 使用当前全局参考高度；这里不再额外改写 z。
+    //   random 使用当前全局参考高度；这里不再额外改写 z。
 
 
     // ctrl_pts：B 样条的控制点。优化器后面就是调整这几个点
