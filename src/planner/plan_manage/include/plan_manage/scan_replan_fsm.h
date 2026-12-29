@@ -349,7 +349,7 @@ namespace scan_planner
     bool status_task_failed_{false};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
-    std::string status_name_paused_{"stopped"};
+    std::string status_name_paused_{"pause"};
 
     // 最近的失败原因（供 error 的 reason 字段）
     ReplanFailure status_reason_{ReplanFailure::NONE};

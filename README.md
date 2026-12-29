@@ -115,7 +115,7 @@ ros2 topic echo /local_planner/status
 ros2 topic echo /local_planner/diagnostics
 ```
 
-`/local_planner/status` 面向任务状态（idle/running/goal_reached/stopped/failed/error）；`/local_planner/diagnostics` 每秒发布计数器、失败原因分布和规划耗时。
+`/local_planner/status` 面向任务状态（idle/running/goal_reached/pause/failed/error）；`/local_planner/diagnostics` 每秒发布计数器、失败原因分布和规划耗时。
 
 ## 配置与机型档案
 

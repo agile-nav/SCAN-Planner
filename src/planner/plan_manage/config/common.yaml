@@ -83,9 +83,9 @@ scan_planner_node:
     fsm.status_heartbeat_hz: 1.0
     # 判定"目标变了"的位置阈值(米)：新目标点与上一次相差超过它才算新目标
     fsm.status_goal_change_eps: 0.05
-    # 门控状态名：未使能(disabled) / 任务暂停(stopped，沿用旧名)
+    # 门控状态名：未使能(disabled) / 任务暂停(pause)
     fsm.status_name_disabled: disabled
-    fsm.status_name_paused: stopped
+    fsm.status_name_paused: pause
     # 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）。
     #   例外：GOAL_REACHED 由控制器锁存停车，不再额外发停车轨迹覆盖其到达锁存。
     fsm.stop_traj_on_finish: true

@@ -15,13 +15,13 @@ enum class TaskState
   Idle,        // 无任务 / 已到达（goal_reached 之后）
   Running,     // 有目标、未到达、未失败
   GoalReached, // 到达（单发一帧）
-  Stopped,     // 外部 pause 挂起（且确有任务）
+  Paused,      // 外部 pause 挂起（且确有任务）
   Failed,      // 任务终结且未成功（单发一帧）
   Error        // 进程内终态（必须重启节点）
 };
 
 // 状态名（与话题 JSON 的 state 字段一致）。
-//   注意 stopped 的名字可由参数 fsm.status_name_paused 覆盖，此时由调用方替换。
+//   注意 pause 的名字可由参数 fsm.status_name_paused 覆盖，此时由调用方替换。
 inline const char *taskStateName(TaskState state)
 {
   switch (state)
@@ -32,8 +32,8 @@ inline const char *taskStateName(TaskState state)
     return "running";
   case TaskState::GoalReached:
     return "goal_reached";
-  case TaskState::Stopped:
-    return "stopped";
+  case TaskState::Paused:
+    return "pause";
   case TaskState::Failed:
     return "failed";
   case TaskState::Error:
@@ -72,8 +72,8 @@ struct TaskStatusInput
 // 判定顺序（命中即返回）：
 //   ① error   进程内终态
 //   ② failed  单发失败事件：必须先于一切稳定态。failed 一定 has_task==false，
-//              与 stopped 互斥；若排在"无任务 pause"之后会被吞成 idle。
-//   ③ stopped 外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
+//              与 paused 互斥；若排在"无任务 pause"之后会被吞成 idle。
+//   ③ paused  外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
 //   ④ idle    无任务目标
 //   ⑤ idle    已到达（goal_reached 已发过一次）
 //   ⑥ running 目标尚未换算到 world 系（mode3 刚收到路径、参考 TF 未就绪）
@@ -85,7 +85,7 @@ inline TaskState computeTaskState(const TaskStatusInput &in)
   if (in.task_failed)
     return TaskState::Failed;
   if (in.externally_stopped)
-    return in.has_task ? TaskState::Stopped : TaskState::Idle;
+    return in.has_task ? TaskState::Paused : TaskState::Idle;
   if (!in.has_task)
     return TaskState::Idle;
   if (in.reached)

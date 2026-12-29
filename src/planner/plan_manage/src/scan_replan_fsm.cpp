@@ -205,7 +205,7 @@ namespace scan_planner
     status_heartbeat_hz_ = load_parameter<double>(node_, "fsm.status_heartbeat_hz", 1.0);
     status_goal_change_eps_ = load_parameter<double>(node_, "fsm.status_goal_change_eps", 0.05);
     status_name_disabled_ = load_parameter<std::string>(node_, "fsm.status_name_disabled", "disabled");
-    status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "stopped");
+    status_name_paused_ = load_parameter<std::string>(node_, "fsm.status_name_paused", "pause");
     // 收尾时是否发一条“停在原地”轨迹，让控制器立即刹停（P1）
     stop_traj_on_finish_ = load_parameter<bool>(node_, "fsm.stop_traj_on_finish", true);
     // 急停最长持续时间(秒)：超时后按 EMERGENCY_EXIT 收尾，避免任务永久 running+problem。
@@ -1972,9 +1972,9 @@ namespace scan_planner
     }
 
     const TaskState state = computeTaskState(in);
-    // stopped 的名字可由参数覆盖（下游要兼容旧的 "stopped" 时改参数即可）
+    // pause 的名字可由参数覆盖（下游要兼容旧的状态名时改参数即可）
     const std::string name =
-        (state == TaskState::Stopped) ? status_name_paused_ : taskStateName(state);
+        (state == TaskState::Paused) ? status_name_paused_ : taskStateName(state);
     // 比较对象必须是"门控后的实际状态"，与 status_last_state_ 的存储口径一致，
     //   否则 disabled/paused 期间每 10 ms 都会被判成一次切换并重发。
     const std::string effective = gateStatusNameForStatus(name);

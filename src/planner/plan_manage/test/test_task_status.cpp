@@ -29,7 +29,7 @@ TEST(TaskStatus, NamesAndSingleShot)
   EXPECT_STREQ(taskStateName(TaskState::Idle), "idle");
   EXPECT_STREQ(taskStateName(TaskState::Running), "running");
   EXPECT_STREQ(taskStateName(TaskState::GoalReached), "goal_reached");
-  EXPECT_STREQ(taskStateName(TaskState::Stopped), "stopped");
+  EXPECT_STREQ(taskStateName(TaskState::Paused), "pause");
   EXPECT_STREQ(taskStateName(TaskState::Failed), "failed");
   EXPECT_STREQ(taskStateName(TaskState::Error), "error");
 
@@ -38,7 +38,7 @@ TEST(TaskStatus, NamesAndSingleShot)
   EXPECT_TRUE(taskStateIsSingleShot(TaskState::Failed));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Idle));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Running));
-  EXPECT_FALSE(taskStateIsSingleShot(TaskState::Stopped));
+  EXPECT_FALSE(taskStateIsSingleShot(TaskState::Paused));
   EXPECT_FALSE(taskStateIsSingleShot(TaskState::Error));
 }
 
@@ -88,7 +88,7 @@ TEST(TaskStatus, PauseNeedsAnActiveTask)
   // 任务进行中按 pause → stopped
   TaskStatusInput in = runningTask();
   in.externally_stopped = true;
-  EXPECT_EQ(computeTaskState(in), TaskState::Stopped);
+  EXPECT_EQ(computeTaskState(in), TaskState::Paused);
 
   // idle 时按 pause → 维持 idle，不产生 stopped
   TaskStatusInput idle;
@@ -139,7 +139,7 @@ TEST(TaskStatusPublish, TransitionPublishesImmediately)
 {
   // 状态变化 → 立即发，与心跳无关
   EXPECT_TRUE(statusNeedsPublish("running", "idle", false, false));
-  EXPECT_TRUE(statusNeedsPublish("stopped", "running", false, false));
+  EXPECT_TRUE(statusNeedsPublish("pause", "running", false, false));
 }
 
 TEST(TaskStatusPublish, HeartbeatOnlyForStableStates)

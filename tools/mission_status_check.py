@@ -170,10 +170,10 @@ def check_pause_resume(probe, args):
 
     print("  ② 发 pause，等 stopped")
     probe.mission("pause")
-    if not probe.wait_for("stopped", 10.0):
-        print("     FAIL: 未进入 stopped")
+    if not probe.wait_for("pause", 10.0):
+        print("     FAIL: 未进入 pause")
         return False
-    print("     OK: stopped")
+    print("     OK: pause")
     probe.pump(1.5)
 
     print("  ③ 发 resume，等 running（真正能继续原任务）")
