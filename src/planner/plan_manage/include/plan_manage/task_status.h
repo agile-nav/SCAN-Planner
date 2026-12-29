@@ -17,6 +17,7 @@ enum class TaskState
   GoalReached, // 到达（单发一帧）
   Paused,      // 外部 pause 挂起（且确有任务）
   Failed,      // 任务终结且未成功（单发一帧）
+  Canceled,    // 外部 cancel 终止当前任务（单发一帧）
   Error        // 进程内终态（必须重启节点）
 };
 
@@ -36,6 +37,8 @@ inline const char *taskStateName(TaskState state)
     return "pause";
   case TaskState::Failed:
     return "failed";
+  case TaskState::Canceled:
+    return "cancel";
   case TaskState::Error:
     return "error";
   }
@@ -45,7 +48,8 @@ inline const char *taskStateName(TaskState state)
 // 单发状态：只上报一帧，下一拍回落 idle，因此不参与 1Hz 心跳。
 inline bool taskStateIsSingleShot(TaskState state)
 {
-  return state == TaskState::GoalReached || state == TaskState::Failed;
+  return state == TaskState::GoalReached || state == TaskState::Failed ||
+         state == TaskState::Canceled;
 }
 
 // updatePlannerStatus() 的全部输入。
@@ -61,6 +65,8 @@ struct TaskStatusInput
   bool has_task = false;
   // 已判定"任务失败终结"、等待上报（单发）
   bool task_failed = false;
+  // 已判定"任务被 cancel 终止"、等待上报（单发）
+  bool task_canceled = false;
   // goal_reached 已经发过一次（status_is_stop_）
   bool reached = false;
   // 目标已换算到 world 系（status_target_valid_）
@@ -71,19 +77,22 @@ struct TaskStatusInput
 
 // 判定顺序（命中即返回）：
 //   ① error   进程内终态
-//   ② failed  单发失败事件：必须先于一切稳定态。failed 一定 has_task==false，
-//              与 paused 互斥；若排在"无任务 pause"之后会被吞成 idle。
-//   ③ paused  外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
-//   ④ idle    无任务目标
-//   ⑤ idle    已到达（goal_reached 已发过一次）
-//   ⑥ running 目标尚未换算到 world 系（mode3 刚收到路径、参考 TF 未就绪）
-//   ⑦ goal_reached / running  控制器确认最终到达（未确认时保持 running）
+//   ② failed   单发失败事件：必须先于一切稳定态。failed 一定 has_task==false，
+//               与 paused 互斥；若排在"无任务 pause"之后会被吞成 idle。
+//   ③ canceled 单发取消事件：cancel 清理任务后仍必须先上报 cancel，再回落 idle。
+//   ④ paused   外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
+//   ⑤ idle     无任务目标
+//   ⑥ idle     已到达（goal_reached 已发过一次）
+//   ⑦ running  目标尚未换算到 world 系（mode3 刚收到路径、参考 TF 未就绪）
+//   ⑧ goal_reached / running  控制器确认最终到达（未确认时保持 running）
 inline TaskState computeTaskState(const TaskStatusInput &in)
 {
   if (in.fatal)
     return TaskState::Error;
   if (in.task_failed)
     return TaskState::Failed;
+  if (in.task_canceled)
+    return TaskState::Canceled;
   if (in.externally_stopped)
     return in.has_task ? TaskState::Paused : TaskState::Idle;
   if (!in.has_task)

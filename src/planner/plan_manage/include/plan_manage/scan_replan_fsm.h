@@ -325,7 +325,7 @@ namespace scan_planner
     rclcpp::Time status_state_since_{0, 0, RCL_ROS_TIME};
     // 逻辑任务号：只有"新目标/新路径被真正接管"时 +1；pause→resume 同一任务不增加。
     uint64_t task_seq_{0};
-    // 单发事件序号：每成功发布一次 failed / goal_reached +1，订阅端可据此去重/对齐。
+    // 单发事件序号：每成功发布一次 failed / goal_reached / cancel +1，订阅端可据此去重/对齐。
     uint64_t event_seq_{0};
     // ---------- 可观测性：单发事件的粘性记录 ----------
     // failed / goal_reached 只发一帧（下拍回落 idle），晚订阅者或短暂断链会漏掉，
@@ -347,6 +347,9 @@ namespace scan_planner
     // 【单发事件】本任务已判定"失败终结"，由 abandonMission() **立即发布**
     //   一帧 failed；下一拍 status_have_goal_ 已为 false ⇒ 回落 idle。
     bool status_task_failed_{false};
+    // 【单发事件】本任务已按 /mission/control=cancel 清理并结束；
+    //   立即发布一帧 cancel，成功后清除，下一拍回到 idle。
+    bool status_task_canceled_{false};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
     std::string status_name_paused_{"pause"};
@@ -591,12 +594,14 @@ namespace scan_planner
     double ageSince(const rclcpp::Time &stamp) const;
     // 记录一次失败原因（设为当前原因，并累积到本次 error 的原因列表）
     void setStatusReason(ReplanFailure r);
-    // 任务控制回调：pause / resume
+    // 任务控制回调：pause / resume / cancel
     void missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
     // 外部 pause：切到急停状态并用急停前半段下发静止轨迹，保留当前任务上下文
     void applyPauseCommand();
     // 外部 resume：解除暂停门控，切到 GEN_NEW_TRAJ 从当前 odom 重规划
     void applyResumeCommand();
+    // 外部 cancel：急停轨迹 → 清除任务/全局/局部状态 → WAIT_TARGET
+    void applyCancelCommand();
     // 用 world 系航点直接拟合全局轨迹（resume 第 2 级，不依赖参考 TF）
     bool planGlobalFromWorldWaypoints(const std::vector<Eigen::Vector3d> &waypoints);
     // 用 world 系目标重建全局轨迹（resume 第 3 级，mode1/2 主路径）

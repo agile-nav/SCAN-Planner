@@ -4,7 +4,9 @@
   1. 发布 odom 与目标，等待初始局部轨迹；
   2. 发 pause，验证 /local_planner/status 变为 pause 且发布一条静止急停 B 样条；
   3. 暂停期间等待超过 emergency_stop_timeout，不得自动恢复或 failed；
-  4. 发 resume，验证状态回到 running，并从当前 odom 重新规划出新的局部轨迹。
+  4. 发 resume，验证状态回到 running，并从当前 odom 重新规划出新的局部轨迹；
+  5. 发 cancel，验证 cancel 只上报一帧后回落 idle，不再产生运动轨迹，
+     且之后可接收新的目标重新进入 running。
 """
 
 import json
@@ -84,9 +86,7 @@ class TestPlannerMissionControl(unittest.TestCase):
     def tearDownClass(cls):
         cls.context.shutdown()
 
-    def test_pause_publishes_stop_trajectory_and_resume_replans(
-        self, proc_info, planner
-    ):
+    def test_pause_resume_cancel_lifecycle(self, proc_info, planner):
         proc_info.assertWaitForStartup(process=planner, timeout=10)
         node = rclpy.create_node("planner_mission_control_test", context=self.context)
         executor = SingleThreadedExecutor(context=self.context)
@@ -221,6 +221,49 @@ class TestPlannerMissionControl(unittest.TestCase):
                     12.0,
                 ),
                 "resume did not replan a new local trajectory",
+            )
+            pump(0.2)
+
+            state_mark = len(states())
+            bspline_mark = len(bsplines)
+            control_pub.publish(String(data="cancel"))
+            self.assertTrue(
+                pump_until(
+                    lambda: "cancel" in states()[state_mark:]
+                    and states()[-1:] == ["idle"],
+                    6.0,
+                ),
+                f"cancel did not report once then return to idle; states={states()}",
+            )
+            self.assertEqual(
+                states()[state_mark:].count("cancel"),
+                1,
+                f"cancel must be a single-shot event; states={states()[state_mark:]}",
+            )
+            self.assertEqual(states()[-1:], ["idle"])
+            self.assertTrue(
+                any(is_stationary(b) for b in bsplines[bspline_mark:]),
+                "cancel did not publish a stationary emergency B-spline",
+            )
+            pump(0.8)
+            self.assertFalse(
+                any(
+                    not is_stationary(b) for b in bsplines[bspline_mark:]
+                ),
+                "cancel left a moving trajectory after clearing the task",
+            )
+
+            # cancel 清空任务后应回到等待新目标状态，能重新接管新目标。
+            goal2 = PoseStamped()
+            goal2.header.frame_id = "world"
+            goal2.header.stamp = node.get_clock().now().to_msg()
+            goal2.pose.position.x = 4.0
+            goal2.pose.position.z = 1.0
+            goal2.pose.orientation.w = 1.0
+            goal_pub.publish(goal2)
+            self.assertTrue(
+                pump_until(lambda: states()[-1:] == ["running"], 8.0),
+                f"cancel did not return to waiting for a new target; states={states()}",
             )
         finally:
             executor.remove_node(node)

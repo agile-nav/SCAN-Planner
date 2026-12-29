@@ -102,6 +102,7 @@ namespace scan_planner
     status_goal_valid_ = false;
     status_fatal_ = false;
     status_task_failed_ = false;
+    status_task_canceled_ = false;
     have_resume_goal_ = false;
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
@@ -1733,6 +1734,7 @@ namespace scan_planner
     need_hover_stop_ = false;
     // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
     status_task_failed_ = false;
+    status_task_canceled_ = false;
     resetControllerArrival();
     status_have_goal_ = true;
     status_is_stop_ = false;
@@ -1905,8 +1907,9 @@ namespace scan_planner
   //
   // 【设计】status 只描述**任务生命周期**，只由事件驱动迁移（不做时间推断）：
   //   · error       ← 确定性不可恢复（连停车轨迹都分配失败）
-  //   · stopped     ← 外部 /mission/control=pause（且确有任务在跑）
   //   · failed      ← 任务终结且未成功（单发，下一拍回落 idle）
+  //   · cancel      ← /mission/control=cancel 清理完当前任务（单发，下一拍回落 idle）
+  //   · pause       ← 外部 /mission/control=pause（且确有任务在跑）
   //   · idle        ← 无目标 / 已到达
   //   · running     ← 有目标、未到达、未失败
   //   · goal_reached← 控制器确认最终到达，且 goal_id/traj_id 校验通过（单发）
@@ -1935,6 +1938,7 @@ namespace scan_planner
     in.externally_stopped = externally_stopped_;
     in.has_task = status_have_goal_;
     in.task_failed = status_task_failed_;
+    in.task_canceled = status_task_canceled_;
     in.reached = status_is_stop_;
     in.target_valid = status_target_valid_;
 
@@ -1987,6 +1991,9 @@ namespace scan_planner
     // 【单发语义】failed 只有确认发出去之后才消费标记：发不出去（堆紧张）就留给下一拍补发。
     if (state == TaskState::Failed && published)
       status_task_failed_ = false;
+    // cancel 同样是单发事件：确认发出后才清除标记，发不出去下一拍补发。
+    if (state == TaskState::Canceled && published)
+      status_task_canceled_ = false;
     // goal_reached 只有确认发出去之后才收口；与 failed 的单发语义保持一致。
     //   若本帧发布失败（堆紧张），下一拍仍会算出 GoalReached 并补发。
     if (state == TaskState::GoalReached && published)
@@ -2031,9 +2038,9 @@ namespace scan_planner
     const bool changed = (out != status_last_state_);
     // state_since 只在真正发生状态切换时更新；同一状态的心跳沿用它。
     const rclcpp::Time state_since = changed ? now : status_state_since_;
-    // 单发事件序号：只有 failed / goal_reached 占用序号；只有发布成功后才提交，
+    // 单发事件序号：只有 failed / goal_reached / cancel 占用序号；只有发布成功后才提交，
     //   这样发布失败时下一拍会用同一个序号重试，不会让订阅端看到两套编号。
-    const bool is_event = (out == "failed" || out == "goal_reached");
+    const bool is_event = (out == "failed" || out == "goal_reached" || out == "cancel");
     const uint64_t next_event_seq = event_seq_ + (is_event ? 1u : 0u);
     // 记账放在拼 JSON 之前：保证 failed / goal_reached 这一帧里的 fail_events /
     //   last_fail_reason 就是"本次事件"，而不是上一次的。
@@ -2090,7 +2097,7 @@ namespace scan_planner
 
   // “如果没有门控，本该报什么状态”：只读、无副作用，供 JSON 的 inner 字段使用。
   //   门控（未使能/暂停）期间用于诊断"本来应该是什么状态"。
-  //   注意：这里只看稳定态，单发的 failed / goal_reached 不参与（它们不需要 inner）；
+  //   注意：这里只看稳定态，单发的 failed / goal_reached / cancel 不参与（它们不需要 inner）；
   //   与 updatePlannerStatus 共用同一个纯函数，避免两套判定各自漂移。
   std::string SCANReplanFSM::statusInnerState() const
   {
@@ -2293,7 +2300,7 @@ namespace scan_planner
       status_reasons_.push_back(r);
   }
 
-  // 任务控制回调：/mission/control → pause / resume
+  // 任务控制回调：/mission/control → pause / resume / cancel
   void SCANReplanFSM::missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg)
   {
     if (!msg)
@@ -2319,6 +2326,11 @@ namespace scan_planner
     {
       if (externally_stopped_ && status_have_goal_)
         applyResumeCommand();
+    }
+    else if (msg->data == "cancel")
+    {
+      // cancel 结束当前任务，并清除可能的暂停状态；fatal 时前面已忽略。
+      applyCancelCommand();
     }
   }
 
@@ -2352,6 +2364,91 @@ namespace scan_planner
       publishPlannerStatus("running");
     RCLCPP_INFO(node_->get_logger(),
                 "External RESUME: pause gating cleared, FSM state=GEN_NEW_TRAJ");
+  }
+
+  // 外部 cancel：先复用急停前半段发送静止轨迹，再清除当前任务与规划状态，
+  //   最后切到 WAIT_TARGET 并单发上报 cancel。不进入急停恢复/超时分支。
+  void SCANReplanFSM::applyCancelCommand()
+  {
+    flag_escape_emergency_ = true;
+    changeFSMExecState(EMERGENCY_STOP, "CANCEL");
+    if (have_odom_)
+      emitEmergencyStopIfPending();
+    else
+      flag_escape_emergency_ = false;
+
+    // 停车轨迹都发不出去时已进入进程内 error，不能用 cancel 覆盖终态。
+    if (status_fatal_)
+      return;
+
+    externally_stopped_ = false;
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    need_hover_stop_ = false;
+    fallback_stop_recovery_ = false;
+    current_traj_is_final_segment_ = false;
+    memory_error_latched_ = false;
+
+    status_have_goal_ = false;
+    status_target_valid_ = false;
+    status_is_stop_ = false;
+    status_task_failed_ = false;
+    status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+    status_reason_ = ReplanFailure::NONE;
+    status_reasons_.clear();
+    replan_fail_count_ = 0;
+
+    resetControllerArrival();
+    resetReferenceTfStopState();
+    clearResumeLatch();
+    clearMissionGoalState();
+
+    // 清全局参考轨迹与目标/局部执行上下文（地图保留）。
+    planner_manager_->global_data_.global_duration_ = 0.0;
+    planner_manager_->global_data_.last_progress_time_ = 0.0;
+    planner_manager_->global_data_.local_traj_.clear();
+    planner_manager_->global_data_.local_start_time_ = -1.0;
+    planner_manager_->global_data_.local_end_time_ = -1.0;
+    planner_manager_->global_data_.time_increase_ = 0.0;
+    planner_manager_->global_data_.last_time_inc_ = 0.0;
+    planner_manager_->local_data_.duration_ = 0.0;
+    planner_manager_->local_data_.start_time_ =
+        rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
+
+    reference_end_pt_.setZero();
+    end_pt_.setZero();
+    end_vel_.setZero();
+    mission_goal_pt_.setZero();
+    local_target_pt_.setZero();
+    local_target_vel_.setZero();
+    local_target_is_traj_end_ = false;
+    start_pt_.setZero();
+    start_vel_.setZero();
+    start_acc_.setZero();
+    status_goal_ref_.setZero();
+    planning_reference_to_world_.setIdentity();
+    global_frame_is_world_ = false;
+    resume_goal_pt_.setZero();
+    have_resume_goal_ = false;
+    last_target_failure_ = ReplanFailure::NONE;
+
+    if (isWaypointSequenceMode())
+    {
+      active_waypoints_.clear();
+      current_wp_ = 0;
+    }
+
+    changeFSMExecState(WAIT_TARGET, "CANCEL");
+
+    // cancel 与 failed / goal_reached 一样是单发事件：立即发出一次，
+    //   发布成功才清标记；失败则下一拍由 updatePlannerStatus() 补发。
+    status_task_canceled_ = true;
+    if (publishPlannerStatusSafe("cancel"))
+      status_task_canceled_ = false;
+
+    RCLCPP_WARN(node_->get_logger(),
+                "External CANCEL: trajectories/task cleared, FSM state=WAIT_TARGET");
   }
 
   // 重建本任务的全局参考轨迹（resume 首次尝试与"resume 重建重试"共用，保证判定一致）。
