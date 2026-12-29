@@ -95,7 +95,7 @@ ros2 topic pub --once /mission/control std_msgs/msg/String "{data: pause}"
 ros2 topic pub --once /mission/control std_msgs/msg/String "{data: resume}"
 ```
 
-`pause` 会清轨迹并停车；`resume` 按“缓存路径 → world 快照 → 锁存目标”的顺序重建任务。
+`/mission/control` 只由 FSM 订阅。`pause` 保留当前任务上下文，FSM 切换到急停状态并通过急停处理的前半段下发静止轨迹；`resume` 解除暂停门控，FSM 切回 `GEN_NEW_TRAJ`，从当前 odom 位置重新规划。控制器只执行 `planning/bspline` 上的最新轨迹。
 
 ## 日志与排查
 

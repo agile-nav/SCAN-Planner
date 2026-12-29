@@ -593,10 +593,10 @@ namespace scan_planner
     void setStatusReason(ReplanFailure r);
     // 任务控制回调：pause / resume
     void missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
-    // 外部停止：清全局+局部轨迹，锁存本任务目标，状态置 stopped
-    void applyExternalStop();
-    // 外部继续：按四级降级重建（TF 可用 → Path；否则 world 快照 → 目标）
-    void applyExternalResume();
+    // 外部 pause：切到急停状态并用急停前半段下发静止轨迹，保留当前任务上下文
+    void applyPauseCommand();
+    // 外部 resume：解除暂停门控，切到 GEN_NEW_TRAJ 从当前 odom 重规划
+    void applyResumeCommand();
     // 用 world 系航点直接拟合全局轨迹（resume 第 2 级，不依赖参考 TF）
     bool planGlobalFromWorldWaypoints(const std::vector<Eigen::Vector3d> &waypoints);
     // 用 world 系目标重建全局轨迹（resume 第 3 级，mode1/2 主路径）
