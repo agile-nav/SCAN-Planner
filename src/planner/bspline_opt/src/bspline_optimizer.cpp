@@ -59,12 +59,6 @@ namespace scan_planner
     if (!node->has_parameter("optimization.astar_nearest_direction_enable"))
       node->declare_parameter<bool>("optimization.astar_nearest_direction_enable", true);
     astar_nearest_direction_enable_ = node->get_parameter("optimization.astar_nearest_direction_enable").as_bool();
-    if (!node->has_parameter("optimization.first_cp_escape_z_enable"))
-      node->declare_parameter<bool>("optimization.first_cp_escape_z_enable", false);
-    first_cp_escape_z_enable_ =
-        node->get_parameter("optimization.first_cp_escape_z_enable").as_bool();
-    RCLCPP_INFO(logger_, "[opt] first_cp_escape_z=%d",
-                static_cast<int>(first_cp_escape_z_enable_));
   }
 
 // 运行时速度/加速度限制：由地形速度调节器通过 SCANPlannerManager 注入。
@@ -259,71 +253,6 @@ namespace scan_planner
                   "[opt] event=rebound_fallback rid=%llu seg=(%d,%d) directions=%d",
                   static_cast<unsigned long long>(diag_rid_), seg.first, seg.second, filled);
   }
-
-  // 【P20】前几个控制点由 B 样条边界固定，普通 L-BFGS 不会改动它们。
-  // 若它们本身落在膨胀层里，这里先在 3D 方向找最近自由点直接拉出，再重跑优化。
-  bool BsplineOptimizer::pullFirstControlPointsOut(int max_id)
-  {
-    if (!grid_map_ || cps_.points.cols() < 2)
-      return false;
-
-    const int limit = std::min(max_id, static_cast<int>(cps_.points.cols()) - 1);
-    const double step = grid_map_->getResolution();
-    const int k_max = std::max(1, static_cast<int>(std::ceil(0.8 / step)));
-    // 【z 冻结】z 分量关闭时只搜 dx/dy 水平方向，z 保持原值。
-    const int dz_min = first_cp_escape_z_enable_ ? -1 : 0;
-    const int dz_max = first_cp_escape_z_enable_ ? 1 : 0;
-    bool moved = false;
-
-    for (int j = 1; j <= limit; ++j)
-    {
-      const double yaw = estimateControlPointYaw(cps_.points, j);
-      const Eigen::Vector3d old_pt = cps_.points.col(j);
-      if (grid_map_->getInflateOccupancy(old_pt, yaw) == 0)
-        continue;
-
-      Eigen::Vector3d best_pt = old_pt;
-      bool found = false;
-      for (int k = 1; k <= k_max && !found; ++k)
-      {
-        for (int dx = -1; dx <= 1 && !found; ++dx)
-          for (int dy = -1; dy <= 1 && !found; ++dy)
-            for (int dz = dz_min; dz <= dz_max && !found; ++dz)
-            {
-              if (dx == 0 && dy == 0 && dz == 0)
-                continue;
-              Eigen::Vector3d dir(dx, dy, dz);
-              dir.normalize();
-              const Eigen::Vector3d cand = old_pt + dir * (step * k);
-              if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
-              {
-                best_pt = cand;
-                found = true;
-              }
-            }
-      }
-
-      if (!found)
-      {
-        RCLCPP_WARN(logger_,
-                    "[opt] event=first_cp_escape_failed rid=%llu cp=%d radius=%.2fm pos=(%.2f,%.2f,%.2f)",
-                    static_cast<unsigned long long>(diag_rid_), j, 0.8, old_pt(0), old_pt(1), old_pt(2));
-        continue;
-      }
-
-      cps_.points.col(j) = best_pt;
-      cps_.flag_temp[j] = false;
-      cps_.base_point[j].clear();
-      cps_.direction[j].clear();
-      moved = true;
-      RCLCPP_WARN(logger_,
-                  "[opt] event=first_cp_escape rid=%llu cp=%d dist=%.2fm from=(%.2f,%.2f,%.2f) to=(%.2f,%.2f,%.2f)",
-                  static_cast<unsigned long long>(diag_rid_), j, (best_pt - old_pt).norm(),
-                  old_pt(0), old_pt(1), old_pt(2), best_pt(0), best_pt(1), best_pt(2));
-    }
-    return moved;
-  }
-
 
 // ==========================================================================
 // 【避障准备】initControlPoints：找出“哪些控制点撞了障碍”，并算出脱困方向。
@@ -1478,8 +1407,6 @@ namespace scan_planner
     auto t2 = t0;
     // restart_nums：重启次数；rebound_times：因发现新障碍而中断的次数
     int restart_nums = 0, rebound_times = 0;
-    // 【P20】前几个固定控制点被占用时的有限重试次数
-    int first_cp_escape_tries = 0;
     bool flag_force_return, flag_occ, success;
     // 避障权重（重启时会翻倍，所以单独用一个变量）
     new_lambda2_ = lambda2_;
@@ -1495,7 +1422,6 @@ namespace scan_planner
       flag_force_return = false;
       flag_occ = false;
       success = false;
-      bool first_cp_retry = false;
 
       // 把控制点从矩阵“拉直”成一维数组（L-BFGS 只认一维数组）
       std::vector<double> q(variable_num_);
@@ -1545,8 +1471,6 @@ namespace scan_planner
             //cout << "hit_obs, t=" << t << " P=" << traj.evaluateDeBoorT(t).transpose() << endl;
 
             // 如果一开头就撞 → 前几个控制点就在障碍里。
-            // 【P20】先尝试直接把前 2~3 个控制点拉出膨胀层，再重跑优化；
-            // 只有有限次仍失败，才判这条轨迹不可用。
             if (t <= bspline_interval_) // First 3 control points in obstacles!
             {
               RCLCPP_WARN(logger_,
@@ -1561,15 +1485,6 @@ namespace scan_planner
                           cps_.points(0,3), cps_.points(1,3), cps_.points(2,3),
                           cps_.points(0,4), cps_.points(1,4), cps_.points(2,4));
 
-              if (first_cp_escape_tries < 3 && pullFirstControlPointsOut(3))
-              {
-                ++first_cp_escape_tries;
-                first_cp_retry = true;
-                RCLCPP_WARN(logger_,
-                            "[opt] event=first_cp_escape_retry rid=%llu tries=%d/3",
-                            static_cast<unsigned long long>(diag_rid_), first_cp_escape_tries);
-                break;
-              }
 
               if (last_failure_ == ReplanFailure::NONE) last_failure_ = ReplanFailure::START_IN_OBSTACLE;
               captureFailureDebug(initial_cps);
@@ -1581,13 +1496,6 @@ namespace scan_planner
           }
         }
 
-        if (first_cp_retry)
-        {
-          flag_force_return = true;
-          force_stop_type_ = STOP_FOR_REBOUND;
-          ++rebound_times;
-          continue;
-        }
 
         // 全程没有碰撞 → 这次优化成功
         if (!flag_occ)
