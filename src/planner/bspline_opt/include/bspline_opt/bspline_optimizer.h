@@ -100,14 +100,6 @@ namespace scan_planner
     void setParam(rclcpp::Node *node);
     // 【P15】A* 失败时是否用障碍法线兜底（false = 旧行为：这一段没有推出方向）
     bool rebound_fallback_enable_{true};
-    // 【z 冻结】关闭优化器对 z 的显式兜底改写：
-    //   - z_lift_enable=false：restart 时不再调用 liftCollidingControlPoints()，
-    //     不把碰撞控制点沿 +/-z 直接搬走；
-    //   - first_cp_escape_z_enable=false：P20 pullFirstControlPointsOut() 只在
-    //     水平面（xy）搜索，保持控制点 z 不变。
-    // 两者默认关闭；需要恢复旧的“z 兜底”行为时可在参数中显式设 true。
-    bool z_lift_enable_{false};
-    bool first_cp_escape_z_enable_{false};
     // 【快速验证】A* 失败是否二分重试（false = 每段只跑一次 A*，失败直接失败）
     bool astar_bisection_enable_{true};
     // 【快速验证】A* 最近点方向覆盖：没有交点的碰撞控制点用 A* 路径最近点补方向
@@ -149,8 +141,6 @@ namespace scan_planner
     std::vector<std::vector<Eigen::Vector3d>> initControlPoints(Eigen::MatrixXd &init_points, bool flag_first_init = true);
     // 【P15】A* 失败时用“障碍面 + 外法线”兜底给出推出方向
     void synthesizeReboundFromObstacle(const std::pair<int, int> &seg);
-    // 【P20】前几个固定控制点被占用时，先尝试把它们直接拉出膨胀层再重优化
-    bool pullFirstControlPointsOut(int max_id = 3);
 // 【第二步（Rebound）】用 L-BFGS 优化控制点：平滑 + 避障 + 可行性。
 // 注意：必须先调用 initControlPoints()。
     bool BsplineOptimizeTrajRebound(Eigen::MatrixXd &optimal_points, double ts); // must be called after initControlPoints()
