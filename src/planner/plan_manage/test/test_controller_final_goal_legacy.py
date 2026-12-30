@@ -1,10 +1,10 @@
-"""legacy_3099824 到点判据：距最终目标 < finish_dist 即停车确认。
+"""legacy_3099824 到点判据：机器人到当前最终目标 < finish_dist 即停车确认。
 
 只启动 closed_loop_controller，测试端扮演 FSM + 底盘。验证：
-  1. 最终目标在 0.5m 外、机器人速度持续非零：进入最终接近后必须锁存目标；
-  2. 同一 goal_id 的目标位姿漂移不得改写已锁存的目标，因此机器人未到原目标时不确认；
-  3. 机器人进入原目标 finish_dist（0.1m）后，无需等待速度低于阈值、也无需
-     等待保持时间或最终段轨迹执行完成，立即发布 GoalArrival 并将指令置零；
+  1. legacy 不再有 final_approach、world 目标锁存和轨迹末尾兜底；
+  2. 同一 goal_id 的目标位姿更新直接生效，机器人按最新目标判断到点；
+  3. 机器人进入当前目标 finish_dist（0.1m）后，无需等待速度低于阈值、
+     无需等待保持时间、无需最终段轨迹执行完成，立即发布 GoalArrival 并将指令置零；
   4. GoalArrival 的 goal_id / traj_id 与当前轨迹一致。
 
 运行：
@@ -164,37 +164,38 @@ class TestControllerFinalGoalLegacy(unittest.TestCase):
             spin_for(0.1)
             bspline_pub.publish(self.make_bspline(node))
 
-            # 进入最终接近后应锁存目标位姿。
+            # legacy 不再锁存目标位姿，也不再以 final_approach 作为到点前提。
             self.assertTrue(
                 spin_until(
                     lambda: any(
-                        (d := json.loads(msg.data)).get("final_target_locked") is True
-                        and d.get("final_arrival_policy") == "legacy_3099824"
+                        (d := json.loads(msg.data)).get("final_arrival_policy") == "legacy_3099824"
+                        and d.get("final_approach") is False
+                        and d.get("final_target_locked") is False
                         for msg in diagnostics
                     ),
                     3.0,
                 ),
-                "legacy controller did not enter/lock final approach",
+                "legacy controller still exposes final_approach/target lock",
             )
             self.assertEqual(len(goal_arrivals), 0)
 
-            # 同一 goal_id 的漂移更新：若未锁存就会被改成机器人当前位置并立刻确认。
+            # 同一 goal_id 的目标位姿更新应直接生效；机器人此时仍距新目标较远。
             goal_moved = FinalGoal()
             goal_moved.goal_id = 7
             goal_moved.valid = True
-            goal_moved.goal = Point(x=0.0, y=0.0, z=0.0)
+            goal_moved.goal = Point(x=0.8, y=0.0, z=0.0)
             goal_moved.stamp = node.get_clock().now().to_msg()
             goal_pub.publish(goal_moved)
             spin_for(0.4)
             self.assertEqual(
                 len(goal_arrivals),
                 0,
-                "same-goal_id pose update changed the locked final target",
+                "legacy controller confirmed before reaching the updated final goal",
             )
 
-            # 机器人距锁定目标 0.05m；尽管 odom 速度持续为 0.3 m/s，且轨迹尚未完成，
-            # legacy 判据也必须立即停车并确认。
-            odom_x[0] = self.GOAL_X - 0.05
+            # 机器人距最新目标 0.05m；尽管轨迹末端是旧的 GOAL_X、final_segment=false、
+            # 轨迹远未完成，且 odom 速度持续为 0.3 m/s，legacy 判据也必须立即确认。
+            odom_x[0] = 0.75
             self.assertTrue(
                 spin_until(lambda: len(goal_arrivals) > 0, 3.0),
                 "legacy controller did not confirm at distance < finish_dist",
@@ -208,7 +209,7 @@ class TestControllerFinalGoalLegacy(unittest.TestCase):
                     lambda: any(
                         (d := json.loads(msg.data)).get("final_arrived") is True
                         and d.get("final_arrival_policy") == "legacy_3099824"
-                        and d.get("final_target_locked") is True
+                        and d.get("final_target_locked") is False
                         for msg in diagnostics
                     ),
                     2.5,
