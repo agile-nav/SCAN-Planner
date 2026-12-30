@@ -121,6 +121,11 @@ if(BUILD_TESTING)
   target_include_directories(test_local_target_utils PRIVATE include)
   target_link_libraries(test_local_target_utils Eigen3::Eigen)
 
+  # random 初始路径侧向安全选边：两侧可用宽度探测与随机侧决策
+  ament_add_gtest(test_random_side_utils test/test_random_side_utils.cpp)
+  target_include_directories(test_random_side_utils PRIVATE include)
+  target_link_libraries(test_random_side_utils Eigen3::Eigen)
+
   # 控制器 1 Hz 诊断 JSON：纯序列化，不依赖 ROS/控制器实例
   ament_add_gtest(test_controller_diagnostics test/test_controller_diagnostics.cpp)
   target_include_directories(test_controller_diagnostics PRIVATE include)

@@ -247,6 +247,13 @@ namespace scan_planner
     bool guide_start_blend_enable_{false};
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
+    // random 初始路径的侧向安全选边：
+    //   沿起点->目标横向量两侧到膨胀障碍的可用宽度，只允许能容纳
+    //   max_offset + margin 的侧；两侧都不足时选较宽侧并压缩随机幅度。
+    bool random_side_select_enable_{true};
+    // 随机偏移后，随机中点所在侧还必须额外保留的侧向净空（米）。
+    // 机器人半径已经在地图膨胀层里，这里不要再重复扣减。
+    double random_side_margin_{0.2};
     // 全局参考路径点数预算：0=关闭；>=20 生效。
     //   在 planGlobalTrajWaypoints / planGlobalTraj 里、minSnapTraj 之前做
     //   预算内 Douglas-Peucker 保形抽稀，防止稠密长路径把单线程执行器阻塞到分钟级。
