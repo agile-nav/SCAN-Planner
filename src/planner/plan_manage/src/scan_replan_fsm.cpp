@@ -2575,26 +2575,8 @@ namespace scan_planner
     //   再创建到达等待。否则下一拍 refresh 会因 goal_id 改变而结束刚建立的等待。
     refreshFinalGoalContext();
 
-    // 与最终 CLOSE_TO_GOAL 同一原则：不用原地停车轨迹占位，而是从当前真机
-    // 位姿补一条到最终目标的直线连接轨迹，让控制器继续跟踪并做最终到达确认。
-    if (have_odom_ && planner_manager_ &&
-        planner_manager_->planFinalConnector(odom_pos_, mission_goal_pt_))
-    {
-      publishCurrentTrajectory(true);
-      beginFinalArrivalWait("resume_final_connector");
-      return true;
-    }
-
-    // 平面位置已在最终目标上（或无法生成连接轨迹）时，只等待控制器从当前
-    // 状态给出 GoalArrival；仍然不发原地停车轨迹。
-    if (planner_manager_)
-    {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                           "[fsm] event=resume_final_connector_unavailable rid=%llu "
-                           "reason=%s",
-                           static_cast<unsigned long long>(replan_rid_),
-                           replanFailureToString(planner_manager_->lastFailureReason()));
-    }
+    // 平面位置已在最终目标容差内：只等待控制器确认；
+    // 不发送原地停车轨迹。
     beginCloseToGoalWait("resume_arrived");
     return true;
   }
@@ -3678,7 +3660,7 @@ namespace scan_planner
       return;
     }
 
-    // CLOSE_TO_GOAL 的语义是"起点与局部目标的 XY 平面距离 <0.15 m"。
+    // CLOSE_TO_GOAL 的语义是"起点与局部目标的 XY 平面距离 <0.10 m"。
     //   在 mode1/3 中，局部目标可能只是前方 horizon 截断点；只有"局部目标就是
     //   任务最终目标（local_target_is_traj_end_）且已进入最终目标范围"时，
     //   才进入等待控制器确认；否则是局部目标退化，回到重规划。
@@ -3703,11 +3685,8 @@ namespace scan_planner
       if (hasCloseToGoalWait())
         return;
       // 目标上下文会由 updatePlannerStatus() 的 refreshFinalGoalContext() 在本拍/
-      // 下一拍发出；这里只进入"等确认"状态，不再自行判到点。
-      //   能生成最终连接轨迹时，它已在 callReboundReplanImpl() 里作为正常最终
-      //   轨迹发布并创建了 final 到达等待；走到这里通常只表示平面位置已在最终
-      //   目标上、无需再生成零长度轨迹。这里不再发送原地停车轨迹——静止占位
-      //   曲线没有空间前进量，不能充当最终接近路径。
+      // 下一拍发出；这里只进入"等确认"状态，不发送原地停车轨迹：静止占位
+      // 曲线没有空间前进量，不能充当最终接近路径。
       beginCloseToGoalWait("complete_current_segment");
       RCLCPP_INFO(node_->get_logger(),
                   "[fsm] event=close_to_goal_wait_confirm rid=%llu goal_id=%llu "
@@ -4089,8 +4068,8 @@ namespace scan_planner
 
     // 【CLOSE_TO_GOAL 自伤修复】推进起点时不能把起点送到局部目标附近：
     //   getLocalTarget 用 min_target_dist(0.30~0.40 m) 校验过距离，
-    //   但 reboundReplan 的早退门槛是 XY 0.15 m。若这里把起点朝目标推 0.3~0.4 m，
-    //   推完之后 XY 距离掉到 0.15 m 以下，规划器就会把自己刚通过校验的目标判成"已到达"。
+    //   但 reboundReplan 的早退门槛是 XY 0.10 m。若这里把起点朝目标推 0.3~0.4 m，
+    //   推完之后 XY 距离掉到 0.10 m 以下，规划器就会把自己刚通过校验的目标判成"已到达"。
     //   因此：任何候选点都必须与局部目标保持 > kMinGoalClearance 的距离。
     const double kMinGoalClearance =
         std::max(0.25, 1.25 * planner_manager_->pp_.ctrl_pt_dist);
@@ -4271,24 +4250,6 @@ namespace scan_planner
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
                                         init_mode, fallback_stop_recovery_);
-
-    // 【最终段连接】如果这是最终目标的最后一段、规划器因为起点已在 CLOSE_TO_GOAL
-    // 处提前退出，则不再让 FSM 用原地停车轨迹“占位等待到达”。
-    // 改为从当前真机位姿生成一条到最终目标的直线连接轨迹，做全段碰撞检查后
-    // 交给控制器继续跟踪；这样轨迹有真实空间进度，最终接近和 GoalArrival 才会工作。
-    if (!plan_success &&
-        planner_manager_->lastFailureReason() == ReplanFailure::CLOSE_TO_GOAL &&
-        local_target_is_traj_end_ && isFinalTaskGoalActive() && have_odom_)
-    {
-      plan_success = planner_manager_->planFinalConnector(odom_pos_, mission_goal_pt_);
-      if (plan_success)
-      {
-        // 最终连接实际从当前真机位姿起算，诊断字段同步到实际起点。
-        start_pt_ = odom_pos_;
-        start_vel_.setZero();
-        start_acc_.setZero();
-      }
-    }
 
     // 明确禁止“本地全局兜底”：局部规划失败时不得用“当前位置 → 终点”的直线
     // 覆盖 global_data_。mode3 的外部 /global_path 始终是唯一权威全局参考；

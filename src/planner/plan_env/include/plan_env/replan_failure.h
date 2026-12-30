@@ -12,7 +12,7 @@ namespace scan_planner
 enum class ReplanFailure
 {
   NONE = 0,
-  CLOSE_TO_GOAL,                  // 起点距局部目标 <0.2m（到点，非错误）
+  CLOSE_TO_GOAL,                  // 起点距局部目标 <0.1m（到点，非错误）
   ASTAR_INIT_ERR,                 // A* 起点/终点问题（INIT_ERR）
   ASTAR_NO_PATH,                  // A* 搜不到路/超时（SEARCH_ERR）
   NO_FREE_TARGET,                 // 局部目标被障碍占据且找不到空闲替代
@@ -37,7 +37,7 @@ enum class ReplanFailure
 };
 
 // 不影响机器狗正常运动的“非错误”原因：不算重规划失败次数。
-//   CLOSE_TO_GOAL —— 起点到局部目标 <0.2 m，是“到点”而不是故障。
+//   CLOSE_TO_GOAL —— 起点到局部目标 <0.1 m，是“到点”而不是故障。
 inline bool replanFailureIsBenign(ReplanFailure f)
 {
   return f == ReplanFailure::CLOSE_TO_GOAL;
