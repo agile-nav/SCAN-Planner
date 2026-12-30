@@ -47,6 +47,30 @@ public:
   {
     return fsm.odom_vel_;
   }
+  static void setOdomKinematics(SCANReplanFSM &fsm, const Eigen::Vector3d &position,
+                                const Eigen::Vector3d &velocity,
+                                const Eigen::Vector3d &acceleration)
+  {
+    fsm.odom_pos_ = position;
+    fsm.odom_vel_ = velocity;
+    fsm.odom_acc_ = acceleration;
+  }
+  static void setMode3StartStateFromOdom(SCANReplanFSM &fsm)
+  {
+    fsm.setStartStateFromOdomActual();
+  }
+  static Eigen::Vector3d startPosition(const SCANReplanFSM &fsm)
+  {
+    return fsm.start_pt_;
+  }
+  static Eigen::Vector3d startVelocity(const SCANReplanFSM &fsm)
+  {
+    return fsm.start_vel_;
+  }
+  static Eigen::Vector3d startAcceleration(const SCANReplanFSM &fsm)
+  {
+    return fsm.start_acc_;
+  }
   static void setReplanState(SCANReplanFSM &fsm)
   {
     fsm.exec_state_ = SCANReplanFSM::REPLAN_TRAJ;
@@ -241,6 +265,40 @@ TEST(FsmOdomFrame, RotatesChildFrameTwistIntoWorld)
   EXPECT_NEAR(velocity.x(), -0.2, 1e-12);
   EXPECT_NEAR(velocity.y(), 0.6, 1e-12);
   EXPECT_NEAR(velocity.z(), -0.05, 1e-12);
+}
+
+TEST(FsmMode3StartState, ZerosVerticalBoundaryDerivatives)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setReferencePathMode(fsm);
+
+  const Eigen::Vector3d position(1.0, 2.0, 3.0);
+  const Eigen::Vector3d velocity(0.6, 0.2, -0.4);
+  const Eigen::Vector3d acceleration(-0.5, 0.1, 0.9);
+  scan_planner::SCANReplanFSMTestAccess::setOdomKinematics(
+      fsm, position, velocity, acceleration);
+
+  scan_planner::SCANReplanFSMTestAccess::setMode3StartStateFromOdom(fsm);
+
+  // 位置与水平边界导数保持真实 odom；只有 z 向速度和加速度被当作非控制量清零。
+  const Eigen::Vector3d start_position =
+      scan_planner::SCANReplanFSMTestAccess::startPosition(fsm);
+  const Eigen::Vector3d start_velocity =
+      scan_planner::SCANReplanFSMTestAccess::startVelocity(fsm);
+  const Eigen::Vector3d start_acceleration =
+      scan_planner::SCANReplanFSMTestAccess::startAcceleration(fsm);
+  EXPECT_NEAR(start_position.x(), position.x(), 1e-12);
+  EXPECT_NEAR(start_position.y(), position.y(), 1e-12);
+  EXPECT_NEAR(start_position.z(), position.z(), 1e-12);
+  EXPECT_NEAR(start_velocity.x(), velocity.x(), 1e-12);
+  EXPECT_NEAR(start_velocity.y(), velocity.y(), 1e-12);
+  EXPECT_NEAR(start_velocity.z(), 0.0, 1e-12);
+  EXPECT_NEAR(start_acceleration.x(), acceleration.x(), 1e-12);
+  EXPECT_NEAR(start_acceleration.y(), acceleration.y(), 1e-12);
+  EXPECT_NEAR(start_acceleration.z(), 0.0, 1e-12);
 }
 
 TEST(FsmGuideAttempt, ConsumesGuideOnceThenRandom)

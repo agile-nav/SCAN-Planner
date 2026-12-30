@@ -38,15 +38,20 @@ struct PathProjection
 };
 
 // 沿全局路径找到离起点最近的采样时刻，避免轨迹回绕时取错段。
+//   planar=false 时按 3D 距离匹配（保留原有行为，便于在回环/层叠路径上区分分支）；
+//   planar=true  时只按 XY 匹配，z 不参与，用于 mode3 把起点 z 接到参考高度。
 inline PathProjection projectOntoPath(const PositionFn &path, double duration,
-                                      double t_step, const Eigen::Vector3d &start)
+                                      double t_step, const Eigen::Vector3d &start,
+                                      bool planar = false)
 {
   PathProjection result;
   if (!path || t_step <= 0.0 || duration <= 0.0)
     return result;
   for (double t = 0.0; t < duration; t += t_step)
   {
-    const double dist = (path(t) - start).norm();
+    const Eigen::Vector3d point = path(t);
+    const double dist = planar ? (point.head<2>() - start.head<2>()).norm()
+                               : (point - start).norm();
     if (dist < result.min_dist)
     {
       result.min_dist = dist;
@@ -54,6 +59,21 @@ inline PathProjection projectOntoPath(const PositionFn &path, double duration,
     }
   }
   return result;
+}
+
+// 把起点 z 对齐到“参考路径在当前 XY 处的参考高度”——mode3 局部规划的统一约定。
+//   XY 保持调用方传入的真实值；只改 start.z()，z 不参与投影匹配。
+inline bool setStartHeightFromReferencePathXY(const PositionFn &path, double duration,
+                                               double t_step, Eigen::Vector3d &start)
+{
+  const PathProjection projection = projectOntoPath(path, duration, t_step, start, true);
+  if (!std::isfinite(projection.min_dist))
+    return false;
+  const Eigen::Vector3d reference = path(projection.t_proj);
+  if (!reference.allFinite())
+    return false;
+  start.z() = reference.z();
+  return true;
 }
 
 struct LocalTarget
