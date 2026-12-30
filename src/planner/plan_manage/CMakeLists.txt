@@ -141,7 +141,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_global_path_timing Eigen3::Eigen)
   endif()
 
-  # FSM guide 初值策略：同状态通知不能消耗/复位 guide，只有新上下文才重启策略。
+  # FSM guide 初值策略，以及 odom twist 机体系→世界系转换。
   ament_add_gtest(test_fsm_guide_attempt test/test_fsm_guide_attempt.cpp
                   src/scan_replan_fsm.cpp src/planner_manager.cpp)
   if(TARGET test_fsm_guide_attempt)

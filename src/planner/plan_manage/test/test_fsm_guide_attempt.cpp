@@ -13,12 +13,15 @@
 //
 // 同时覆盖统一到达等待（final / close-to-goal）的生命周期：目标快照冻结、
 //   期望状态不匹配即清理、轨迹变化使等待失效、确认缓存与等待一起清理。
+// 另外覆盖 odom twist 从 child_frame_id 机体系到 world 世界系的转换。
 // ============================================================================
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <memory>
 #include <string>
 
+#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <plan_manage/scan_replan_fsm.h>
 
@@ -31,6 +34,18 @@ public:
   static void setNode(SCANReplanFSM &fsm, rclcpp::Node *node)
   {
     fsm.node_ = node;
+  }
+  static void setReferencePathMode(SCANReplanFSM &fsm)
+  {
+    fsm.navi_mode_ = SCANReplanFSM::REFERENCE_PATH;
+  }
+  static void handleOdometry(SCANReplanFSM &fsm, const nav_msgs::msg::Odometry &odom)
+  {
+    fsm.odometryCallback(std::make_shared<nav_msgs::msg::Odometry>(odom));
+  }
+  static Eigen::Vector3d odomVelocity(const SCANReplanFSM &fsm)
+  {
+    return fsm.odom_vel_;
   }
   static void setReplanState(SCANReplanFSM &fsm)
   {
@@ -195,6 +210,38 @@ std::shared_ptr<rclcpp::Node> makeNode()
   return std::make_shared<rclcpp::Node>("fsm_guide_attempt_test");
 }
 }  // namespace
+
+TEST(FsmOdomFrame, RotatesChildFrameTwistIntoWorld)
+{
+  auto node = makeNode();
+  scan_planner::SCANReplanFSM fsm;
+  FsmNodeGuard guard{fsm};
+  scan_planner::SCANReplanFSMTestAccess::setNode(fsm, node.get());
+  scan_planner::SCANReplanFSMTestAccess::setReferencePathMode(fsm);
+
+  nav_msgs::msg::Odometry odom;
+  odom.pose.pose.orientation.w = 1.0;
+  odom.twist.twist.linear.x = 0.6;
+  odom.twist.twist.linear.y = 0.2;
+  odom.twist.twist.linear.z = -0.05;
+
+  // 单位姿态时，world 系速度与 child 系 twist 相同。
+  scan_planner::SCANReplanFSMTestAccess::handleOdometry(fsm, odom);
+  Eigen::Vector3d velocity = scan_planner::SCANReplanFSMTestAccess::odomVelocity(fsm);
+  EXPECT_NEAR(velocity.x(), 0.6, 1e-12);
+  EXPECT_NEAR(velocity.y(), 0.2, 1e-12);
+  EXPECT_NEAR(velocity.z(), -0.05, 1e-12);
+
+  // yaw=90° 时必须在同一个回调里先使用本帧姿态旋转，而不是沿用上一帧姿态。
+  const double yaw = 3.14159265358979323846 / 2.0;
+  odom.pose.pose.orientation.z = std::sin(yaw / 2.0);
+  odom.pose.pose.orientation.w = std::cos(yaw / 2.0);
+  scan_planner::SCANReplanFSMTestAccess::handleOdometry(fsm, odom);
+  velocity = scan_planner::SCANReplanFSMTestAccess::odomVelocity(fsm);
+  EXPECT_NEAR(velocity.x(), -0.2, 1e-12);
+  EXPECT_NEAR(velocity.y(), 0.6, 1e-12);
+  EXPECT_NEAR(velocity.z(), -0.05, 1e-12);
+}
 
 TEST(FsmGuideAttempt, ConsumesGuideOnceThenRandom)
 {

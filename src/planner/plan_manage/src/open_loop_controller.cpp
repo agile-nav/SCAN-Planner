@@ -194,9 +194,12 @@ private:
     // 只有偏航角，横滚和俯仰都为 0
     quaternion.setRPY(0.0, 0.0, yaw);
     odom.pose.pose.orientation = tf2::toMsg(quaternion);
-    // 填速度
-    odom.twist.twist.linear.x = vel.x();
-    odom.twist.twist.linear.y = vel.y();
+    // Odometry.twist 按 nav_msgs 约定位于 child_frame_id；这里把轨迹的
+    // world 系速度旋转到机体系再发布，保持与标准里程计消息语义一致。
+    const double c = std::cos(yaw);
+    const double s = std::sin(yaw);
+    odom.twist.twist.linear.x = c * vel.x() + s * vel.y();
+    odom.twist.twist.linear.y = -s * vel.x() + c * vel.y();
     odom.twist.twist.linear.z = vel.z();
     // 填转向角速度
     odom.twist.twist.angular.z = yaw_rate;

@@ -244,8 +244,8 @@ namespace scan_planner
     rclcpp::Time last_freeze_update_time_{0, 0, RCL_ROS_TIME};
 
     Eigen::Vector3d odom_pos_{Eigen::Vector3d::Zero()}, odom_vel_{Eigen::Vector3d::Zero()},
-        odom_acc_{Eigen::Vector3d::Zero()}; // odometry state
-    // odom 速度差分 + 一阶低通得到的加速度估计（供 mode3 起点状态使用）。
+        odom_acc_{Eigen::Vector3d::Zero()}; // odometry state（速度和加速度为 world 系）
+    // 世界系 odom 速度差分 + 一阶低通得到的加速度估计（供 mode3 起点状态使用）。
     bool have_last_odom_for_acc_{false};
     rclcpp::Time last_odom_acc_time_{0, 0, RCL_ROS_TIME};
     Eigen::Vector3d last_odom_vel_for_acc_{Eigen::Vector3d::Zero()};

@@ -154,13 +154,22 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
             goal.pose.position.y = 0.0
             goal.pose.position.z = 1.0
             goal.pose.orientation.w = 1.0
-            goal_pub.publish(goal)
-
+            # 节点刚启动时 DDS 发现可能晚于测试进程就绪；周期重发同一目标，
+            # 直到 FSM 真正接管并发出 FinalGoal + 局部轨迹。
+            deadline = time.monotonic() + 8.0
+            next_goal_publish = 0.0
+            accepted_goal = False
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                if now >= next_goal_publish:
+                    goal_pub.publish(goal)
+                    next_goal_publish = now + 0.5
+                pump(0.05)
+                if latest_valid_goal() is not None and len(bsplines) > 0:
+                    accepted_goal = True
+                    break
             self.assertTrue(
-                pump_until(
-                    lambda: latest_valid_goal() is not None and len(bsplines) > 0,
-                    8.0,
-                ),
+                accepted_goal,
                 "planner did not accept the target / publish FinalGoal and a local trajectory",
             )
             valid_goal = latest_valid_goal()
