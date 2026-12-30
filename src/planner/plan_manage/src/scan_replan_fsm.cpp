@@ -3780,8 +3780,9 @@ namespace scan_planner
 
     //cout << "info->velocity_traj_=" << info->velocity_traj_.get_control_points() << endl;
 
-    // 参考路径模式下，所有局部规划的规划起点都取当前真机 odom 状态。
-    //   不再用旧局部轨迹预测位置/速度/加速度，也不再依赖是否处于恢复路径。
+    // 参考路径模式下，所有局部规划的起点 x/y 与速度取当前真机 odom 状态；
+    //   z 在 getLocalTarget() 中取参考高度。不再用旧局部轨迹预测，
+    //   也不再依赖是否处于恢复路径。
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
       setStartStateFromOdomActual();
@@ -3852,11 +3853,18 @@ namespace scan_planner
   }
 
   // mode3 所有局部规划的统一起点状态。
+  //   x/y 取真机 odom；z 在 getLocalTarget() 中会换成参考轨迹高度。
   void SCANReplanFSM::setStartStateFromOdomActual()
   {
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
     start_acc_ = odom_acc_;
+    // 地面底盘的实际高度主要由地面/底盘决定，控制器也不下发 z 向速度。
+    //   把 /lio 的 z 向速度和加速度原样作为 B 样条边界约束，会让重规划轨迹
+    //   在起步阶段跟着 LIO 的向下抖动先下探再回参考高度。
+    //   z 位置随后由 getLocalTarget() 接到参考高度，z 向边界导数保持为 0。
+    start_vel_.z() = 0.0;
+    start_acc_.z() = 0.0;
   }
 
   // 起点 footprint 严格检查：用当前 odom 位置、当前 odom yaw 与当前膨胀地图。
@@ -3871,8 +3879,8 @@ namespace scan_planner
   // 如果当前已有轨迹且在时间范围内，就用轨迹上的速度/加速度，让衔接更平滑。
   void SCANReplanFSM::setStartStateFromOdomOrCurrentTraj()
   {
-    // mode3：所有局部规划的起点位置/速度/加速度都直接取当前 odom。
-    //   不再用旧局部轨迹的速度/加速度覆盖，保证规划起点就是真机当前状态。
+    // mode3：所有局部规划的起点 x/y 与速度取当前 odom；z 由 getLocalTarget()
+    //   取参考高度。不再用旧局部轨迹的速度/加速度覆盖。
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
       setStartStateFromOdomActual();
@@ -4822,6 +4830,20 @@ namespace scan_planner
     auto world_path = [&](double t) {
       return toWorld(planner_manager_->global_data_.getPosition(t));
     };
+
+    // mode3 所有局部规划的起点统一定义为：
+    //   x/y = 当前真机 odom 的 x/y，z = 参考轨迹在机器人 XY 处的参考高度。
+    // 这样 LIO 的 z 漂移只影响观测，不再把本次规划的起点和整条局部轨迹带低；
+    // z 向速度/加速度也不作为 B 样条边界（地面底盘不执行 z 向速度）。
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+    {
+      start_pt_.head<2>() = odom_pos_.head<2>();
+      scan_planner::setStartHeightFromReferencePathXY(
+          world_path, duration, t_step, start_pt_);
+      start_vel_.z() = 0.0;
+      start_acc_.z() = 0.0;
+    }
+
     const auto projection = scan_planner::projectOntoPath(
         world_path, duration, t_step, start_pt_);
     const double t_proj = projection.t_proj;

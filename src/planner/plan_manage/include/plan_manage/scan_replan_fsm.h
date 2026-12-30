@@ -452,7 +452,8 @@ namespace scan_planner
     bool emitEmergencyStopIfPending();
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
-    // mode3 所有局部规划的统一起点状态：当前 odom 的位置/速度/加速度。
+    // mode3 所有局部规划的统一起点状态：x/y 与速度取当前 odom；
+    // z 随后在 getLocalTarget() 中取参考高度，z 向边界导数清零。
     void setStartStateFromOdomActual();
     // 起点 footprint 严格检查（当前 odom、当前 yaw、当前膨胀地图）。
     bool startFootprintValid() const;

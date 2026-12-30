@@ -12,6 +12,7 @@ using scan_planner::closeToGoal2D;
 using scan_planner::findFallbackTarget;
 using scan_planner::findForwardTarget;
 using scan_planner::projectOntoPath;
+using scan_planner::setStartHeightFromReferencePathXY;
 using scan_planner::targetFarEnough;
 
 PositionFn linePath(const Eigen::Vector3d &start = Eigen::Vector3d::Zero(),
@@ -39,6 +40,34 @@ TEST(LocalTargetUtils, ProjectsOntoNearestPathPoint)
                                           Eigen::Vector3d(0.0, 3.0, 0.0));
   EXPECT_NEAR(projection.t_proj, 3.0, 0.06);
   EXPECT_NEAR(projection.min_dist, 0.0, 0.06);
+}
+
+TEST(LocalTargetUtils, PlanarProjectionIgnoresZ)
+{
+  // 参考路径悬在 z=5m；机器人 z=0m。平面投影只看 XY，落到 y=3m；
+  // 3D 投影会保留 5m 的高度差，用于区分普通路径匹配与参考高度匹配。
+  const auto path = linePath(Eigen::Vector3d(0.0, 0.0, 5.0), Eigen::Vector3d::UnitY(), 1.0);
+  const Eigen::Vector3d start(0.0, 3.0, 0.0);
+
+  const auto planar = projectOntoPath(path, 10.0, 0.05, start, true);
+  EXPECT_NEAR(planar.t_proj, 3.0, 0.06);
+  EXPECT_NEAR(planar.min_dist, 0.0, 0.06);
+
+  const auto spatial = projectOntoPath(path, 10.0, 0.05, start, false);
+  EXPECT_NEAR(spatial.t_proj, 3.0, 0.06);
+  EXPECT_NEAR(spatial.min_dist, 5.0, 0.06);
+}
+
+TEST(LocalTargetUtils, StartHeightComesFromReferencePathXY)
+{
+  const auto path = linePath(Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::UnitY(), 1.0);
+  Eigen::Vector3d start(0.25, 3.0, -0.2);
+
+  ASSERT_TRUE(setStartHeightFromReferencePathXY(path, 10.0, 0.05, start));
+  // XY 是机器人真实位置，必须保留；z 取参考路径在 y≈3m 处的高度 1.0。
+  EXPECT_NEAR(start.x(), 0.25, 1e-12);
+  EXPECT_NEAR(start.y(), 3.0, 1e-12);
+  EXPECT_NEAR(start.z(), 1.0, 0.06);
 }
 
 TEST(LocalTargetUtils, ForwardTargetUsesArcLength)

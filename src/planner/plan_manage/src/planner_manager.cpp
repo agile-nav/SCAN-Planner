@@ -781,6 +781,13 @@ namespace scan_planner
           last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
           return false;
         }
+        // mode3 的 xy 必须始终从机器人实测起点出发；上面的高度辅助函数会把
+        //   首点替换成参考路径上的投影点，这里恢复真实起点（其 z 已在 getLocalTarget
+        //   中取为参考高度），避免 random 回退轨迹的起点跳离机器人。
+        if (reference_guide_mode_)
+        {
+          point_set.front() = start_pt;
+        }
         double zmin = 1e9, zmax = -1e9;
         for (const auto &pt : point_set) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }
         RCLCPP_INFO(node_->get_logger(),
