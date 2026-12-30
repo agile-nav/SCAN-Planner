@@ -103,8 +103,8 @@ inline bool targetFarEnough(const Eigen::Vector3d &point, double t, double durat
 }
 
 // 规划器提前判断是否已到局部目标：只看 XY 平面距离，忽略 z 偏置。
-// 阈值 0.15m；z 方向的定位误差不应影响平面上的 close_to_goal 判定。
-inline constexpr double kCloseToGoalDistXY = 0.15;
+// 阈值 0.10m；z 方向的定位误差不应影响平面上的 close_to_goal 判定。
+inline constexpr double kCloseToGoalDistXY = 0.1;
 
 inline bool closeToGoal2D(const Eigen::Vector3d &start,
                           const Eigen::Vector3d &target,

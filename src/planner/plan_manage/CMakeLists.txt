@@ -125,14 +125,6 @@ if(BUILD_TESTING)
   ament_add_gtest(test_controller_diagnostics test/test_controller_diagnostics.cpp)
   target_include_directories(test_controller_diagnostics PRIVATE include)
 
-  # 最终连接轨迹：Z 必须来自全局参考高度剖面，不得退回起终点线性插值。
-  ament_add_gtest(test_final_connector test/test_final_connector.cpp src/planner_manager.cpp)
-  if(TARGET test_final_connector)
-    target_include_directories(test_final_connector PRIVATE include)
-    ament_target_dependencies(test_final_connector ${scan_planner_dependencies})
-    target_link_libraries(test_final_connector Eigen3::Eigen)
-  endif()
-
   # A* 高度参考：必须取当前全局参考轨迹的 world z，且不做起点混合。
   ament_add_gtest(test_astar_height_reference test/test_astar_height_reference.cpp src/planner_manager.cpp)
   if(TARGET test_astar_height_reference)

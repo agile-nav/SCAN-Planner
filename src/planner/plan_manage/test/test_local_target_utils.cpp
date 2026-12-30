@@ -77,17 +77,17 @@ TEST(LocalTargetUtils, FallbackRejectsTooClosePointExceptGoal)
                               start, 0.4));
 }
 
-TEST(LocalTargetUtils, CloseToGoalUsesPlanarDistanceAndPoint15Threshold)
+TEST(LocalTargetUtils, CloseToGoalUsesPlanarDistanceAndPoint1Threshold)
 {
   const Eigen::Vector3d start(1.0, 1.0, 0.5);
-  // XY 距离 0.1m，即使 z 相差很大，也属于 close_to_goal（2D 判定）
-  EXPECT_TRUE(closeToGoal2D(start, Eigen::Vector3d(1.1, 1.0, 10.0)));
-  // XY 距离约 0.141m < 0.15m
-  EXPECT_TRUE(closeToGoal2D(start, Eigen::Vector3d(1.1, 1.1, 0.5)));
-  // XY 距离约 0.156m > 0.15m
+  // XY 距离 0.09m，即使 z 相差很大，也属于 close_to_goal（2D 判定）
+  EXPECT_TRUE(closeToGoal2D(start, Eigen::Vector3d(1.09, 1.0, 10.0)));
+  // XY 距离约 0.071m < 0.1m
+  EXPECT_TRUE(closeToGoal2D(start, Eigen::Vector3d(1.05, 1.05, 0.5)));
+  // XY 距离约 0.141m > 0.1m
+  EXPECT_FALSE(closeToGoal2D(start, Eigen::Vector3d(1.1, 1.1, 0.5)));
+  // XY 距离约 0.156m > 0.1m
   EXPECT_FALSE(closeToGoal2D(start, Eigen::Vector3d(1.12, 1.1, 0.5)));
-  // XY 距离 0.16m > 0.15m
-  EXPECT_FALSE(closeToGoal2D(start, Eigen::Vector3d(1.16, 1.0, 0.5)));
 }
 
 TEST(LocalTargetUtils, FallbackSearchesForwardThenBackward)
