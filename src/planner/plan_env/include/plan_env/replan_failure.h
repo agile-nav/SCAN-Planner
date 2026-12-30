@@ -32,7 +32,6 @@ enum class ReplanFailure
   STUCK_GIVEUP,                   // 历史状态值；最终到达等待超时路径已删除，不再产生
   EMERGENCY_EXIT,                 // 急停后无法自动恢复，退出并放弃任务
   MEMORY_ERROR,                   // 重规划期间内存分配失败（std::bad_alloc）
-  Z_REPAIR_STUCK,                 // 最终 z 修复：候选搜索无任何改善（启发式放弃）
   FALLBACK_STOP,                  // FSM 侧检测到剩余弧长不足安全停车距离 → 急停
   UNKNOWN
 };
@@ -95,8 +94,6 @@ inline const char *replanFailureToString(ReplanFailure f)
     return "emergency_exit";
   case ReplanFailure::MEMORY_ERROR:
     return "memory_error";
-  case ReplanFailure::Z_REPAIR_STUCK:
-    return "z_repair_stuck";
   case ReplanFailure::FALLBACK_STOP:
     return "fallback_stop";
   case ReplanFailure::UNKNOWN:

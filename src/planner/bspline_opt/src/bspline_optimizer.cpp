@@ -59,16 +59,12 @@ namespace scan_planner
     if (!node->has_parameter("optimization.astar_nearest_direction_enable"))
       node->declare_parameter<bool>("optimization.astar_nearest_direction_enable", true);
     astar_nearest_direction_enable_ = node->get_parameter("optimization.astar_nearest_direction_enable").as_bool();
-    // 【z 冻结】显式关闭优化器对 z 的兜底改写（默认 false，可用参数恢复）
-    if (!node->has_parameter("optimization.z_lift_enable"))
-      node->declare_parameter<bool>("optimization.z_lift_enable", false);
-    z_lift_enable_ = node->get_parameter("optimization.z_lift_enable").as_bool();
     if (!node->has_parameter("optimization.first_cp_escape_z_enable"))
       node->declare_parameter<bool>("optimization.first_cp_escape_z_enable", false);
     first_cp_escape_z_enable_ =
         node->get_parameter("optimization.first_cp_escape_z_enable").as_bool();
-    RCLCPP_INFO(logger_, "[opt] z_fallback config: z_lift=%d first_cp_escape_z=%d",
-                static_cast<int>(z_lift_enable_), static_cast<int>(first_cp_escape_z_enable_));
+    RCLCPP_INFO(logger_, "[opt] first_cp_escape_z=%d",
+                static_cast<int>(first_cp_escape_z_enable_));
   }
 
 // 运行时速度/加速度限制：由地形速度调节器通过 SCANPlannerManager 注入。
@@ -1487,56 +1483,6 @@ namespace scan_planner
     bool flag_force_return, flag_occ, success;
     // 避障权重（重启时会翻倍，所以单独用一个变量）
     new_lambda2_ = lambda2_;
-    // 碰撞控制点 z 直接抬升：只改 z，找到同 XY 上方第一个满足净空的自由点。
-    auto liftCollidingControlPoints = [&]() {
-      // 【z 冻结】关闭后不再沿 +/-z 直接搬控制点，z 只由初始路径决定。
-      if (!z_lift_enable_)
-        return 0;
-      int lifted = 0;
-      for (int j = 1; j < static_cast<int>(cps_.points.cols()); ++j)
-      {
-        const double yaw = estimateControlPointYaw(cps_.points, j);
-        if (grid_map_->getInflateOccupancy(cps_.points.col(j), yaw) == 0)
-          continue;
-        const double old_z = cps_.points(2, j);
-        const double trend = (j + 1 < static_cast<int>(cps_.points.cols()))
-                                 ? cps_.points(2, j + 1) - cps_.points(2, j - 1)
-                                 : 0.0;
-        auto findVertTarget = [&](double dir, double &target) -> bool {
-          int first_free = -1;
-          for (int k = 1; k <= 40; ++k)
-          {
-            const Eigen::Vector3d cand = cps_.points.col(j) + Eigen::Vector3d(0, 0, dir * k * grid_map_->getResolution());
-            if (grid_map_->getInflateOccupancy(cand, yaw) == 0)
-            {
-              if (first_free < 0) first_free = k;
-              if ((k - (first_free - 1)) * grid_map_->getResolution() + 1e-9 < cps_.clearance + 0.10)
-                continue;
-              target = cand.z() + dir * 0.05;
-              return true;
-            }
-          }
-          return false;
-        };
-        double up_z = old_z, down_z = old_z;
-        const bool up_ok = findVertTarget(1.0, up_z);
-        const bool down_ok = findVertTarget(-1.0, down_z);
-        double target_z = old_z;
-        const char *dir_name = "none";
-        if (trend > 0.02 && up_ok) { target_z = up_z; dir_name = "up"; }
-        else if (trend < -0.02 && down_ok) { target_z = down_z; dir_name = "down"; }
-        else if (up_ok && (!down_ok || std::abs(up_z - old_z) <= std::abs(down_z - old_z))) { target_z = up_z; dir_name = "up"; }
-        else if (down_ok) { target_z = down_z; dir_name = "down"; }
-        if (std::abs(target_z - old_z) > 1e-3 && std::abs(target_z - old_z) < 0.45)
-        {
-          cps_.points(2, j) = target_z;
-          ++lifted;
-          RCLCPP_WARN(logger_, "[opt] event=cp_z_lift rid=%llu cp=%d dir=%s from_z=%.2f to_z=%.2f trend=%.2f",
-                      static_cast<unsigned long long>(diag_rid_), j, dir_name, old_z, target_z, trend);
-        }
-      }
-      return lifted;
-    };
     // 最多重启 3 次
     constexpr int MAX_RESART_NUMS_SET = 3;
     // 外层循环：优化 → 检查 → 必要时重启
@@ -1656,7 +1602,6 @@ namespace scan_planner
         {
           // 还撞 → 重启：重新计算脱困方向，并把避障权重翻倍
           restart_nums++;
-          liftCollidingControlPoints();
           initControlPoints(cps_.points, false);
           // 避障权重翻倍（逼优化器更重视避障）
           new_lambda2_ *= 2;

@@ -205,15 +205,8 @@ namespace scan_planner
     // 在“重新分配时间”之后再做一次小优化，让轨迹更平滑、更贴合原轨迹
     bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points);
 
-    // 【A1】最终轨迹的 z 安全校验与局部修复（只改 z，不改 xy）。
-    //   控制点每次迭代都从 pos.getControlPoint() 重新取，保证“检查的曲线 / 修改的把手”
-    //   永远是同一条；不依赖外层 ctrl_pts（refine 之后它与 pos 可能不是同一套）。
-    //   返回 NONE = 修复成功/无需修复；Z_REPAIR_STUCK = 候选搜索无任何改善；
-    //   REFINE_UNSAFE = 输入不可用（无地图 / 控制点太少）。
-    ReplanFailure validateAndRepairFinalZ(UniformBspline &pos, double ts);
-    // 【单测】允许 gtest 直接驱动 validateAndRepairFinalZ（不参与运行时逻辑）。
+    // 【单测】允许 gtest 访问规划器内部状态，构造/驱动单测。
     friend class SCANPlannerManagerTestAccess;
-
     // !SECTION stable
 
     // SECTION developing
