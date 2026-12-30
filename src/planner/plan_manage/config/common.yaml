@@ -279,6 +279,19 @@ scan_planner_node:
     # order：B 样条的阶数。3 表示三次 B 样条（常用值，一般不用改）
     optimization.astar_bisection_enable: true
     optimization.astar_nearest_direction_enable: true
+    # ---- random 初始路径的侧向安全选边 ----
+    # random 候选仍在起点->目标连线中点处沿水平方向随机偏一段距离；但生成
+    # 随机中点前会先沿两侧量到膨胀障碍的可用宽度（机器人半径已在膨胀层中）：
+    #   1) 两侧都放得下 max_offset + margin：保持原来的左右对称随机；
+    #   2) 只有一侧放得下：强制选择该侧，随机幅度仍随机；
+    #   3) 两侧都放不下：选较宽侧，并把随机幅度压缩到该侧余量以内。
+    # 这样当前右侧停满车辆、左侧有空间的通道里，随机中点不会偏向车辆侧。
+    # enable=false 时完全保持旧行为，可用于回退/A-B。
+    optimization.random_side_select_enable: true
+    # 随机偏移后，随机中点所在侧距膨胀障碍外边界还至少保留的侧向净空(米)。
+    # 注意：不是机器人半径；机器人半径已经包含在地图膨胀层里。当前场景右侧
+    # 膨胀后约只剩 0.15 m，因此默认 0.30 m 会把右侧判为不可用、强制走左侧。
+    optimization.random_side_margin: 0.3
     # 【快速验证】local_planner 式反应模式：碰撞回调内当场尝试规划。
     fsm.reactive_mode: true
     # 目标被占策略恢复原始仓库语义：

@@ -30,6 +30,7 @@
 #include <plan_manage/goal_degrade_utils.h>
 #include <plan_manage/guide_sampling_utils.h>
 #include <plan_manage/local_target_utils.h>
+#include <plan_manage/random_side_utils.h>
 #include <plan_manage/reference_path_utils.h>
 #include <plan_manage/trajectory_reuse_utils.h>
 #include <path_searching/reference_height.h>
@@ -82,6 +83,17 @@ namespace scan_planner
     };
     pp_.guide_start_blend_enable_ = get_bool("manager.guide_start_blend_enable", false);
     pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
+    // random 初始路径的侧向安全选边：默认开启；margin 是膨胀障碍外的额外净空。
+    pp_.random_side_select_enable_ =
+        get_bool("optimization.random_side_select_enable", true);
+    pp_.random_side_margin_ = get_double("optimization.random_side_margin", 0.2);
+    if (!std::isfinite(pp_.random_side_margin_) || pp_.random_side_margin_ < 0.0)
+      throw std::runtime_error(
+          "optimization.random_side_margin must be non-negative and finite");
+    RCLCPP_INFO(node->get_logger(),
+                "[rebo] event=random_side_config enabled=%d margin=%.2fm",
+                static_cast<int>(pp_.random_side_select_enable_),
+                pp_.random_side_margin_);
     // 全局参考路径点数预算：防止 mode3 稠密长路径在 minSnapTraj 里阻塞分钟级。
     //   0 = 关闭（保持旧行为）；>=20 生效。具体算法见 reference_path_utils.h。
     pp_.global_path_max_points_ = get_int("fsm.global_path_max_points", 80);
@@ -719,8 +731,63 @@ namespace scan_planner
             horizon_dir = Eigen::Vector3d::UnitX();
           horizon_dir.normalize();
           const double scale = -0.978 / (continuous_failures_count_ + 0.989) + 0.989;
-          Eigen::Vector3d random_inserted_pt = (projected_start + local_target_pt) / 2 +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (projected_start - local_target_pt).norm() * horizon_dir * 0.8 * scale;
+          // 原始随机系数 u ∈ [-0.5, 0.5]。无论是否启用侧向安全选边，
+          // 都只抽取一次，保证随机序列的消耗不变。
+          const double u_raw = ((double)rand()) / RAND_MAX - 0.5;
+          double u = u_raw;
+          // 内部约定的偏移量：u=1 时的横向偏移（与原公式一致）。
+          const double base_offset_per_u = 0.8 * dist * scale;
+          const Eigen::Vector3d midpoint = (projected_start + local_target_pt) / 2;
+
+          if (pp_.random_side_select_enable_ && grid_map_)
+          {
+            // 基准中点本身要可用；否则左右宽度的语义不成立，保持旧行为。
+            Eigen::Vector3d mid_occ = midpoint;
+            mid_occ.z() = referenceHeightAtXY(current_height_reference_, mid_occ.head<2>());
+            double path_yaw = 0.0;
+            const Eigen::Vector2d travel = (local_target_pt - projected_start).head<2>();
+            if (travel.norm() > 1e-6)
+              path_yaw = std::atan2(travel.y(), travel.x());
+
+            if (grid_map_->getInflateOccupancy(mid_occ, path_yaw) == 0)
+            {
+              const double max_offset = 0.5 * base_offset_per_u;
+              const double margin = pp_.random_side_margin_;
+              const double required = max_offset + margin;
+              auto safe = [&](const Eigen::Vector3d &pt) {
+                Eigen::Vector3d p = pt;
+                p.z() = referenceHeightAtXY(current_height_reference_, p.head<2>());
+                return grid_map_->getInflateOccupancy(p, path_yaw) == 0;
+              };
+              const double step = grid_map_->getResolution();
+              const double width_plus = measureLateralFreeWidth(
+                  mid_occ, horizon_dir, required, step, safe);
+              const double width_minus = measureLateralFreeWidth(
+                  mid_occ, -horizon_dir, required, step, safe);
+              const RandomSideDecision decision = decideRandomSide(
+                  width_plus, width_minus, required, margin, base_offset_per_u);
+              u = applyRandomSideChoice(u_raw, decision);
+              RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                                   "[rebo] event=random_side rid=%llu required=%.2f "
+                                   "width_plus=%.2f width_minus=%.2f choice=%s "
+                                   "max_abs_u=%.3f clamped=%d",
+                                   static_cast<unsigned long long>(diag_rid_), required,
+                                   width_plus, width_minus,
+                                   randomSideChoiceName(decision.choice),
+                                   decision.max_abs_u,
+                                   static_cast<int>(decision.clamped));
+            }
+            else
+            {
+              RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                                   "[rebo] event=random_side_skipped rid=%llu "
+                                   "reason=center_occupied",
+                                   static_cast<unsigned long long>(diag_rid_));
+            }
+          }
+
+          Eigen::Vector3d random_inserted_pt =
+              midpoint + u * base_offset_per_u * horizon_dir;
           // 中点先按当前参考高度放 z；采样后会把整个随机点集的 z 再统一设成参考高度。
           random_inserted_pt.z() = referenceHeightAtXY(current_height_reference_, random_inserted_pt.head<2>());
           // 用 [起点, 随机中点, 目标] 三个点做 min-snap 多项式
