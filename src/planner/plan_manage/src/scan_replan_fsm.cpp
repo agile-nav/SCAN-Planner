@@ -1434,12 +1434,22 @@ namespace scan_planner
       RCLCPP_INFO(node_->get_logger(), "Set RViz goal height from initial body_pose z: %.3f", rviz_goal_height_);
     }
 
-    // 更新当前速度
-    odom_vel_(0) = msg->twist.twist.linear.x;
-    odom_vel_(1) = msg->twist.twist.linear.y;
-    odom_vel_(2) = msg->twist.twist.linear.z;
+    // odom twist 按 nav_msgs/Odometry 约定位于 child_frame_id（真机 /lio/robo/odom 为 base）。
+    // 规划器使用 world 系速度：先更新同一帧姿态，再把 twist 从机体系旋转到世界系。
+    const Eigen::Quaterniond odom_quat(
+        msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
+        msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    if (odom_quat.norm() > 1e-9)
+      odom_orient_ = odom_quat.normalized();
+    else
+      odom_orient_.setIdentity();
 
-    // 由 odom 线速度差分估计加速度，并做一阶低通，供 mode3 规划起点使用。
+    const Eigen::Vector3d linear_body(msg->twist.twist.linear.x,
+                                      msg->twist.twist.linear.y,
+                                      msg->twist.twist.linear.z);
+    odom_vel_ = odom_orient_ * linear_body;
+
+    // 由世界系 odom 线速度差分估计加速度，并做一阶低通，供 mode3 规划起点使用。
     //   时间间隔异常（重复时间戳、回调停顿、时钟跳变）时清零，避免尖峰。
     const rclcpp::Time odom_now = node_->now();
     if (have_last_odom_for_acc_)
@@ -1465,12 +1475,6 @@ namespace scan_planner
     last_odom_vel_for_acc_ = odom_vel_;
     last_odom_acc_time_ = odom_now;
     have_last_odom_for_acc_ = true;
-
-    // 更新当前姿态（四元数）
-    odom_orient_.w() = msg->pose.pose.orientation.w;
-    odom_orient_.x() = msg->pose.pose.orientation.x;
-    odom_orient_.y() = msg->pose.pose.orientation.y;
-    odom_orient_.z() = msg->pose.pose.orientation.z;
 
     // 标记“已收到里程计”——这是状态机从 INIT 走出来的前提条件
     have_odom_ = true;
