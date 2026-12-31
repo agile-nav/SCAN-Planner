@@ -116,6 +116,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_guide_sampling_utils test/test_guide_sampling_utils.cpp)
   target_include_directories(test_guide_sampling_utils PRIVATE include)
 
+  # mode3 guide 前方 M 选取与参考点混合：纯几何函数
+  ament_add_gtest(test_forward_rejoin_utils test/test_forward_rejoin_utils.cpp)
+  target_include_directories(test_forward_rejoin_utils PRIVATE include)
+  target_link_libraries(test_forward_rejoin_utils Eigen3::Eigen)
+
   # 局部目标纯函数：前视夹紧、路径投影、前视点被占/兜底点选择
   ament_add_gtest(test_local_target_utils test/test_local_target_utils.cpp)
   target_include_directories(test_local_target_utils PRIVATE include)

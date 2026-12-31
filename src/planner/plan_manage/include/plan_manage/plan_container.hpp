@@ -245,6 +245,13 @@ namespace scan_planner
     double guide_max_step_{0.50};
     // guide 起点 0.5 m 偏移混合开关；false = 直接取全局路径投影点作为起点。
     bool guide_start_blend_enable_{false};
+    // mode3 guide 的前方 M 参考点混合参数：
+    //   M 至少在投影前方 min_lookahead 处选取；
+    //   max_angle 用于按横向偏差放大前视距离；
+    //   weight_power 为参考点向实际起点偏移的衰减指数。
+    double forward_rejoin_min_lookahead_{0.1};
+    double forward_rejoin_max_angle_rad_{30.0 * 3.14159265358979323846 / 180.0};
+    double forward_rejoin_weight_power_{2.0};
     // mode3 局部初始路径策略
     bool reuse_previous_traj_{true};
     // random 初始路径的侧向安全选边：

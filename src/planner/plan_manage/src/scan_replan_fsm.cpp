@@ -268,7 +268,7 @@ namespace scan_planner
     // 规划总管：真正算轨迹的对象（内部会建地图、建优化器）
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
-    // mode3 的 guide 采用 odom→A* 连接→最小连接代价 merge→全局参考尾巴。
+    // mode3 的 guide 采用实际 odom 起点、投影前方 M 和参考段混合生成整条初始轨迹。
     // 这是规划模式属性，不是某个 FSM 状态内的临时上下文。
     planner_manager_->setReferenceGuideMode(navi_mode_ == NAVI_MODE::REFERENCE_PATH);
 
