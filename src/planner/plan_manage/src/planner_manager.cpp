@@ -27,6 +27,7 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+#include <plan_manage/forward_rejoin_utils.h>
 #include <plan_manage/goal_degrade_utils.h>
 #include <plan_manage/guide_sampling_utils.h>
 #include <plan_manage/local_target_utils.h>
@@ -82,6 +83,24 @@ namespace scan_planner
       return node->get_parameter(name).as_bool();
     };
     pp_.guide_start_blend_enable_ = get_bool("manager.guide_start_blend_enable", false);
+    // mode3 guide 的投影前方 M 参考点混合参数。无功能开关：新版直接生效。
+    pp_.forward_rejoin_min_lookahead_ =
+        get_double("manager.forward_rejoin_min_lookahead", 0.1);
+    if (!std::isfinite(pp_.forward_rejoin_min_lookahead_) ||
+        pp_.forward_rejoin_min_lookahead_ <= 0.0)
+      pp_.forward_rejoin_min_lookahead_ = 0.1;
+    const double forward_rejoin_angle_deg =
+        get_double("manager.forward_rejoin_max_angle_deg", 30.0);
+    const double forward_rejoin_angle_deg_clamped =
+        std::clamp(std::isfinite(forward_rejoin_angle_deg) ? forward_rejoin_angle_deg : 30.0,
+                   1.0, 89.0);
+    pp_.forward_rejoin_max_angle_rad_ =
+        forward_rejoin_angle_deg_clamped * 3.14159265358979323846 / 180.0;
+    pp_.forward_rejoin_weight_power_ =
+        get_double("manager.forward_rejoin_weight_power", 2.0);
+    if (!std::isfinite(pp_.forward_rejoin_weight_power_) ||
+        pp_.forward_rejoin_weight_power_ <= 0.0)
+      pp_.forward_rejoin_weight_power_ = 2.0;
     pp_.reuse_previous_traj_ = get_bool("fsm.reuse_previous_traj", true);
     // random 初始路径的侧向安全选边：默认开启；margin 是膨胀障碍外的额外净空。
     pp_.random_side_select_enable_ =
@@ -437,84 +456,196 @@ namespace scan_planner
     return points.size() >= 7;
   }
 
-  // mode3：从当前 odom 起点经固定起点的 A* 连接，接到全局参考上连接代价
-  // 最小的 merge；然后沿全局参考走到当前局部目标。
-  //   - merge 只在参考采样点上选择，local target 不作为 merge（否则退化为直接 A*）；
-  //   - 参考尾巴不做碰撞预过滤，交给既有优化/碰撞检查；
-  //   - A* 起点固定，不自动脱困；起点 footprint 已由 FSM 严格检查。
-  bool SCANPlannerManager::sampleGuideFromOdom(const Eigen::Vector3d &start, double ts,
-                                                std::vector<Eigen::Vector3d> &points)
+  bool SCANPlannerManager::projectStartToReferenceXY(
+      const Eigen::Vector3d &start, double &t_start,
+      Eigen::Vector3d &projection)
+  {
+    const double duration = global_data_.global_duration_;
+    if (!(duration > 1e-3) || !start.allFinite())
+      return false;
+
+    auto to_world = [&](const Eigen::Vector3d &reference_point) {
+      return reference_to_world_ * reference_point;
+    };
+    constexpr double project_step = 0.05;
+    double min_dist = std::numeric_limits<double>::infinity();
+    t_start = 0.0;
+    bool found = false;
+    for (double gt = 0.0; gt <= duration; gt += project_step)
+    {
+      const Eigen::Vector3d point = to_world(global_data_.global_traj_.evaluate(gt));
+      if (!point.allFinite())
+        continue;
+      // mode3 的投影按 XY 匹配，z 由参考高度另算；实际起点偏离参考时
+      // z 不应改变投影位置。
+      const double dist = (point.head<2>() - start.head<2>()).norm();
+      if (dist < min_dist)
+      {
+        min_dist = dist;
+        t_start = gt;
+        found = true;
+      }
+    }
+    if (!found)
+      return false;
+    projection = to_world(global_data_.global_traj_.evaluate(t_start));
+    return projection.allFinite();
+  }
+
+  bool SCANPlannerManager::sampleReferenceGuideBetween(
+      double t_start, double t_target,
+      std::vector<Eigen::Vector3d> &points)
   {
     points.clear();
-    if (!reference_guide_mode_ || !grid_map_ || !bspline_optimizer_rebound_ ||
-        !bspline_optimizer_rebound_->a_star_)
+    const double duration = global_data_.global_duration_;
+    if (!(duration > 1e-3) || !(t_target > t_start + 1e-3))
       return false;
-
-    std::vector<Eigen::Vector3d> guide_points;
-    if (!sampleGlobalGuidePath(start, ts, guide_points, false))
-      return false;
-    if (guide_points.size() < 2)
-      return false;
-
-    // 最后一个点是当前局部目标，不能当 merge；否则 guide 就不再是
-    // “沿全局参考走一段再离开”，而退化为直接 A* 到局部目标。
-    std::vector<Eigen::Vector3d> merge_candidates(guide_points.begin(), guide_points.end() - 1);
-
-    auto &a_star = bspline_optimizer_rebound_->a_star_;
-    a_star->setDiagContext(diag_rid_, 90, diag_verbose_);
-    const ASTAR_RET ret = a_star->AstarSearchToGoalSet(
-        grid_map_->getResolution(), start, merge_candidates);
-    if (ret != ASTAR_RET::SUCCESS)
-    {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "[guide_connector] event=astar_failed rid=%llu goals=%zu",
-                           static_cast<unsigned long long>(diag_rid_), merge_candidates.size());
-      return false;
-    }
-    const int merge_idx = a_star->getLastGoalIndex();
-    if (merge_idx < 0 || merge_idx >= static_cast<int>(merge_candidates.size()))
-      return false;
-    const std::vector<Eigen::Vector3d> connector = a_star->getPath();
-    if (connector.empty())
-      return false;
-
-    auto append_unique = [&](const Eigen::Vector3d &pt) {
-      if (!pt.allFinite())
-        return;
-      if (!points.empty() && (points.back() - pt).norm() < 1e-3)
-        return;
-      points.push_back(pt);
+    auto to_world = [&](const Eigen::Vector3d &reference_point) {
+      return reference_to_world_ * reference_point;
     };
 
-    append_unique(start);
-    // 连接段保留精确起点与精确 merge 点；中间取 A* 路径点。
-    //   A* 的首点就是起点所在格心、末点是 merge 所在格心，均不用来替代实际点。
-    for (size_t i = 1; i + 1 < connector.size(); ++i)
-      append_unique(connector[i]);
-    append_unique(merge_candidates[merge_idx]);
+    constexpr double project_step = 0.05;
+    const double min_step = pp_.guide_min_step_;
+    const double max_step = pp_.guide_max_step_;
+    const double base_step =
+        std::clamp(std::max(min_step, pp_.ctrl_pt_dist), min_step, max_step);
 
-    // 全局参考尾巴：从选中的 merge 之后继续到当前局部目标。
-    for (size_t i = static_cast<size_t>(merge_idx) + 1; i < guide_points.size(); ++i)
-      append_unique(guide_points[i]);
+    // 与旧 guide 一样按 XY 弧长空间采样，不按时间步长。这里只采纯参考点，
+    // 不做任何起点混合；起点混合由 sampleForwardBlendedGuide 在选定 M 后完成。
+    auto collect_with_step = [&](double step, std::vector<Eigen::Vector3d> &out) {
+      out.clear();
+      const Eigen::Vector3d first =
+          to_world(global_data_.global_traj_.evaluate(t_start));
+      out.push_back(first);
+      double accumulated = 0.0;
+      Eigen::Vector3d prev_pt = first;
+      for (double gt = t_start + project_step; gt < t_target; gt += project_step)
+      {
+        const Eigen::Vector3d cur_pt =
+            to_world(global_data_.global_traj_.evaluate(gt));
+        if (!cur_pt.allFinite())
+          continue;
+        accumulated += (cur_pt - prev_pt).head<2>().norm();
+        prev_pt = cur_pt;
+        if (accumulated >= step)
+        {
+          out.push_back(cur_pt);
+          accumulated = 0.0;
+        }
+      }
+      const Eigen::Vector3d last =
+          to_world(global_data_.global_traj_.evaluate(t_target));
+      if (!last.allFinite())
+        return false;
+      if (!out.empty() && (out.back() - last).norm() < 1e-6)
+        out.back() = last;
+      else
+        out.push_back(last);
+      return true;
+    };
 
-    // 三次 B 样条参数化至少需要 4 个初始点；这里只检查数学下限，
-    // 不再额外施加与 merge 选择无关的距离/点数门槛。
-    if (points.size() < 4)
+    if (!collect_with_step(base_step, points))
+      return false;
+    const double adjusted_step = guideAdjustedSpatialStep(
+        base_step, static_cast<int>(points.size()), pp_.guide_min_points_,
+        pp_.guide_max_points_, min_step, max_step);
+    if (std::abs(adjusted_step - base_step) > 1e-6)
     {
+      if (!collect_with_step(adjusted_step, points))
+        return false;
+    }
+    return points.size() >= 2;
+  }
+
+  // mode3：实际 odom 起点 → 参考投影；在投影前方取 M；把 [P, M] 的
+  // 参考点按权重向实际起点偏移，M 之后接原参考到尾点。
+  //   - 这里不做 A* merge 目标选择，M 只是初始点集中的普通点；
+  //   - 碰撞检查、Rebound A* 和 B 样条优化在整条点集上统一进行；
+  //   - M 只由参考点选的“选点”规则确定，后续不施加特殊约束。
+  bool SCANPlannerManager::sampleForwardBlendedGuide(
+      const Eigen::Vector3d &start, double ts,
+      std::vector<Eigen::Vector3d> &points)
+  {
+    points.clear();
+    if (!reference_guide_mode_)
+      return false;
+
+    double t_start = 0.0;
+    Eigen::Vector3d projection;
+    if (!projectStartToReferenceXY(start, t_start, projection))
+    {
+      last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "[guide_connector] event=too_few_points rid=%llu points=%zu merge=%d",
-                           static_cast<unsigned long long>(diag_rid_), points.size(), merge_idx);
+                           "[guide_blend] event=projection_failed rid=%llu start=(%.2f,%.2f,%.2f)",
+                           static_cast<unsigned long long>(diag_rid_),
+                           start(0), start(1), start(2));
       return false;
     }
 
+    const double t_target =
+        std::clamp(global_data_.last_progress_time_, 0.0, global_data_.global_duration_);
+    if (t_target <= t_start + ts)
+    {
+      last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_blend] event=too_short_local_reference rid=%llu "
+                           "t_start=%.3f t_target=%.3f ts=%.3f",
+                           static_cast<unsigned long long>(diag_rid_),
+                           t_start, t_target, ts);
+      return false;
+    }
+
+    std::vector<Eigen::Vector3d> reference_points;
+    if (!sampleReferenceGuideBetween(t_start, t_target, reference_points))
+    {
+      last_failure_ = ReplanFailure::GLOBAL_TRAJ_FAILED;
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_blend] event=reference_sampling_failed rid=%llu",
+                           static_cast<unsigned long long>(diag_rid_));
+      return false;
+    }
+
+    ForwardRejoinSelection selection;
+    if (!selectForwardRejoin(reference_points, start,
+                             pp_.forward_rejoin_min_lookahead_,
+                             pp_.forward_rejoin_max_angle_rad_, selection))
+    {
+      last_failure_ = ReplanFailure::FORWARD_REJOIN_UNAVAILABLE;
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_blend] event=no_forward_rejoin_point rid=%llu "
+                           "base_pts=%zu lateral=%.3f required=%.3f",
+                           static_cast<unsigned long long>(diag_rid_),
+                           reference_points.size(), selection.lateral_distance,
+                           selection.required_lookahead);
+      return false;
+    }
+
+    std::vector<Eigen::Vector3d> blended;
+    if (!blendForwardRejoin(reference_points, start, selection,
+                            pp_.forward_rejoin_weight_power_, blended) ||
+        blended.size() < 4)
+    {
+      last_failure_ = ReplanFailure::FORWARD_REJOIN_UNAVAILABLE;
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                           "[guide_blend] event=blend_failed rid=%llu merge_idx=%d points=%zu",
+                           static_cast<unsigned long long>(diag_rid_),
+                           selection.merge_index, blended.size());
+      return false;
+    }
+
+    const Eigen::Vector3d &merge_point =
+        reference_points[static_cast<std::size_t>(selection.merge_index)];
+    points = std::move(blended);
     RCLCPP_INFO(node_->get_logger(),
-                "[guide_connector] event=merge_selected rid=%llu merge_idx=%d goals=%zu "
-                "cost=%.3f points=%zu start=(%.2f,%.2f,%.2f) merge=(%.2f,%.2f,%.2f)",
-                static_cast<unsigned long long>(diag_rid_), merge_idx, merge_candidates.size(),
-                a_star->getLastSearchCost(), points.size(),
+                "[guide_blend] event=selected rid=%llu merge_idx=%d base_pts=%zu points=%zu "
+                "lateral=%.3f required=%.3f merge_arc=%.3f "
+                "start=(%.2f,%.2f,%.2f) merge=(%.2f,%.2f,%.2f)",
+                static_cast<unsigned long long>(diag_rid_),
+                selection.merge_index, reference_points.size(), points.size(),
+                selection.lateral_distance, selection.required_lookahead,
+                selection.merge_arc_length,
                 start(0), start(1), start(2),
-                merge_candidates[merge_idx](0), merge_candidates[merge_idx](1),
-                merge_candidates[merge_idx](2));
+                merge_point(0), merge_point(1), merge_point(2));
     return true;
   }
 
@@ -658,16 +789,16 @@ namespace scan_planner
         if (request_guide)
         {
           guide_sampled = reference_guide_mode_
-                              ? sampleGuideFromOdom(start_pt, ts, guide_points)
+                              ? sampleForwardBlendedGuide(start_pt, ts, guide_points)
                               : sampleGlobalGuidePath(start_pt, ts, guide_points,
                                                       anchor_initial_path_to_start);
         }
         if (guide_sampled)
         {
-          // mode3 guide 由 odom→A* 连接、最小代价 merge、参考尾巴组成；
-          // 其它模式保留从参考投影点采样的旧入口。
+          // mode3 guide 由实际 odom 起点、投影前方 M 和前方参考段混合组成；
+          // 没有单独的 A* merge 连接段；整条点集统一进入后续 B 样条优化。
           RCLCPP_INFO(node_->get_logger(), "[rebo] event=initial_source mode=%s rid=%llu",
-                      reference_guide_mode_ ? "global_guide_merge" : "global_guide",
+                      reference_guide_mode_ ? "global_guide_blend" : "global_guide",
                       static_cast<unsigned long long>(diag_rid_));
           double zmin = 1e9, zmax = -1e9;
           for (const auto &pt : guide_points) { zmin = std::min(zmin, pt.z()); zmax = std::max(zmax, pt.z()); }

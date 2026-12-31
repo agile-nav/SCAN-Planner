@@ -33,6 +33,7 @@ enum class ReplanFailure
   EMERGENCY_EXIT,                 // 急停后无法自动恢复，退出并放弃任务
   MEMORY_ERROR,                   // 重规划期间内存分配失败（std::bad_alloc）
   FALLBACK_STOP,                  // FSM 侧检测到剩余弧长不足安全停车距离 → 急停
+  FORWARD_REJOIN_UNAVAILABLE,     // mode3 guide 找不到投影前方的 M/有效混合段
   UNKNOWN
 };
 
@@ -96,6 +97,8 @@ inline const char *replanFailureToString(ReplanFailure f)
     return "memory_error";
   case ReplanFailure::FALLBACK_STOP:
     return "fallback_stop";
+  case ReplanFailure::FORWARD_REJOIN_UNAVAILABLE:
+    return "forward_rejoin_unavailable";
   case ReplanFailure::UNKNOWN:
     return "unknown";
   }

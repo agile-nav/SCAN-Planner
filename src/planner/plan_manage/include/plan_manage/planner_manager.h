@@ -100,7 +100,8 @@ namespace scan_planner
                                  GlobalPathTiming *timing = nullptr);
     // 全局参考来自外部 /global_path（true）还是本地 planGlobalTraj（false）。
     void setGlobalReferenceFromExternal(bool value) { global_reference_from_external_ = value; }
-    // mode3 的 guide 从当前 odom 经 A* 连接全局参考，而不是从参考投影开始。
+    // mode3 guide 使用实际 odom 起点、投影前方 M 和参考段混合的生成器；
+    // 不再经过 A* merge 连接，也不是从参考投影直接开始。
     void setReferenceGuideMode(bool enabled) { reference_guide_mode_ = enabled; }
 
     // 初始化：读参数、建地图、创建优化器。由状态机在程序启动时调用一次。
@@ -131,6 +132,11 @@ namespace scan_planner
 
     // 最近一次 reboundReplan 失败的原因
     ReplanFailure lastFailureReason() const { return last_failure_; }
+    // 把实际起点按 XY 投影到全局参考；t_start 为参考时间参数，projection 为
+    // world 系投影点。用于 mode3 新 guide 选前方 M。
+    bool projectStartToReferenceXY(const Eigen::Vector3d &start,
+                                   double &t_start,
+                                   Eigen::Vector3d &projection);
     void setDiagContext(uint64_t rid, bool verbose) {
       diag_rid_ = rid; diag_verbose_ = verbose;
       if (bspline_optimizer_rebound_) bspline_optimizer_rebound_->setDiagContext(rid, verbose);
@@ -180,9 +186,15 @@ namespace scan_planner
     bool sampleGlobalGuidePath(const Eigen::Vector3d &start, double ts,
                                std::vector<Eigen::Vector3d> &points,
                                bool anchor_initial_path_to_start = false);
-    // mode3：odom → A* 连接 → 代价最优 merge → 全局参考尾巴。
-    bool sampleGuideFromOdom(const Eigen::Vector3d &start, double ts,
-                             std::vector<Eigen::Vector3d> &points);
+    // mode3：实际 odom 起点 → 投影；在投影前方选普通参考点 M；
+    // 把 [P, M] 的参考点按权重向实际起点偏移；M 之后接原参考到尾点。
+    // 不在这里做 A* merge 目标选择；整条点集随后统一进入 B 样条
+    // 碰撞检查、Rebound A* 和优化。
+    bool sampleForwardBlendedGuide(const Eigen::Vector3d &start, double ts,
+                                   std::vector<Eigen::Vector3d> &points);
+    // 从参考投影到局部目标按空间步长采样纯参考点列 [P, ..., target]。
+    bool sampleReferenceGuideBetween(double t_start, double t_target,
+                                     std::vector<Eigen::Vector3d> &points);
     // 为 A* 构造当前局部视野的参考高度折线（world 系、raw z、无起点混合），
     // 并在每次重规划前刷新到 A*；同时保存为 current_height_reference_
     // 供 random 初始路径的 z 参考复用。失败时清空，绝不沿用上一轮。
