@@ -138,9 +138,6 @@ private:
 	Eigen::Vector3i CENTER_IDX_, POOL_SIZE_;
 	// 【诊断】上一次搜索中，起点/终点因落在障碍里被挪动的距离(m)，0=没挪
 	double last_start_adjust_{0.0}, last_end_adjust_{0.0};
-	// 最近一次“固定起点、多目标”搜索选中的目标下标与连接代价。
-	int last_goal_index_{-1};
-	double last_search_cost_{0.0};
 	uint64_t diag_rid_{0};
 	int diag_seg_{-1};
 	bool diag_verbose_{false};
@@ -187,10 +184,6 @@ public:
 // start_pt / end_pt 是世界坐标里的起点和终点。
 // 只扩展 XY 8 邻域；除起终点外，节点 z 由 height_reference_ 查询。
 	ASTAR_RET AstarSearch(const double step_size, Eigen::Vector3d start_pt, Eigen::Vector3d end_pt);
-	// 规划期起点连接：起点固定，目标集合是全局参考路径上的候选 merge。
-	// 返回连接代价最小的目标；起点不自动脱困，候选目标也不自动脱困。
-	ASTAR_RET AstarSearchToGoalSet(const double step_size, Eigen::Vector3d start_pt,
-	                               const std::vector<Eigen::Vector3d> &goal_pts);
 	void setHeightReference(const std::vector<Eigen::Vector3d> &path) { height_reference_ = path; }
 	void clearHeightReference() { height_reference_.clear(); }
 	const std::vector<Eigen::Vector3d> &heightReference() const { return height_reference_; }
@@ -199,8 +192,6 @@ public:
 	void setLogger(const rclcpp::Logger &logger) { logger_ = logger; }
 	double getLastStartAdjust() const { return last_start_adjust_; }
 	double getLastEndAdjust() const { return last_end_adjust_; }
-	double getLastSearchCost() const { return last_search_cost_; }
-	int getLastGoalIndex() const { return last_goal_index_; }
 
 // 取出上一步搜到的路径（一串世界坐标点，从起点排到终点）。
 	std::vector<Eigen::Vector3d> getPath();

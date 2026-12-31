@@ -552,37 +552,6 @@ TEST(ReferenceHeight, AppliesReferenceZToInitialPath)
   EXPECT_FALSE(applyReferenceHeightToInitialPath(points, {}, start, target));
 }
 
-// 多目标固定起点搜索：返回的不是“列表中的第一个”，而是连接代价最小的目标。
-// 同时确认起点格没有被挪动（路径首点仍在给定起点附近）。
-TEST(AStarGoalSet, ChoosesLowestCostGoal)
-{
-  auto node = makeMapNode("astar_goal_set", 0.05, 0.18);
-  auto map = std::make_shared<GridMap>();
-  map->initMap(node.get());
-
-  const double z = 0.30;
-  map->resetBuffer();
-  markFreeRegion(*map, -4.0, 4.0, -4.0, 4.0, z);
-
-  AStar astar;
-  astar.initGridMap(map, Eigen::Vector3i(100, 100, 100));
-  setFlatHeightReference(astar, z);
-
-  const Eigen::Vector3d start(0.0, 0.0, z);
-  // 故意把远目标放前面；正确结果应是第二个（近）目标。
-  const std::vector<Eigen::Vector3d> goals = {
-      Eigen::Vector3d(2.0, 0.0, z), Eigen::Vector3d(1.0, 0.0, z)};
-
-  ASSERT_EQ(astar.AstarSearchToGoalSet(0.05, start, goals), ASTAR_RET::SUCCESS);
-  EXPECT_EQ(astar.getLastGoalIndex(), 1);
-  const double near_cost = 1.0 / 0.05;
-  EXPECT_LT(astar.getLastSearchCost(), near_cost * 1.2);
-
-  const auto path = astar.getPath();
-  ASSERT_GE(path.size(), 2u);
-  EXPECT_LT((path.front() - start).head<2>().norm(), 0.1);
-}
-
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
