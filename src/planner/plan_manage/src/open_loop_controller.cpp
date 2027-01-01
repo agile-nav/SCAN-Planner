@@ -115,10 +115,36 @@ private:
     return true;
   }
 
+  // 清除当前轨迹，停在最后发布的位姿并等待新轨迹（cancel 的清除指令）。
+  void clearCurrentTrajectory()
+  {
+    receive_traj_ = false;
+    traj_.clear();
+    traj_duration_ = 0.0;
+    start_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    traj_id_ = 0;
+    goal_arrival_sent_ = false;
+    current_vel_.setZero();
+  }
+
   // 回调：收到轨迹后解析成 B 样条，并记下这条轨迹的起始时刻。
   // 回调：收到新轨迹 → 保存，并记录它的起始时刻
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
+    if (!msg)
+      return;
+    // cancel 的停车轨迹只作为清除指令：不执行这条轨迹，直接进入无轨迹状态。
+    if (msg->clear_trajectory)
+    {
+      const auto cleared_traj_id = traj_id_;
+      clearCurrentTrajectory();
+      RCLCPP_INFO(get_logger(),
+                  "[open-loop] event=trajectory_cleared cleared_traj_id=%lld "
+                  "request_traj_id=%lld",
+                  static_cast<long long>(cleared_traj_id),
+                  static_cast<long long>(msg->traj_id));
+      return;
+    }
     UniformBspline pos_traj;
     // 解析失败就直接忽略
     if (!parseBspline(msg, pos_traj)) return;

@@ -448,9 +448,11 @@ namespace scan_planner
     // 同一目标下，当前是否存在可复用的上一条局部轨迹。
     bool reuseCandidateAvailable();
     void handleReplanMemoryError(double plan_ms);
-    bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
+    // front-end and back-end method
+    // clear_trajectory=true：停车轨迹只作为清除指令，控制器收到后清空当前轨迹并进入 no_traj。
+    bool callEmergencyStop(Eigen::Vector3d stop_pos, bool clear_trajectory = false);
     // 急停处理的前半段：仅在 flag_escape_emergency_ 置位时发送一次静止停车轨迹。
-    bool emitEmergencyStopIfPending();
+    bool emitEmergencyStopIfPending(bool clear_trajectory = false);
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
     // mode3 所有局部规划的统一起点状态：x/y 与速度取当前 odom；

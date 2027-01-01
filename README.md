@@ -108,7 +108,7 @@ ros2 topic pub --once /mission/control std_msgs/msg/String "{data: cancel}"
 
 - `pause`：保留当前任务上下文，FSM 切换到急停状态，并通过急停处理的前半段下发静止急停轨迹；状态上报为 `pause`。
 - `resume`：解除暂停门控，FSM 切回 `GEN_NEW_TRAJ`，从当前 odom 位置重新规划；状态上报恢复为 `running`。
-- `cancel`：先通过急停前半段下发静止轨迹，再清除当前任务、全局路径、局部轨迹等状态并切到 `WAIT_TARGET`；状态上报一帧 `cancel` 后回落 `idle`。
+- `cancel`：先通过急停前半段下发静止轨迹，再清除当前任务、全局路径、局部轨迹等状态并切到 `WAIT_TARGET`；状态上报一帧 `cancel` 后回落 `idle`。这条停车 B 样条带 `clear_trajectory=true`：控制器收到后不执行该轨迹，而是清除当前轨迹并进入 `no_traj`，等待新轨迹。
 
 ## 日志与排查
 
