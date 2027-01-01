@@ -174,7 +174,7 @@ bash tools/clock_sync_test/record_run.sh B_noP3 -- \
 
 ## 注意
 
-- 本分支控制器/FSM 的 `/motion_enabled` 是 **VOLATILE** QoS；节点重启后必须由发布端再次发 `true`。
+- 本分支 `/motion_enabled` 只由 FSM 订阅，QoS 是 **VOLATILE**；节点重启后必须由发布端再次发 `true`。
 - `/body_pose` 在真机上不是真实话题；bag 里录的是 `/lio/robo/odom`。离线回放控制器时用
   `ros2 bag play <bag> --ros-args -r /lio/robo/odom:=body_pose`。
 - `--with-map` 会显著增大 bag；默认不录 `/grid_map/*`。

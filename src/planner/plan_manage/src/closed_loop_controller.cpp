@@ -87,10 +87,6 @@ public:
     final_approach_radius_ = declare_parameter<double>("final_approach_radius", 1.0);
     // 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead_ = declare_parameter<double>("time_lead", 0.2);
-    // 外部使能（/motion_enabled）的初始值：真机默认 false（等遥控器 START）；
-    // 仿真没有遥控器，launch 把它置 true，否则控制器一直不发 /cmd_vel。
-    motion_enabled_default_ = declare_parameter<bool>("motion_enabled_default", false);
-    motion_enabled_ = motion_enabled_default_;
 
     // 订阅规划器发布的轨迹
     bspline_sub_ = create_subscription<scan_planner_msgs::msg::Bspline>(
@@ -111,18 +107,6 @@ public:
     // 最终到点确认：控制器确认停稳后发布一次，FSM 校验 goal_id / traj_id 后收尾
     goal_arrived_pub_ = create_publisher<scan_planner_msgs::msg::GoalArrival>(
         "planning/goal_arrived", rclcpp::QoS(10).reliable());
-    // 外部使能：/motion_enabled；false 时不下发 /cmd_vel；默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
-    motion_enabled_sub_ = create_subscription<std_msgs::msg::Bool>(
-        "motion_enabled", rclcpp::QoS(10),
-        [this](const std_msgs::msg::Bool::SharedPtr msg) {
-          const bool enabled = msg && msg->data;
-          if (enabled != motion_enabled_)
-          {
-            RCLCPP_INFO(get_logger(), "[ctrl] event=motion_enabled enabled=%d",
-                        static_cast<int>(enabled));
-          }
-          motion_enabled_ = enabled;
-        });
     // 运行时限速：由规划器通过 fsm.speed_limit 下发；这里做最后一道限幅。
     //   0 或非法值表示“没有收到限速”，继续用配置里的 max_vx/max_vy。
     speed_limit_sub_ = create_subscription<std_msgs::msg::Float64>(
@@ -377,7 +361,6 @@ private:
     d.traj_id = traj_id_;
     d.receive_traj = receive_traj_;
     d.have_odom = have_odom_;
-    d.motion_enabled = motion_enabled_;
     d.paused = paused_;
     d.execution_frozen = execution_frozen_state_;
     d.traj_duration = traj_duration_;
@@ -512,15 +495,6 @@ private:
     last_cmd_vy_ = 0.0;
     last_cmd_wz_ = 0.0;
 
-    // 外部未使能（未按 START / 按了 B）→ 发停车指令并让规划器冻结轨迹时钟
-    if (!motion_enabled_)
-    {
-      diag_state_ = "motion_disabled";
-      publishExecutionFrozen(true);
-      last_update_time_ = now();
-      publishStop();
-      return;
-    }
     // 还没轨迹、或还没里程计 → 什么都不做，只发一个“停”和“未冻结”
     if (!receive_traj_ || !have_odom_)
     {
@@ -528,10 +502,9 @@ private:
       publishExecutionFrozen(false);
       // 事件日志：2s 一次，足够定位“为什么不动”，又不会刷屏
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
-                           "[ctrl] event=no_traj receive_traj=%d have_odom=%d "
-                           "motion_enabled=%d paused=%d",
+                           "[ctrl] event=no_traj receive_traj=%d have_odom=%d paused=%d",
                            static_cast<int>(receive_traj_), static_cast<int>(have_odom_),
-                           static_cast<int>(motion_enabled_), static_cast<int>(paused_));
+                           static_cast<int>(paused_));
       // 发停车指令
       publishStop();
       return;
@@ -745,9 +718,6 @@ private:
   rclcpp::TimerBase::SharedPtr startup_link_timer_;
   int link_check_attempts_{0};
   bool receive_traj_{false};
-  bool motion_enabled_{false};
-  bool motion_enabled_default_{false};
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motion_enabled_sub_;
   bool have_odom_{false};
   bool paused_{false};
   std::vector<UniformBspline> traj_;

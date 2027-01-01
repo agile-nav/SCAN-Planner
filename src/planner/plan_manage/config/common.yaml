@@ -67,8 +67,8 @@ scan_planner_node:
     #   与控制器 current 判据的 final_approach_radius 语义相近，但它本身不是控制器到点判据。
     fsm.fallback_stop_final_approach_radius: 1.0
     fsm.fallback_stop_finish_dist: 0.1
-    # /motion_enabled 的初始值：真机必须等遥控器 START(默认 false)；
-    # 仿真没有遥控器，run.launch.py 的 auto_enable=true 会在仿真下把它置 true，否则不会动。
+    # /motion_enabled 的初始值：真机默认 false，等待外部发布 true；
+    # 由 FSM 单独消费；false 时 FSM 下发静止轨迹，true 时从当前状态重新规划。
     fsm.motion_enabled_default: false
 
     # ---- 运行状态(running/goal_reached)判定（发到 /local_planner/status）----
@@ -352,8 +352,6 @@ closed_loop_controller:
     final_approach_radius: 1.0
     # 参考时刻最多超前实测进度多少秒（0 表示不跟随）
     time_lead: 0.2
-    # /motion_enabled 的初始值：真机等遥控器 START(默认 false)。
-    motion_enabled_default: false
 
 # ---- 开环控制器 open_loop_controller ----
 # 它不控制机器人，只把轨迹直接当成里程计发出去（理想执行）。
