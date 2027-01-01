@@ -2424,14 +2424,16 @@ namespace scan_planner
                 "External RESUME: pause gating cleared, FSM state=GEN_NEW_TRAJ");
   }
 
-  // 外部 cancel：先复用急停前半段发送静止轨迹，再清除当前任务与规划状态，
-  //   最后切到 WAIT_TARGET 并单发上报 cancel。不进入急停恢复/超时分支。
+  // 外部 cancel：先复用急停前半段发送静止轨迹（clear_trajectory=true，
+  //   控制器收到后不执行该轨迹，直接清除当前轨迹并进入 no_traj），
+  //   再清除当前任务与规划状态，最后切到 WAIT_TARGET 并单发上报 cancel。
+  //   不进入急停恢复/超时分支。
   void SCANReplanFSM::applyCancelCommand()
   {
     flag_escape_emergency_ = true;
     changeFSMExecState(EMERGENCY_STOP, "CANCEL");
     if (have_odom_)
-      emitEmergencyStopIfPending();
+      emitEmergencyStopIfPending(/*clear_trajectory=*/true);
     else
       flag_escape_emergency_ = false;
 
@@ -2953,12 +2955,12 @@ namespace scan_planner
   // 急停处理的前半段：需要时生成并发布一次静止急停轨迹。
   //   只在 flag_escape_emergency_ 为 true（表示还没有发送过）时执行；
   //   发送后立即清零，避免同一轮急停重复发轨迹。
-  bool SCANReplanFSM::emitEmergencyStopIfPending()
+  bool SCANReplanFSM::emitEmergencyStopIfPending(bool clear_trajectory)
   {
     if (!flag_escape_emergency_)
       return false;
 
-    callEmergencyStop(odom_pos_);
+    callEmergencyStop(odom_pos_, clear_trajectory);
     flag_escape_emergency_ = false;
     return true;
   }
@@ -4497,7 +4499,7 @@ namespace scan_planner
   }
 
   // 紧急停止：让总管生成一条“停在 stop_pos”的轨迹，并发布出去。
-  bool SCANReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)
+  bool SCANReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos, bool clear_trajectory)
   {
     try
     {
@@ -4516,6 +4518,8 @@ namespace scan_planner
     bspline.goal_id = goal_context_seq_;
     // 急停停车轨迹不是最终段，不能触发最终到达确认。
     bspline.final_segment = false;
+    // cancel 时控制器不执行这条停车轨迹，只清除当前轨迹并等待下一条。
+    bspline.clear_trajectory = clear_trajectory;
     current_traj_is_final_segment_ = false;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();

@@ -395,11 +395,45 @@ private:
     diagnostics_pub_->publish(msg);
   }
 
+  // 清除控制器侧当前轨迹，回到等待新轨迹状态（no_traj）。
+  //   用于 cancel 的停车轨迹：它带 clear_trajectory=true，控制器不执行它，
+  //   只清除当前轨迹；后续 cmdCallback 的 no_traj 分支持续发布零速指令。
+  void clearCurrentTrajectory()
+  {
+    receive_traj_ = false;
+    traj_.clear();
+    traj_duration_ = 0.0;
+    traj_id_ = 0;
+    traj_goal_id_ = 0;
+    exec_time_ = 0.0;
+    last_update_time_ = now();
+    final_arrived_ = false;
+    final_approach_ = false;
+    final_goal_error_ = 0.0;
+    traj_is_final_ = false;
+    traj_end_.setZero();
+    arrival_target_.setZero();
+  }
+
   // 回调：收到规划器发来的新轨迹后，把它解析成 B 样条并保存，
   // 同时把“执行计时器”清零，表示要从这条新轨迹的起点重新开始跟踪。
   // 回调：收到规划器发来的新轨迹 → 解析并保存
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
+    if (!msg)
+      return;
+    // cancel 的停车轨迹只作为清除指令：不执行这条轨迹，直接清空当前轨迹。
+    if (msg->clear_trajectory)
+    {
+      const auto cleared_traj_id = traj_id_;
+      clearCurrentTrajectory();
+      RCLCPP_INFO(get_logger(),
+                  "[ctrl] event=trajectory_cleared cleared_traj_id=%lld "
+                  "request_traj_id=%lld state=no_traj",
+                  static_cast<long long>(cleared_traj_id),
+                  static_cast<long long>(msg->traj_id));
+      return;
+    }
     // 基本合法性检查：控制点/节点/阶数都不能缺
     if (msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0)
     {

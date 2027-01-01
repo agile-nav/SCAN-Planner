@@ -191,6 +191,10 @@ class TestPlannerMissionControl(unittest.TestCase):
                 for i in range(pause_mark, len(bsplines))
                 if is_stationary(bsplines[i])
             )
+            self.assertFalse(
+                bsplines[stop_idx].clear_trajectory,
+                "pause stop trajectory must not clear the controller trajectory",
+            )
 
             # 暂停期间超过急停超时后仍必须保持 pause，不能自动恢复或 failed。
             pump(1.2)
@@ -244,6 +248,15 @@ class TestPlannerMissionControl(unittest.TestCase):
             self.assertTrue(
                 any(is_stationary(b) for b in bsplines[bspline_mark:]),
                 "cancel did not publish a stationary emergency B-spline",
+            )
+            cancel_stop_idx = next(
+                i
+                for i in range(bspline_mark, len(bsplines))
+                if is_stationary(bsplines[i])
+            )
+            self.assertTrue(
+                bsplines[cancel_stop_idx].clear_trajectory,
+                "cancel stop trajectory must request clearing the controller trajectory",
             )
             pump(0.8)
             self.assertFalse(
