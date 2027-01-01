@@ -172,13 +172,13 @@ namespace scan_planner
     self_double_cylinder_offset_ = load_parameter<double>(node_, "grid_map.double_cylinder_offset", 0.0);
     body_height_ = load_parameter<double>(node_, "grid_map.body_height", 0.4);
     self_inflation_frame_id_ = load_parameter<std::string>(node_, "grid_map.frame_id", "world");
-    // 外部使能（/motion_enabled）的初始值。真机必须等遥控器 START，默认 false；
-    // 仿真没有这个遥控器，launch 会把它置 true，否则规划器和控制器一直不动。
+    // 外部使能（/motion_enabled）的初始值。默认 false，等待外部发布 true；
+    //   仿真/测试由 launch 置 true，否则 FSM 不会规划。
     motion_enabled_default_ = load_parameter<bool>(node_, "fsm.motion_enabled_default", false);
     motion_enabled_ = motion_enabled_default_;
     if (!motion_enabled_)
       RCLCPP_INFO(node_->get_logger(),
-                  "[fsm] event=gated reason=motion_disabled hint=\"waiting for /motion_enabled=true (remote START/B)\"");
+                  "[fsm] event=gated reason=motion_disabled hint=\"waiting for /motion_enabled=true\"");
     reference_tf_max_age_ = load_parameter<double>(node_, "fsm.reference_tf_max_age", 0.3);
     reference_tf_grace_ = load_parameter<double>(node_, "fsm.reference_tf_grace", 0.5);
     // 跳变阈值拆成水平/垂直/偏航；旧参数仅作兼容回退。
@@ -306,7 +306,7 @@ namespace scan_planner
         "planning/execution_frozen", 10,
         std::bind(&SCANReplanFSM::executionFrozenCallback, this, std::placeholders::_1));
     // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续）；命令类话题，不锁存
-    // 外部使能：/motion_enabled（遥控器 START/B）；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
+    // 外部使能：/motion_enabled，由 FSM 单独消费；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     //   注意：VOLATILE ⇒ 节点重启后拿不到“上一次的锁存值”，必须等发布端再次发 true。
     motion_enabled_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
         "motion_enabled", rclcpp::QoS(10),
@@ -1786,12 +1786,18 @@ namespace scan_planner
 
   // 统计"执行进展"：只用物理量（到目标的实际距离 + 实际速度），不看时间。
   // 用"距离包络"：只有比历史最近还近 eps 才算有进展，绕路/回摆不算。
-  // 外部使能回调：false → 冻结轨迹时钟、不规划、不发布；true → 恢复。
+  // 外部使能回调：
+  //   false：主循环门控冻结规划，同时复用急停前半段下发静止 B 样条。控制器不再
+  //          订阅 /motion_enabled，必须由这条静止轨迹让 controller 停下；任务状态
+  //          和上下文保留，不把运动失能等同于 /mission/control=pause。
+  //   true：优先处理冻结期间缓存的新路径/新目标。没有新目标时，原任务的局部轨迹
+  //         已被静止轨迹替换，必须切 GEN 从当前 odom 重新规划，不能解冻继续执行。
   //   解冻要区分两件事，顺序不能反：
   //     ① 冻结期间收到了新路径/新目标 → 那是**新任务**，必须优先应用。原来用
   //        `!have_target_` 当判据：冻结时旧任务的 have_target_ 仍为 true，新目标
   //        会被静默丢掉（mode1 的 RViz 目标只发一次，丢了就再也不会来）；
-  //     ② 什么都没收到 → 回到"继续旧任务"（轨迹时钟解冻即可，不需要重建）。
+  //     ② 什么都没收到 → 回到"继续旧任务"，从当前 odom 重新生成轨迹。
+  //   运动使能仍与任务暂停相互独立；true 不会清除 externally_stopped_。
   void SCANReplanFSM::motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
   {
     // 进入进程内终态后，外部使能不再改变 FSM/任务状态。
@@ -1804,15 +1810,24 @@ namespace scan_planner
       if (msg->data)
       {
         RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                             "START ignored: motion already enabled; publish a new /global_path to change target");
+                             "motion_enabled=true ignored: already enabled; publish a new target/path to change task");
       }
       return;
     }
     motion_enabled_ = msg->data;
     if (!motion_enabled_)
     {
-      // 冻结：新目标/新路径由各自回调缓存并置 pending，这里不规划、不改 FSM 状态
-      RCLCPP_WARN(node_->get_logger(), "motion_enabled=false: freeze trajectory, stop cmd_vel");
+      // 冻结：新目标/新路径由各自回调缓存并置 pending。
+      //   控制器不再订阅 /motion_enabled，这里必须下发静止轨迹；不改变任务状态，
+      //   也不清任务上下文，后续 true 会重新规划。
+      flag_escape_emergency_ = true;
+      if (have_odom_)
+        emitEmergencyStopIfPending();
+      else
+        flag_escape_emergency_ = false;
+      resetControllerArrival();
+      RCLCPP_WARN(node_->get_logger(),
+                  "motion_enabled=false: stop trajectory published, planning gated");
       return;
     }
     RCLCPP_INFO(node_->get_logger(), "motion_enabled=true: resume planning / cmd_vel");
@@ -1829,7 +1844,7 @@ namespace scan_planner
       }
       else
       {
-        // 这条路径暂时建不出可用轨迹：用户按了 START，任务仍然成立，
+        // 这条路径暂时建不出可用轨迹：重新使能后任务仍然成立，
         //   回 running 交给"重建重试"（与 resume 共用预算），不要静默丢弃。
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: that /global_path produced no usable global traj yet; "
@@ -1861,7 +1876,7 @@ namespace scan_planner
         // 目标暂时建不出来（例如目标点附近没有可站的位置）：任务仍然成立，
         //   回 running 交给重建重试；原来只打一条 WARN 就 return，
         //   pending_goal_ 再也不会被检查（只有 motion_enabled_ 跳变时才看它）——
-        //   用户按了 START、点了目标，结果目标被永久挂起、状态还是 idle。
+        //   重新使能后点了目标，结果目标被永久挂起、状态还是 idle。
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: cached goal produced no usable global traj yet; "
                     "retrying rebuild while running");
@@ -1873,9 +1888,9 @@ namespace scan_planner
       return;
     }
 
-    // ② 没有新目标：只有"已经没目标"时才需要从缓存重建，否则轨迹还在、继续执行即可。
+    // ② 没有新目标：只有"已经没目标"时才需要从缓存重建；已有目标的情况在 ③ 重新规划。
     //   这里要求 status_have_goal_：任务已经结束（idle）时缓存路径仍在，
-    //   但它属于上一个任务，不能因为按了一次 START 就把它重新拉起来。
+    //   但它属于上一个任务，不能因为重新使能就把它重新拉起来。
     if (status_have_goal_ && !have_target_ && last_global_path_ && !last_global_path_->poses.empty())
     {
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning from cached /global_path");
@@ -1900,6 +1915,17 @@ namespace scan_planner
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: cached goal did not yield a usable global traj; "
                     "waiting for a new goal");
+    }
+
+    // ③ 没有新的缓存目标：原任务仍有效，但局部轨迹在失能时已被静止轨迹替换。
+    //    /motion_enabled=true 后不能解冻并继续执行静止轨迹，必须重新规划。
+    //    若 pause 仍生效，保持暂停；若是真正的急停状态，交给既有恢复逻辑。
+    else if (!externally_stopped_ && status_have_goal_ && have_target_ &&
+             !status_is_stop_ && exec_state_ != EMERGENCY_STOP && exec_state_ != INIT)
+    {
+      RCLCPP_INFO(node_->get_logger(),
+                  "motion enabled: replan current task from current odom");
+      changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
     }
   }
 
@@ -3146,7 +3172,7 @@ namespace scan_planner
       safety_replan_requested_ = false;
       return;
     }
-    // 外部未使能（未按 START / 按了 B）：冻结，不重规划、不发布
+    // 外部未使能：FSM 已下发静止轨迹，主循环冻结，不重规划
     if (!motion_enabled_)
     {
       safety_stop_requested_ = false;

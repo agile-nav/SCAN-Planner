@@ -68,7 +68,7 @@ robot_topics:
   depth: /camera/aligned_depth_to_color/image_raw
   # 速度指令话题：若使用 Unitree 的 cmd_vel 桥，按实际话题改
   cmd_vel: /cmd_vel
-  # 外部使能：遥控器 START/B 发布 true/false；驱动栈不同可按实际话题改
+  # 外部使能：外部节点发布 true/false；驱动栈不同可按实际话题改
   motion_enabled: /motion_enabled
   cloud_is_world: true
   # sensor_pose 若已是激光/相机本体位姿，改成 false；是 IMU 位姿则保持 true

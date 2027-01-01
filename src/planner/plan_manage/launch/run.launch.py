@@ -117,7 +117,7 @@ def _setup(context):
     planner_overrides = {
         **common,
         "fsm.navi_mode": navi_mode,
-        # 真机始终等待外部 /motion_enabled=true（遥控器 START / 按 B）。
+        # 真机始终等待外部 /motion_enabled=true。
         "fsm.motion_enabled_default": False,
         "grid_map.sensor_type": sensor_type,
         "grid_map.cloud_is_world": cloud_is_world,
@@ -126,7 +126,7 @@ def _setup(context):
     if speed_limit_override is not None:
         planner_overrides["fsm.speed_limit"] = speed_limit_override
 
-    controller_overrides = {"motion_enabled_default": False}
+    controller_overrides = {}
     if final_arrival_policy:
         controller_overrides["final_arrival_policy"] = final_arrival_policy
 
@@ -197,7 +197,6 @@ def _setup(context):
                 remappings=[
                     ("body_pose", body_pose),
                     ("cmd_vel", cmd_vel),
-                    ("motion_enabled", motion_enabled),
                 ],
             )
         )

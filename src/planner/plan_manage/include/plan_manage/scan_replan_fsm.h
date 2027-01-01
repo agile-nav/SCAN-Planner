@@ -192,9 +192,10 @@ namespace scan_planner
     bool preset_started_{false};
     bool rviz_height_ready_{false};
     bool execution_frozen_{false};
-    // 外部使能（/motion_enabled，遥控器 START/B）：false 时冻结轨迹不规划不下发
+    // 外部使能（/motion_enabled）：仅 FSM 订阅。false 时由 FSM 下发静止轨迹并门控；
+    //   保留任务上下文与任务状态，true 时处理缓存目标或从当前 odom 重新规划。
     bool motion_enabled_{false};
-    // 无外部使能时的初始值：真机默认 false（必须等 START）；仿真由 launch 置 true 才能跑起来
+    // 无外部使能时的初始值：默认 false，等待外部发布 true；仿真由 launch 置 true
     bool motion_enabled_default_{false};
     // 重规划起点脱困：起点落在膨胀层里时，沿"起点→局部目标"方向最多前推这么多米
     double start_escape_max_offset_{1.0};

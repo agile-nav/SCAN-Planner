@@ -71,7 +71,7 @@ robot_topics:
   depth: /camera/aligned_depth_to_color/image_raw
   # 速度指令话题：若使用 go2_ros2_sdk / unitree_ros2 的 cmd_vel 桥，按实际话题改
   cmd_vel: /cmd_vel
-  # 外部使能：遥控器 START/B 发布 true/false；驱动栈不同可按实际话题改
+  # 外部使能：外部节点发布 true/false；驱动栈不同可按实际话题改
   motion_enabled: /motion_enabled
   # 点云是否已经在世界系下
   cloud_is_world: true

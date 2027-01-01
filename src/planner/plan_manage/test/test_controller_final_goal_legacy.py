@@ -37,7 +37,6 @@ def generate_test_description():
         name="closed_loop_controller",
         parameters=[
             {
-                "motion_enabled_default": True,
                 "heading_error_threshold": 0.8,
                 "final_arrival_policy": "legacy_3099824",
                 "final_approach_radius": 1.0,

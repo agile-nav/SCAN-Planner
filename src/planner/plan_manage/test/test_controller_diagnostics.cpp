@@ -18,7 +18,6 @@ TEST(ControllerDiagnostics, SerializesControlState)
   d.traj_id = 7;
   d.receive_traj = true;
   d.have_odom = true;
-  d.motion_enabled = true;
   d.paused = false;
   d.execution_frozen = true;
   d.traj_duration = 12.5;
@@ -69,11 +68,9 @@ TEST(ControllerDiagnostics, SerializesIdleState)
   ControllerDiagnostic d;
   d.state = "no_traj";
   d.receive_traj = false;
-  d.motion_enabled = false;
   const std::string json = controllerDiagnosticsJson(d);
   EXPECT_NE(json.find("\"state\":\"no_traj\""), std::string::npos);
   EXPECT_NE(json.find("\"receive_traj\":false"), std::string::npos);
-  EXPECT_NE(json.find("\"motion_enabled\":false"), std::string::npos);
   EXPECT_NE(json.find("\"execution_frozen\":false"), std::string::npos);
 }
 

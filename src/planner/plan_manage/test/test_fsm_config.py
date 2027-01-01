@@ -104,3 +104,28 @@ def test_gated_goal_resets_previous_mission_overrides():
     body = source.split("void SCANReplanFSM::cacheGoalWhileGated", 1)[1]
     body = body.split("void SCANReplanFSM::waypointCallback", 1)[0]
     assert "resetMissionGoalState();" in body
+
+
+def test_motion_enabled_is_owned_by_fsm():
+    """外部使能话题只由 FSM 消费，控制器不再保有订阅/参数/门控状态。"""
+    with open(CONFIG, "r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    planner = data["scan_planner_node"]["ros__parameters"]
+    controller = data["closed_loop_controller"]["ros__parameters"]
+    assert planner["fsm.motion_enabled_default"] is False
+    assert "motion_enabled_default" not in controller
+
+    tests_dir = os.path.dirname(__file__)
+    controller_source_path = os.path.abspath(
+        os.path.join(
+            tests_dir, "..", "src", "closed_loop_controller.cpp"
+        )
+    )
+    with open(controller_source_path, "r", encoding="utf-8") as handle:
+        controller_source = handle.read()
+    for removed in (
+        "motion_enabled_default",
+        "motion_enabled_sub_",
+        "motion_enabled_",
+    ):
+        assert removed not in controller_source

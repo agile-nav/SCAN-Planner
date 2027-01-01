@@ -82,7 +82,7 @@ robot_topics:
   depth: /camera/aligned_depth_to_color/image_raw
   # 速度指令话题：控制器的 cmd_vel 会重映射到这里
   cmd_vel: /cmd_vel
-  # 外部使能：遥控器 START/B 发布 true/false；驱动栈不同可按实际话题改
+  # 外部使能：外部节点发布 true/false；驱动栈不同可按实际话题改
   motion_enabled: /motion_enabled
   # 该点云已经在世界系下，不需要再做外参变换
   cloud_is_world: true

@@ -16,7 +16,7 @@
   colcon test --packages-select scan_planner --ctest-args -R reference
 
 【两个容易踩的点（已在本文件里修好）】
-  * 规划器/控制器默认 motion_enabled=false（等遥控器 START）。仿真/测试没有遥控器，
+  * 规划器默认 motion_enabled=false。仿真/测试没有外部使能发布端，
     这里显式传 fsm.motion_enabled_default=true 打开，否则 FSM 什么都不做。
   * 规划器用 TRANSIENT_LOCAL 订阅 initial_path；测试发布器必须用同样的 QoS，
     否则一条消息都收不到（旧版测试就是因此一直失败）。
@@ -53,7 +53,7 @@ PATH_QOS = QoSProfile(
 
 @pytest.mark.launch_test
 def generate_test_description():
-    """起规划器节点（用仓库自带的 common.yaml，覆盖 navi_mode=3 与自动使能）。"""
+    """起规划器节点（用仓库自带的 common.yaml，覆盖 navi_mode=3 与使能初值）。"""
     config = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config", "common.yaml"))
     planner = launch_ros.actions.Node(
         package="scan_planner",
@@ -63,7 +63,7 @@ def generate_test_description():
             config,
             {
                 "fsm.navi_mode": 3,
-                # 测试里没有遥控器：直接放开使能，专注验证 TF 安全逻辑
+                # 测试里没有外部使能发布端：直接放开使能，专注验证 TF 安全逻辑
                 "fsm.motion_enabled_default": True,
                 # 参考路径 z 与 odom z 都写 1.0；测试不叠加 body_height，
                 # 避免人为制造 0.4m 的局部目标 z 跳变、依赖本地全局兜底。

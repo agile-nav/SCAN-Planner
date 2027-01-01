@@ -27,7 +27,6 @@ struct ControllerDiagnostic
   std::int64_t traj_id{0};
   bool receive_traj{false};
   bool have_odom{false};
-  bool motion_enabled{false};
   bool paused{false};
   bool execution_frozen{false};
 
@@ -75,7 +74,6 @@ inline std::string controllerDiagnosticsJson(const ControllerDiagnostic &d)
       << "\"traj_id\":" << d.traj_id << ","
       << "\"receive_traj\":" << controllerBool(d.receive_traj) << ","
       << "\"have_odom\":" << controllerBool(d.have_odom) << ","
-      << "\"motion_enabled\":" << controllerBool(d.motion_enabled) << ","
       << "\"paused\":" << controllerBool(d.paused) << ","
       << "\"execution_frozen\":" << controllerBool(d.execution_frozen) << ","
       << "\"traj_duration\":" << d.traj_duration << ","

@@ -83,10 +83,17 @@ TF 长时间缺失或参考系明显跳变时，规划器会安全停车并请�
 
 ### 外部使能 `/motion_enabled`
 
-真机必须由遥控器 START/B（或外部节点）发布 `/motion_enabled=true`，规划器才会规划、控制器才会发 `/cmd_vel`。手动放开：
+`/motion_enabled` 只由 FSM 订阅，控制器只执行 `planning/bspline`，不再直接订阅该话题。初始值由 `fsm.motion_enabled_default` 决定，真机默认为 false。
+
+- `false`：FSM 下发静止急停 B 样条并停止规划；保留当前任务的全局/目标/局部上下文，不改变任务状态。`/local_planner/status` 的 `enabled` 字段为 false。
+- `true`：解除门控；先处理未使能期间缓存的新路径/新目标，否则对当前任务切回 `GEN_NEW_TRAJ`，从当前 odom 重新规划。
+- `/motion_enabled=true` 不会解除 `/mission/control=pause`。
+
+手动放开/关闭：
 
 ```bash
 ros2 topic pub --once /motion_enabled std_msgs/msg/Bool "{data: true}"
+ros2 topic pub --once /motion_enabled std_msgs/msg/Bool "{data: false}"
 ```
 
 ### 任务控制 `/mission/control`
