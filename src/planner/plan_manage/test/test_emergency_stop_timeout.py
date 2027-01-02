@@ -5,7 +5,7 @@
   参考 TF 持续缺失 → 规划器进入 EMERGENCY_STOP（reference_tf_stop_）。
   本测试把 fsm.emergency_stop_timeout 覆盖为 2.0s，验证：
     - 急停不会无限停在 running+problem；
-    - 超时且已停稳后，任务以 EMERGENCY_EXIT 收尾（failed），随后回落 idle；
+    - 超时且已停稳后，任务以 EMERGENCY_EXIT 收尾（failed），随后立即回落 idle；
     - 失败 JSON 的 msgs 里带 emergency_exit。
 
 同时由 test_fsm_config.py 检查 common.yaml 的 30s 默认策略。
@@ -156,12 +156,24 @@ class TestEmergencyStopTimeout(unittest.TestCase):
             self.assertIn("emergency_exit", failed_json[-1].get("msgs", []),
                           "failed reason should be emergency_exit")
 
-            # 单发 failed 后主循环下一拍回落 idle。
+            # 单发 failed 后清理完成，必须立即补发 idle；观察序列应为 failed -> idle。
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and states()[-1:] != ["idle"]:
                 pump(0.1)
             self.assertEqual(states()[-1:], ["idle"],
                              f"failed did not fall back to idle; states={states()}")
+            seq = states()
+            failed_pos = seq.index("failed")
+            self.assertLess(
+                failed_pos + 1,
+                len(seq),
+                f"failed must be followed by idle; states={seq}",
+            )
+            self.assertEqual(
+                seq[failed_pos + 1],
+                "idle",
+                f"failed must be followed immediately by idle; states={seq}",
+            )
         finally:
             executor.remove_node(node)
             executor.shutdown()

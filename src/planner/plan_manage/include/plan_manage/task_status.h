@@ -45,7 +45,8 @@ inline const char *taskStateName(TaskState state)
   return "idle";
 }
 
-// 单发状态：只上报一帧，下一拍回落 idle，因此不参与 1Hz 心跳。
+// 单发状态：只上报一帧，随后立即补发 idle（发布失败时下一个非 idle/error 状态前先补），
+//   因此不参与 1Hz 心跳。
 inline bool taskStateIsSingleShot(TaskState state)
 {
   return state == TaskState::GoalReached || state == TaskState::Failed ||
@@ -79,7 +80,7 @@ struct TaskStatusInput
 //   ① error   进程内终态
 //   ② failed   单发失败事件：必须先于一切稳定态。failed 一定 has_task==false，
 //               与 paused 互斥；若排在"无任务 pause"之后会被吞成 idle。
-//   ③ canceled 单发取消事件：cancel 清理任务后仍必须先上报 cancel，再回落 idle。
+//   ③ canceled 单发取消事件：cancel 清理任务后仍必须先上报 cancel，再补发 idle。
 //   ④ paused   外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
 //   ⑤ idle     无任务目标
 //   ⑥ idle     已到达（goal_reached 已发过一次）

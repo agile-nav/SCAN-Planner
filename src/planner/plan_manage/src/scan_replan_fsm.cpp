@@ -103,6 +103,7 @@ namespace scan_planner
     status_fatal_ = false;
     status_task_failed_ = false;
     status_task_canceled_ = false;
+    status_idle_required_ = false;
     have_resume_goal_ = false;
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
@@ -305,7 +306,8 @@ namespace scan_planner
     execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
         "planning/execution_frozen", 10,
         std::bind(&SCANReplanFSM::executionFrozenCallback, this, std::placeholders::_1));
-    // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续）；命令类话题，不锁存
+    // 任务控制：/mission/control（"pause" 清轨迹停住 / "resume" 重建并继续 /
+    //   "cancel" 清轨迹并结束任务）；命令类话题，不锁存
     // 外部使能：/motion_enabled，由 FSM 单独消费；使用默认 QoS（KEEP_LAST(10)+RELIABLE+VOLATILE，不锁存）
     //   注意：VOLATILE ⇒ 节点重启后拿不到“上一次的锁存值”，必须等发布端再次发 true。
     motion_enabled_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
@@ -1965,8 +1967,8 @@ namespace scan_planner
   //
   // 【设计】status 只描述**任务生命周期**，只由事件驱动迁移（不做时间推断）：
   //   · error       ← 确定性不可恢复（连停车轨迹都分配失败）
-  //   · failed      ← 任务终结且未成功（单发，下一拍回落 idle）
-  //   · cancel      ← /mission/control=cancel 清理完当前任务（单发，下一拍回落 idle）
+  //   · failed      ← 任务终结且未成功（单发，清理完成后立即补 idle）
+  //   · cancel      ← /mission/control=cancel 清理完当前任务（单发，清理完成后立即补 idle）
   //   · pause       ← 外部 /mission/control=pause（且确有任务在跑）
   //   · idle        ← 无目标 / 已到达
   //   · running     ← 有目标、未到达、未失败
@@ -2058,9 +2060,15 @@ namespace scan_planner
     {
       status_is_stop_ = true;
       // 到达已确认：本次到达尝试（含目标/轨迹快照与控制器确认）整体结束，
-      //   后续主循环负责清理任务。
+      //   后续主循环负责清理任务并补发 idle。
       endArrivalWait("goal_reached");
     }
+
+    // failed/cancel 的清理在进入本函数前已经完成（abandonMission/applyCancelCommand）；
+    // 若本拍补发的是这两个单发事件，则事件成功后立即补 idle，不等下一拍。
+    // goal_reached 由 execFSMCallback 在同一拍内调用 abandonMission 后补 idle。
+    if (state == TaskState::Failed || state == TaskState::Canceled)
+      publishIdleAfterSingleShot();
   }
 
   // 把 error 锁存施加到状态名上；未使能不再覆盖任务状态。
@@ -2087,7 +2095,25 @@ namespace scan_planner
   }
 
   // 把状态发到 /local_planner/status（std_msgs/String，内容为 JSON）；空串不发布。
+  //   单发事件后的状态序列必须带 idle：正常情况下清理路径会立即调用
+  //   publishIdleAfterSingleShot()；若那一帧发布失败，status_idle_required_ 会在
+  //   下一次发布任何非 idle/error 状态前先补发 idle，避免 goal_reached/failed/cancel
+  //   直接被下一条 running/cancel 覆盖。fatal error 保留最高优先级，不先插 idle。
   void SCANReplanFSM::publishPlannerStatus(const std::string &state)
+  {
+    if (state.empty())
+      return;
+    if (status_idle_required_ && !status_fatal_ &&
+        state != taskStateName(TaskState::Idle) &&
+        state != taskStateName(TaskState::Error))
+    {
+      publishPlannerStatusFrame(taskStateName(TaskState::Idle));
+    }
+    publishPlannerStatusFrame(state);
+  }
+
+  // 实际发布一帧状态；不改写单发事件后“必须出现 idle”的序列保证。
+  void SCANReplanFSM::publishPlannerStatusFrame(const std::string &state)
   {
     if (state.empty())
       return;
@@ -2122,6 +2148,18 @@ namespace scan_planner
     status_state_since_ = state_since;
     event_seq_ = next_event_seq;
     status_last_state_ = out;
+    // 单发事件成功发出后进入“等待 idle”状态；下一次发布任何非 idle/error 状态前，
+    //   publishPlannerStatus 会先补帧 idle；正常路径由清理代码立即补发并清零。
+    status_idle_required_ = is_event;
+  }
+
+  // 单发事件清理完成后立即补发 idle。若补发失败，status_idle_required_ 保持为 true，
+  //   下一次状态发布前由 publishPlannerStatus 兜底先发 idle。
+  void SCANReplanFSM::publishIdleAfterSingleShot()
+  {
+    if (!status_idle_required_ || status_fatal_)
+      return;
+    (void)publishPlannerStatusSafe(taskStateName(TaskState::Idle));
   }
 
   // 发布状态，但把内存分配失败挡在 FSM 之外。
@@ -2375,20 +2413,32 @@ namespace scan_planner
       return;
     }
 
+    // 只有"确实存在可控制的任务"时才接受命令。仅看 status_have_goal_ 不够：
+    //   status_is_stop_/task_failed_/task_canceled_ 属于单发收尾标记，不能算活动任务；
+    //   idle 下没有任务时 cancel 必须被忽略，否则会凭空产生 idle→cancel。
+    const bool active_task =
+        status_have_goal_ && !status_is_stop_ &&
+        !status_task_failed_ && !status_task_canceled_;
+
     if (msg->data == "pause")
     {
-      if (!externally_stopped_ && status_have_goal_)
+      if (active_task && !externally_stopped_)
         applyPauseCommand();
     }
     else if (msg->data == "resume")
     {
-      if (externally_stopped_ && status_have_goal_)
+      if (active_task && externally_stopped_)
         applyResumeCommand();
     }
     else if (msg->data == "cancel")
     {
-      // cancel 结束当前任务，并清除可能的暂停状态；fatal 时前面已忽略。
-      applyCancelCommand();
+      // cancel 只允许在 running/pause（活动任务）下生效；结束当前任务并清除暂停。
+      //   fatal 时前面已忽略；idle/单发状态/重复 cancel 不允许生成 cancel 事件。
+      if (active_task)
+        applyCancelCommand();
+      else
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                             "[fsm] event=mission_control_ignored reason=no_active_task cmd=cancel");
     }
   }
 
@@ -2506,6 +2556,9 @@ namespace scan_planner
     status_task_canceled_ = true;
     if (publishPlannerStatusSafe("cancel"))
       status_task_canceled_ = false;
+    // 单发事件后立即补 idle；此时任务已经清空、相关标记已落定，idle 帧不会带
+    //   尚未完成的旧任务状态。补发失败则由 status_idle_required_ 兜底。
+    publishIdleAfterSingleShot();
 
     RCLCPP_WARN(node_->get_logger(),
                 "External CANCEL: trajectories/task cleared, FSM state=WAIT_TARGET");
@@ -3102,8 +3155,8 @@ namespace scan_planner
       // 【立即上报 failed】状态转移要求"立即上报"，不等下一拍。
       //   为什么不能只靠 updatePlannerStatus：本拍后续的检查（如新目标到达
       //   触发 armPlannerStatus）会清掉 status_task_failed_，导致这次失败被吞掉。
-      //   发出去之后才清标记：下一拍 status_have_goal_ 已是 false ⇒ 报 idle，
-      //   这正是"单发"语义；发不出去则保留标记，由下一拍的 Failed 分支补发。
+      //   发出去之后才清标记；随后任务清理完成，本函数末尾立即补发 idle。
+      //   发不出去则保留标记，由下一拍 Failed 分支补发（成功后再补 idle）。
       if (status_task_failed_)
       {
         // 用 Safe 版：本函数可能从"内存紧张"的上下文进入（例如急停收尾），
@@ -3117,6 +3170,9 @@ namespace scan_planner
     clearMissionGoalState();
     // 让控制器立即看到"当前没有有效最终目标"；已到达的 controller 锁存会保持零输出。
     refreshFinalGoalContext();
+    // 任务已经完成清理：goal_reached/failed 单发事件已经发出，这里立即补 idle。
+    //   必须在所有回调之外、本回调返回之前发完，避免新目标回调抢在 idle 之前进入 running。
+    publishIdleAfterSingleShot();
   }
 
   // 全局轨迹是否可用于规划：navi_mode=3 的 resume 必须等参考轨迹真正建好，

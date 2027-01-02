@@ -3,7 +3,8 @@
 只启动 scan_planner_node（mode1），测试端扮演"外部世界 + 控制器"：
   1. 发布一个目标与里程计，等 FSM 发布 FinalGoal 和局部轨迹；
   2. 先用错误的 goal_id / traj_id 发布 GoalArrival，FSM 不得报 goal_reached；
-  3. 再用当前 goal_id + 当前局部轨迹 traj_id 发布 GoalArrival，FSM 应报 goal_reached。
+  3. 再用当前 goal_id + 当前局部轨迹 traj_id 发布 GoalArrival，FSM 应报 goal_reached，
+     并在清理后紧跟一帧 idle。
 
 运行：
   colcon test --packages-select scan_planner --ctest-args -R planner_final_goal_contract
@@ -125,6 +126,17 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
                     return msg
             return None
 
+        def states():
+            out = []
+            for msg in statuses:
+                try:
+                    state = json.loads(msg.data).get("state")
+                except Exception:
+                    state = ""
+                if state:
+                    out.append(state)
+            return out
+
         def saw_goal_reached():
             return any('"goal_reached"' in msg.data for msg in statuses)
 
@@ -205,6 +217,23 @@ class TestPlannerFinalGoalContract(unittest.TestCase):
                 "FSM did not report goal_reached for a matching controller GoalArrival; "
                 f"goals={[(g.goal_id, g.valid) for g in goal_contexts[-3:]]}, "
                 f"traj_ids={[b.traj_id for b in bsplines[-3:]]}",
+            )
+            # 单发 goal_reached 发出后，清理完成即补 idle；中间不得插入 running。
+            self.assertTrue(
+                pump_until(lambda: states()[-1:] == ["idle"], 1.0),
+                f"goal_reached did not fall back to idle; states={states()}",
+            )
+            seq = states()
+            reached_pos = max(i for i, state in enumerate(seq) if state == "goal_reached")
+            self.assertLess(
+                reached_pos + 1,
+                len(seq),
+                f"goal_reached must be followed by idle; states={seq}",
+            )
+            self.assertEqual(
+                seq[reached_pos + 1],
+                "idle",
+                f"goal_reached must be followed immediately by idle; states={seq}",
             )
 
             # 【回归】本次不再发 GoalArrival：把目标设在机器人当前位置 0.1m 内。

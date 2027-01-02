@@ -1,12 +1,14 @@
 """任务控制 pause/resume 的启动测试。
 
 只启动 scan_planner_node（mode1），测试端扮演外部世界：
+  0. idle 下发送 cancel 必须被忽略（不产生 cancel 状态、不下发停车轨迹）；
   1. 发布 odom 与目标，等待初始局部轨迹；
   2. 发 pause，验证 /local_planner/status 变为 pause 且发布一条静止急停 B 样条；
   3. 暂停期间等待超过 emergency_stop_timeout，不得自动恢复或 failed；
   4. 发 resume，验证状态回到 running，并从当前 odom 重新规划出新的局部轨迹；
-  5. 发 cancel，验证 cancel 只上报一帧后回落 idle，不再产生运动轨迹，
-     且之后可接收新的目标重新进入 running。
+  5. 连续发两次 cancel，验证只上报一帧、紧随 idle（不出现 cancel→cancel）；
+     不再产生运动轨迹，且之后可接收新的目标重新进入 running；
+  6. 在 pause 状态下发送 cancel，验证 pause→cancel→idle 仍正常。
 """
 
 import json
@@ -156,6 +158,23 @@ class TestPlannerMissionControl(unittest.TestCase):
 
         try:
             pump(0.8)
+            # idle 下没有活动任务：cancel 必须被忽略，不能产生 idle→cancel，
+            #   也不能下发停车/清轨迹 B 样条（否则旧实现会在这里报 cancel）。
+            idle_status_mark = len(statuses)
+            idle_bspline_mark = len(bsplines)
+            control_pub.publish(String(data="cancel"))
+            pump(0.4)
+            self.assertNotIn(
+                "cancel",
+                states()[idle_status_mark:],
+                f"idle cancel must be ignored; states={states()[idle_status_mark:]}",
+            )
+            self.assertEqual(
+                len(bsplines),
+                idle_bspline_mark,
+                "idle cancel must not publish a stop trajectory",
+            )
+
             goal = PoseStamped()
             goal.header.frame_id = "world"
             goal.header.stamp = node.get_clock().now().to_msg()
@@ -230,6 +249,8 @@ class TestPlannerMissionControl(unittest.TestCase):
 
             state_mark = len(states())
             bspline_mark = len(bsplines)
+            # 连续两次 cancel：第一次清任务，第二次必须被 no-active-task 守卫忽略。
+            control_pub.publish(String(data="cancel"))
             control_pub.publish(String(data="cancel"))
             self.assertTrue(
                 pump_until(
@@ -243,6 +264,18 @@ class TestPlannerMissionControl(unittest.TestCase):
                 states()[state_mark:].count("cancel"),
                 1,
                 f"cancel must be a single-shot event; states={states()[state_mark:]}",
+            )
+            cancel_seq = states()[state_mark:]
+            cancel_pos = cancel_seq.index("cancel")
+            self.assertLess(
+                cancel_pos + 1,
+                len(cancel_seq),
+                f"cancel must be followed by idle; states={cancel_seq}",
+            )
+            self.assertEqual(
+                cancel_seq[cancel_pos + 1],
+                "idle",
+                f"cancel must be followed immediately by idle; states={cancel_seq}",
             )
             self.assertEqual(states()[-1:], ["idle"])
             self.assertTrue(
@@ -277,6 +310,41 @@ class TestPlannerMissionControl(unittest.TestCase):
             self.assertTrue(
                 pump_until(lambda: states()[-1:] == ["running"], 8.0),
                 f"cancel did not return to waiting for a new target; states={states()}",
+            )
+
+            # pause 状态下取消：图中浅蓝路径 pause→cancel 必须保持有效，
+            #   且 cancel 仍需单发一帧后紧跟 idle。
+            control_pub.publish(String(data="pause"))
+            self.assertTrue(
+                pump_until(lambda: states()[-1:] == ["pause"], 5.0),
+                f"second task did not pause; states={states()}",
+            )
+            pause_cancel_mark = len(states())
+            control_pub.publish(String(data="cancel"))
+            self.assertTrue(
+                pump_until(
+                    lambda: "cancel" in states()[pause_cancel_mark:]
+                    and states()[-1:] == ["idle"],
+                    6.0,
+                ),
+                f"pause->cancel did not return to idle; states={states()}",
+            )
+            pause_cancel_seq = states()[pause_cancel_mark:]
+            self.assertEqual(
+                pause_cancel_seq.count("cancel"),
+                1,
+                f"pause->cancel must be a single shot; states={pause_cancel_seq}",
+            )
+            pause_cancel_pos = pause_cancel_seq.index("cancel")
+            self.assertLess(
+                pause_cancel_pos + 1,
+                len(pause_cancel_seq),
+                f"pause->cancel must be followed by idle; states={pause_cancel_seq}",
+            )
+            self.assertEqual(
+                pause_cancel_seq[pause_cancel_pos + 1],
+                "idle",
+                f"pause->cancel must be followed immediately by idle; states={pause_cancel_seq}",
             )
         finally:
             executor.remove_node(node)

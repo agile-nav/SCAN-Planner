@@ -326,6 +326,10 @@ namespace scan_planner
     rclcpp::Time status_problem_since_{0, 0, RCL_ROS_TIME};
     // 上一次发布的状态（用于状态切换时立即上报）
     std::string status_last_state_;
+    // 单发事件（goal_reached/failed/cancel）已成功发布、尚未成功补发 idle。
+    //   正常情况下任务清理完成后立即补发 idle 并清零；补发失败时作为下一次
+    //   非 idle/error 状态发布前的兜底，保证观察到的状态序列仍然是 event -> idle。
+    bool status_idle_required_{false};
     // 当前状态从何时开始（用于 JSON 的 state_since_s；状态切换时更新）
     rclcpp::Time status_state_since_{0, 0, RCL_ROS_TIME};
     // 逻辑任务号：只有"新目标/新路径被真正接管"时 +1；pause→resume 同一任务不增加。
@@ -333,7 +337,7 @@ namespace scan_planner
     // 单发事件序号：每成功发布一次 failed / goal_reached / cancel +1，订阅端可据此去重/对齐。
     uint64_t event_seq_{0};
     // ---------- 可观测性：单发事件的粘性记录 ----------
-    // failed / goal_reached 只发一帧（下拍回落 idle），晚订阅者或短暂断链会漏掉，
+    // failed / goal_reached 只发一帧（随后立即补发 idle），晚订阅者或短暂断链会漏掉，
     //   transient_local 也只保留最新那一帧。这里累计次数与最近一次的原因/时刻，
     //   随 1Hz 心跳一直带在 JSON 里，便于事后归因。
     int task_fail_events_{0};
@@ -350,10 +354,10 @@ namespace scan_planner
     // 置位时刻（供 diagnostics 输出持续时长）
     rclcpp::Time status_fatal_since_{0, 0, RCL_ROS_TIME};
     // 【单发事件】本任务已判定"失败终结"，由 abandonMission() **立即发布**
-    //   一帧 failed；下一拍 status_have_goal_ 已为 false ⇒ 回落 idle。
+    //   一帧 failed；清理完成后紧接着补发 idle（发布失败则下一拍补发）。
     bool status_task_failed_{false};
     // 【单发事件】本任务已按 /mission/control=cancel 清理并结束；
-    //   立即发布一帧 cancel，成功后清除，下一拍回到 idle。
+    //   立即发布一帧 cancel，成功后清除并紧接着补发 idle（发布失败则下一拍补发）。
     bool status_task_canceled_{false};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
@@ -434,7 +438,7 @@ namespace scan_planner
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
     // 倾斜双圆柱 + 姿态轴线 + 角度文字（独立话题/命名空间）
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr body_pose_visual_pub_;
-    // 运行状态话题：只发 running / goal_reached（idle 不发）
+    // 运行状态话题：idle/running/单发事件/pause/error 均通过该发布器上报
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
     // 诊断话题：计数器/失败分布/规划耗时，供 rqt/仪表盘直接消费
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_pub_;
@@ -580,8 +584,14 @@ namespace scan_planner
     void completeCurrentSegment(const char *reason);
     // 把 local_data_ 里的当前轨迹打包发布；final_segment 表示该轨迹是否最终段。
     void publishCurrentTrajectory(bool final_segment = false);
-    // 向 /local_planner/status 发布状态（空串不发布）
+    // 向 /local_planner/status 发布状态（空串不发布）。
+    //   单发事件后若 idle 尚未补发，则任意非 idle/error 状态发布前先补一帧 idle；
+    //   正常情况下清理路径会立即补发，这里只作为补发失败时的兜底。
     void publishPlannerStatus(const std::string &state);
+    // 实际发布一帧状态；不处理单发事件后的 idle 兜底（由 publishPlannerStatus 调度）。
+    void publishPlannerStatusFrame(const std::string &state);
+    // 单发事件清理完成后立即补发 idle；发布失败保留 status_idle_required_ 供后续兜底。
+    void publishIdleAfterSingleShot();
     // 同上，但把内存分配失败挡在 FSM 之外（fatal 期间堆可能仍不可用）。
     //   返回 false = 这一帧没发出去，调用方据此保留单发标记以便下一拍补发。
     bool publishPlannerStatusSafe(const std::string &state);
