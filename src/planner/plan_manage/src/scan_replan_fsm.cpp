@@ -136,9 +136,7 @@ namespace scan_planner
     status_is_stop_ = false;
     status_goal_valid_ = false;
     status_fatal_ = false;
-    status_task_failed_ = false;
-    status_task_canceled_ = false;
-    status_idle_required_ = false;
+    task_status_tracker_ = TaskStatusTracker();
     have_resume_goal_ = false;
     resume_waypoints_.clear();
     global_frame_is_world_ = false;
@@ -1801,9 +1799,6 @@ namespace scan_planner
     // 【V5】新目标意味着"上一轮失败太多"的语义已失效：
     //   若不清掉，EMERGENCY_STOP 的 need_hover_stop_ 分支会立刻把新目标丢掉。
     need_hover_stop_ = false;
-    // 新目标是新局面：清掉"任务失败终结"的单发标记与计数
-    status_task_failed_ = false;
-    status_task_canceled_ = false;
     resetControllerArrival();
     status_have_goal_ = true;
     status_is_stop_ = false;
@@ -1816,9 +1811,10 @@ namespace scan_planner
     pending_path_ = false;
     resume_rebuild_pending_ = false;
     resume_rebuild_fails_ = 0;
-    // 外部停止期间不发 running（状态话题保持 stopped）
+    // 任务接管事件。暂停期间状态保持 pause（事件本身幂等），
+    //   运动使能关闭时目标只会被缓存，不会走到这里。
     if (!externally_stopped_)
-      publishPlannerStatus("running");
+      postTaskStatusEvent(TaskStatusEvent::TargetStarted);
   }
 
   // 统计"执行进展"：只用物理量（到目标的实际距离 + 实际速度），不看时间。
@@ -1997,45 +1993,27 @@ namespace scan_planner
     publishLocalPath(info->position_traj_);
   }
 
-  // 每个 tick 判定任务状态，按优先级发到 /local_planner/status：
-  //   状态发生切换时【立即发布】；同一状态才按 1Hz 心跳。
+  // 每个 tick 刷新最终目标上下文、校验控制器到达确认，并驱动状态帧发布。
   //
-  // 【设计】status 只描述**任务生命周期**，只由事件驱动迁移（不做时间推断）：
-  //   · error       ← 确定性不可恢复（连停车轨迹都分配失败）
-  //   · failed      ← 任务终结且未成功（单发，清理完成后立即补 idle）
-  //   · cancel      ← /mission/control=cancel 清理完当前任务（单发，清理完成后立即补 idle）
-  //   · pause       ← 外部 /mission/control=pause（且确有任务在跑）
-  //   · idle        ← 无目标 / 已到达
-  //   · running     ← 有目标、未到达、未失败
-  //   · goal_reached← 控制器确认最终到达，且 goal_id/traj_id 校验通过（单发）
-  // 能自恢复的故障一律留在 running，用 problem 字段表达，不升级状态。
-  //
-  // 【可测试性】"该报哪个状态"与"要不要发"都是纯函数，见 task_status.h
-  //   （computeTaskState / statusNeedsPublish，配 test/test_task_status.cpp）。
-  //   本函数只把"控制器确认的有效性"算成布尔量，再调用它们。
+  // 【设计】任务状态迁移只发生在任务事件入口（armPlannerStatus / applyPauseCommand /
+  //   applyResumeCommand / applyCancelCommand / abandonMission / enterFatalError），
+  //   由 task_status_tracker_ 维护当前状态及待发布帧。本函数不再根据分散标志重新计算
+  //   "当前该报哪个状态"，只做三件事：
+  //     1) 刷新最终目标上下文和到达等待；
+  //     2) 控制器确认最终到达时只置内部收尾信号，由主循环完成清理并在终态转换后发事件；
+  //     3) 重试待发布帧、在队列清空后按 1Hz 心跳重发稳定状态。
+  //   能自恢复的故障一律留在 running，用 problem 字段表达，不升级状态。
   void SCANReplanFSM::updatePlannerStatus()
   {
     const rclcpp::Time now = node_->now();
-    const bool heartbeat_due =
-        status_heartbeat_hz_ > 1e-6 &&
-        (now - status_last_pub_time_).seconds() >= 1.0 / status_heartbeat_hz_;
 
     // 到达等待只有在目标/轨迹/状态上下文仍有效时才有资格被消费；先结束失效的旧尝试，
-    //   再刷新最终目标上下文，避免旧 GoalArrival 或旧等待影响本拍状态判断。
+    //   再刷新最终目标上下文，避免旧 GoalArrival 或旧等待影响本拍判断。
     ensureArrivalWaitContextValid("update_planner_status");
 
     // 先刷新最终目标上下文：目标变化/失效会让旧 GoalArrival 的 goal_id 自动失效。
     //   注意本函数在暂停/未使能门控之前执行，因此停止期间也必须保持上下文同步。
     refreshFinalGoalContext();
-
-    TaskStatusInput in;
-    in.fatal = status_fatal_;
-    in.externally_stopped = externally_stopped_;
-    in.has_task = status_have_goal_;
-    in.task_failed = status_task_failed_;
-    in.task_canceled = status_task_canceled_;
-    in.reached = status_is_stop_;
-    in.target_valid = status_target_valid_;
 
     // "有问题但可自恢复"：只用于 JSON 的 problem / problem_since_s，不参与状态判定。
     //   含 resume 重建重试——此时任务仍是 running，但上层应该能看出"它在重试"。
@@ -2043,6 +2021,7 @@ namespace scan_planner
         replan_fail_count_ != 0, resume_rebuild_pending_, exec_state_ == EMERGENCY_STOP);
 
     // 任务到点只认控制器确认，而且必须存在一个仍有效的到达尝试：
+    //   * 当前任务处于 running（未暂停/未结束），避免暂停或收尾期间误消费确认；
     //   * 当前等待目标/轨迹/状态仍匹配当前上下文；
     //   * GoalArrival 的 goal_id / traj_id 与本次尝试锁定的值一致；
     //   * traj_id 仍是当前局部轨迹。
@@ -2050,14 +2029,23 @@ namespace scan_planner
     const bool active_arrival_wait =
         hasFinalArrivalWait() || hasCloseToGoalWait();
     const bool controller_confirmed =
+        task_status_tracker_.state() == TaskState::Running &&
+        !externally_stopped_ &&
         active_arrival_wait && arrivalWaitContextValid() &&
-        status_have_goal_ && !status_is_stop_ && controller_arrival_received_ &&
+        status_have_goal_ && !status_is_stop_ && status_target_valid_ &&
+        controller_arrival_received_ &&
         controller_arrival_goal_id_ == arrival_wait_.goal_id &&
         controller_arrival_traj_id_ == arrival_wait_.traj_id &&
         planner_manager_ &&
         controller_arrival_traj_id_ ==
             static_cast<std::int64_t>(planner_manager_->local_data_.traj_id_);
-    in.arrival_confirmed = controller_confirmed;
+    if (controller_confirmed)
+    {
+      // 只记录控制侧的"到达已确认"，不在这里发布 goal_reached；主循环完成清理后由
+      //   GOAL_DONE 对应的任务事件统一输出 goal_reached + idle。
+      status_is_stop_ = true;
+      endArrivalWait("goal_reached");
+    }
 
     // problem / problem_since_s 仅供 JSON 观察，不参与状态迁移。
     if (problem && status_have_goal_ && !status_is_stop_)
@@ -2070,40 +2058,7 @@ namespace scan_planner
       status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     }
 
-    const TaskState state = computeTaskState(in);
-    // pause 的名字可由参数覆盖（下游要兼容旧的状态名时改参数即可）
-    const std::string name =
-        (state == TaskState::Paused) ? status_name_paused_ : taskStateName(state);
-    // 比较对象必须是"门控后的实际状态"，与 status_last_state_ 的存储口径一致，
-    //   否则 disabled/paused 期间每 10 ms 都会被判成一次切换并重发。
-    const std::string effective = gateStatusNameForStatus(name);
-
-    bool published = true;
-    if (statusNeedsPublish(effective, status_last_state_,
-                           taskStateIsSingleShot(state), heartbeat_due))
-      published = publishPlannerStatusSafe(name);
-
-    // 【单发语义】failed 只有确认发出去之后才消费标记：发不出去（堆紧张）就留给下一拍补发。
-    if (state == TaskState::Failed && published)
-      status_task_failed_ = false;
-    // cancel 同样是单发事件：确认发出后才清除标记，发不出去下一拍补发。
-    if (state == TaskState::Canceled && published)
-      status_task_canceled_ = false;
-    // goal_reached 只有确认发出去之后才收口；与 failed 的单发语义保持一致。
-    //   若本帧发布失败（堆紧张），下一拍仍会算出 GoalReached 并补发。
-    if (state == TaskState::GoalReached && published)
-    {
-      status_is_stop_ = true;
-      // 到达已确认：本次到达尝试（含目标/轨迹快照与控制器确认）整体结束，
-      //   后续主循环负责清理任务并补发 idle。
-      endArrivalWait("goal_reached");
-    }
-
-    // failed/cancel 的清理在进入本函数前已经完成（abandonMission/applyCancelCommand）；
-    // 若本拍补发的是这两个单发事件，则事件成功后立即补 idle，不等下一拍。
-    // goal_reached 由 execFSMCallback 在同一拍内调用 abandonMission 后补 idle。
-    if (state == TaskState::Failed || state == TaskState::Canceled)
-      publishIdleAfterSingleShot();
+    publishTaskStatusHeartbeatIfNeeded(now);
   }
 
   // 把 error 锁存施加到状态名上；未使能不再覆盖任务状态。
@@ -2129,26 +2084,75 @@ namespace scan_planner
     return out;
   }
 
-  // 把状态发到 /local_planner/status（std_msgs/String，内容为 JSON）；空串不发布。
-  //   单发事件后的状态序列必须带 idle：正常情况下清理路径会立即调用
-  //   publishIdleAfterSingleShot()；若那一帧发布失败，status_idle_required_ 会在
-  //   下一次发布任何非 idle/error 状态前先补发 idle，避免 goal_reached/failed/cancel
-  //   直接被下一条 running/cancel 覆盖。fatal error 保留最高优先级，不先插 idle。
-  void SCANReplanFSM::publishPlannerStatus(const std::string &state)
+  // 上报时使用的状态名：pause 名称可由参数覆盖。
+  std::string SCANReplanFSM::taskStatusReportName(TaskState state) const
   {
-    if (state.empty())
-      return;
-    if (status_idle_required_ && !status_fatal_ &&
-        state != taskStateName(TaskState::Idle) &&
-        state != taskStateName(TaskState::Error))
-    {
-      publishPlannerStatusFrame(taskStateName(TaskState::Idle));
-    }
-    publishPlannerStatusFrame(state);
+    if (state == TaskState::Paused)
+      return status_name_paused_;
+    return taskStateName(state);
   }
 
-  // 实际发布一帧状态；不改写单发事件后“必须出现 idle”的序列保证。
-  void SCANReplanFSM::publishPlannerStatusFrame(const std::string &state)
+  // 任务事件入口：
+  //   1) 更新 task_status_tracker_（决定最终稳定状态和待发布帧）；
+  //   2) 立即尝试发布队列中的帧，保证正常路径下状态切换无延迟。
+  //   已入队的帧在发布失败时保留在 tracker 中，由下一拍 updatePlannerStatus 重试。
+  void SCANReplanFSM::postTaskStatusEvent(TaskStatusEvent event)
+  {
+    try
+    {
+      task_status_tracker_.post(event);
+      flushTaskStatusFrames();
+    }
+    catch (const std::bad_alloc &)
+    {
+      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                            "[fsm] event=status_event_failed rid=%llu reason=bad_alloc",
+                            static_cast<unsigned long long>(replan_rid_));
+    }
+  }
+
+  // 依次发布 tracker 队列中的帧；某帧失败就保留在队首等下一拍。
+  //   goal/failed/cancel 事件在队列中是 [事件帧, idle]，因此事件的单发与紧接着的
+  //   idle 不会脱节，新任务事件也只能排在它们之后。
+  void SCANReplanFSM::flushTaskStatusFrames()
+  {
+    while (task_status_tracker_.hasPendingFrame())
+    {
+      const TaskState frame = task_status_tracker_.nextPendingFrame();
+      const std::string name = taskStatusReportName(frame);
+      if (!publishTaskStatusFrameSafe(name))
+        break;
+      task_status_tracker_.onFramePublished();
+    }
+  }
+
+  // 稳定状态心跳。只在待发布帧全部发出后执行，避免 idle 缺失或事件帧被心跳覆盖。
+  void SCANReplanFSM::publishTaskStatusHeartbeatIfNeeded(const rclcpp::Time &now)
+  {
+    try
+    {
+      flushTaskStatusFrames();
+      if (task_status_tracker_.hasPendingFrame())
+        return;
+      const std::string name = taskStatusReportName(task_status_tracker_.state());
+      const std::string effective = gateStatusNameForStatus(name);
+      const bool heartbeat_due =
+          status_heartbeat_hz_ > 1e-6 &&
+          (now - status_last_pub_time_).seconds() >= 1.0 / status_heartbeat_hz_;
+      // tracker.state() 只保存稳定状态；单发帧只存在于待发布队列中。
+      if (statusNeedsPublish(effective, status_last_state_, false, heartbeat_due))
+        (void)publishTaskStatusFrameSafe(name);
+    }
+    catch (const std::bad_alloc &)
+    {
+      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                            "[fsm] event=status_heartbeat_failed rid=%llu reason=bad_alloc",
+                            static_cast<unsigned long long>(replan_rid_));
+    }
+  }
+
+  // 实际发布一帧状态（空串不发布）。只由事件队列/稳定心跳调用。
+  void SCANReplanFSM::publishTaskStatusFrame(const std::string &state)
   {
     if (state.empty())
       return;
@@ -2183,30 +2187,18 @@ namespace scan_planner
     status_state_since_ = state_since;
     event_seq_ = next_event_seq;
     status_last_state_ = out;
-    // 单发事件成功发出后进入“等待 idle”状态；下一次发布任何非 idle/error 状态前，
-    //   publishPlannerStatus 会先补帧 idle；正常路径由清理代码立即补发并清零。
-    status_idle_required_ = is_event;
+    // 单发帧的 idle 由任务状态 tracker 的待发布队列保证；这里只记录已成功发布的状态。
   }
 
-  // 单发事件清理完成后立即补发 idle。若补发失败，status_idle_required_ 保持为 true，
-  //   下一次状态发布前由 publishPlannerStatus 兜底先发 idle。
-  void SCANReplanFSM::publishIdleAfterSingleShot()
-  {
-    if (!status_idle_required_ || status_fatal_)
-      return;
-    (void)publishPlannerStatusSafe(taskStateName(TaskState::Idle));
-  }
-
-  // 发布状态，但把内存分配失败挡在 FSM 之外。
+  // 发布帧，但把内存分配失败挡在 FSM 之外。
   //   进入 fatal 之后堆可能仍不可用（buildStatusJson 会拼接大量 std::string），
-  //   而本函数每拍都可能被调用；异常一旦打穿定时器回调，整个节点会退出，
-  //   与"fatal 后恒报 error、等人工重启"的语义不符。
-  //   返回 false 表示这一帧没发出去，调用方据此决定是否保留单发标记以便下一拍补发。
-  bool SCANReplanFSM::publishPlannerStatusSafe(const std::string &state)
+  //   异常一旦打穿定时器回调，整个节点会退出，与"fatal 后恒报 error"的语义不符。
+  //   返回 false 表示帧仍留在 tracker 队列中，下一拍重试。
+  bool SCANReplanFSM::publishTaskStatusFrameSafe(const std::string &state)
   {
     try
     {
-      publishPlannerStatus(state);
+      publishTaskStatusFrame(state);
       return true;
     }
     catch (const std::bad_alloc &)
@@ -2226,18 +2218,15 @@ namespace scan_planner
     return std::max(0.0, (node_->now() - stamp).seconds());
   }
 
-  // “如果没有门控，本该报什么状态”：只读、无副作用，供 JSON 的 inner 字段使用。
-  //   门控（未使能/暂停）期间用于诊断"本来应该是什么状态"。
-  //   注意：这里只看稳定态，单发的 failed / goal_reached / cancel 不参与（它们不需要 inner）；
-  //   与 updatePlannerStatus 共用同一个纯函数，避免两套判定各自漂移。
+  // 旧版 inner 诊断字段：用于展示"去掉暂停/运动使能门控后的稳定阶段"。
+  //   它不参与任务状态迁移，也不得用于决定 /local_planner/status 的 state。
   std::string SCANReplanFSM::statusInnerState() const
   {
-    TaskStatusInput in;
-    in.fatal = status_fatal_;
-    in.has_task = status_have_goal_;
-    in.reached = status_is_stop_;
-    in.target_valid = true;  // inner 不区分"目标尚未换算"，两种都报 running
-    return taskStateName(computeTaskState(in));
+    if (status_fatal_)
+      return "error";
+    if (!status_have_goal_ || status_is_stop_)
+      return "idle";
+    return "running";
   }
 
   std::string SCANReplanFSM::buildStatusJson(const std::string &state, uint64_t event_seq,
@@ -2448,21 +2437,21 @@ namespace scan_planner
       return;
     }
 
-    // 只有"确实存在可控制的任务"时才接受命令。仅看 status_have_goal_ 不够：
-    //   status_is_stop_/task_failed_/task_canceled_ 属于单发收尾标记，不能算活动任务；
-    //   idle 下没有任务时 cancel 必须被忽略，否则会凭空产生 idle→cancel。
-    const bool active_task =
-        status_have_goal_ && !status_is_stop_ &&
-        !status_task_failed_ && !status_task_canceled_;
+    // 任务生命周期状态是命令可执行性的唯一来源：
+    //   · idle / goal_reached / failed / cancel 帧未补完时不能接受任务控制；
+    //   · 只有 running 可以 pause，只有 pause 可以 resume，两者都可以 cancel。
+    //   缓存但尚未接管的目标不构成活动任务。
+    const TaskState lifecycle = task_status_tracker_.state();
+    const bool active_task = task_status_tracker_.hasActiveTask();
 
     if (msg->data == "pause")
     {
-      if (active_task && !externally_stopped_)
+      if (lifecycle == TaskState::Running && !externally_stopped_)
         applyPauseCommand();
     }
     else if (msg->data == "resume")
     {
-      if (active_task && externally_stopped_)
+      if (lifecycle == TaskState::Paused && externally_stopped_)
         applyResumeCommand();
     }
     else if (msg->data == "cancel")
@@ -2490,8 +2479,7 @@ namespace scan_planner
     else
       flag_escape_emergency_ = false;
     resetControllerArrival();
-    if (status_have_goal_)
-      publishPlannerStatus(status_name_paused_);
+    postTaskStatusEvent(TaskStatusEvent::PauseEntered);
     RCLCPP_WARN(node_->get_logger(),
                 "External PAUSE: stop trajectory published, FSM state=EMERGENCY_STOP");
   }
@@ -2503,8 +2491,7 @@ namespace scan_planner
   {
     externally_stopped_ = false;
     changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::Resume, "RESUME");
-    if (status_have_goal_)
-      publishPlannerStatus("running");
+    postTaskStatusEvent(TaskStatusEvent::ResumeEntered);
     RCLCPP_INFO(node_->get_logger(),
                 "External RESUME: pause gating cleared, FSM state=GEN_NEW_TRAJ");
   }
@@ -2538,7 +2525,6 @@ namespace scan_planner
     status_have_goal_ = false;
     status_target_valid_ = false;
     status_is_stop_ = false;
-    status_task_failed_ = false;
     status_problem_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
     status_reason_ = ReplanFailure::NONE;
     status_reasons_.clear();
@@ -2586,14 +2572,8 @@ namespace scan_planner
 
     changeFSMExecState(WAIT_TARGET, FsmTransitionCause::CancelDone, "CANCEL");
 
-    // cancel 与 failed / goal_reached 一样是单发事件：立即发出一次，
-    //   发布成功才清标记；失败则下一拍由 updatePlannerStatus() 补发。
-    status_task_canceled_ = true;
-    if (publishPlannerStatusSafe("cancel"))
-      status_task_canceled_ = false;
-    // 单发事件后立即补 idle；此时任务已经清空、相关标记已落定，idle 帧不会带
-    //   尚未完成的旧任务状态。补发失败则由 status_idle_required_ 兜底。
-    publishIdleAfterSingleShot();
+    // 清理完成后的唯一任务事件；tracker 保证依次输出 cancel、idle，发布失败自动重试。
+    postTaskStatusEvent(TaskStatusEvent::CancelCompleted);
 
     RCLCPP_WARN(node_->get_logger(),
                 "External CANCEL: trajectories/task cleared, FSM state=WAIT_TARGET");
@@ -3165,8 +3145,7 @@ namespace scan_planner
 
     // 【失败终止统一判定】各放弃出口（规划失败超限 / 急停退出 / resume 失败）
     //   都在这里收敛，不给调用点各打补丁，将来新增出口也不会漏。
-    status_task_failed_ = !normal_done;
-    if (status_task_failed_)
+    if (!normal_done)
     {
       // 给一个与出口对应的具体原因（已由 setStatusReason 设过则不覆盖）
       if (status_reason_ == ReplanFailure::NONE)
@@ -3194,27 +3173,16 @@ namespace scan_planner
                   "[fsm] event=mission_failed reason=%s detail=%s rid=%llu",
                   reason, replanFailureToString(status_reason_),
                   static_cast<unsigned long long>(replan_rid_));
-      // 【立即上报 failed】状态转移要求"立即上报"，不等下一拍。
-      //   为什么不能只靠 updatePlannerStatus：本拍后续的检查（如新目标到达
-      //   触发 armPlannerStatus）会清掉 status_task_failed_，导致这次失败被吞掉。
-      //   发出去之后才清标记；随后任务清理完成，本函数末尾立即补发 idle。
-      //   发不出去则保留标记，由下一拍 Failed 分支补发（成功后再补 idle）。
-      if (status_task_failed_)
-      {
-        // 用 Safe 版：本函数可能从"内存紧张"的上下文进入（例如急停收尾），
-        //   buildStatusJson 的字符串拼接在堆不足时会抛 bad_alloc。
-        //   若在这里抛出去，异常会打穿定时器回调、让整个节点退出。
-        if (publishPlannerStatusSafe("failed"))
-          status_task_failed_ = false;
-      }
     }
 
     clearMissionGoalState();
     // 让控制器立即看到"当前没有有效最终目标"；已到达的 controller 锁存会保持零输出。
     refreshFinalGoalContext();
-    // 任务已经完成清理：goal_reached/failed 单发事件已经发出，这里立即补 idle。
-    //   必须在所有回调之外、本回调返回之前发完，避免新目标回调抢在 idle 之前进入 running。
-    publishIdleAfterSingleShot();
+
+    // 任务清理完成后的统一终态事件。goal_reached / failed 的单发、立即补 idle 以及
+    //   发布失败重试都由任务状态 tracker 的队列保证，不在控制流程里各自补帧。
+    postTaskStatusEvent(normal_done ? TaskStatusEvent::GoalCompleted
+                                    : TaskStatusEvent::MissionFailed);
   }
 
   // 全局轨迹是否可用于规划：navi_mode=3 的 resume 必须等参考轨迹真正建好，
@@ -3247,7 +3215,8 @@ namespace scan_planner
   {
     // 第一步：处理“冻结”（底盘原地转向时暂停轨迹时钟）
     updateLocalTrajTimeFreeze();
-    // 同步运行状态（running/goal_reached/stopped）；放在最前，避免被后续的提前 return 跳过
+    // 刷新上下文字段、重试任务状态待发帧并按心跳发布稳定状态；
+    //   放在最前，避免被后续的提前 return 跳过
     updatePlannerStatus();
     updateHealthSummary();
     // 【问题5修正】参考 TF 监控必须每拍都跑，包括门控（paused / disabled）期间。
@@ -3434,8 +3403,8 @@ namespace scan_planner
 
     // CLOSE_TO_GOAL 后不清目标，只等控制器确认最终到达。
     //   等待只在它绑定于当前状态/目标/轨迹时阻塞状态机；有效性已在上面校验。
-    //   updatePlannerStatus() 校验 GoalArrival 并发布 goal_reached 后，由上面的
-    //   status_is_stop_ 分支收尾。
+    //   updatePlannerStatus() 校验 GoalArrival 并置 status_is_stop_ 后，由上面的
+    //   status_is_stop_ 分支完成清理并产生 GoalCompleted 任务事件。
     if (hasCloseToGoalWait())
       return;
 
@@ -3869,7 +3838,8 @@ namespace scan_planner
     status_fatal_since_ = node_->now();
     // 【内存安全】本函数只会从 bad_alloc 的 catch 里被调用，因此每一步都可能再次抛出。
     //   最危险的两条分配路径已经排除：原因表在 init() 里 reserve 过（push_back 不扩容），
-    //   状态发布走 publishPlannerStatusSafe()。剩下只有日志格式化，包在 try 里：
+    //   状态发布走任务状态 tracker 的无分配 error 帧 + Safe 发布路径。剩下只有日志
+    //   格式化，包在 try 里：
     //   日志写不出来也不影响"终态已置位"这个事实，下一拍仍会尝试上报 error。
     status_reason_ = ReplanFailure::MEMORY_ERROR;
     try
@@ -3886,8 +3856,9 @@ namespace scan_planner
     {
       // 堆已不可用：连日志都放弃，状态标志已经置位，语义不受影响
     }
-    // 立即上报 error（状态转移要求立即上报，不等下一拍）
-    publishPlannerStatusSafe("error");
+    // 立即上报 error：Fatal 事件会清空未完成事件帧，只保留 error 终态帧；
+    //   若这一拍发布失败，下一拍由队列重试，不再接受任何任务事件。
+    postTaskStatusEvent(TaskStatusEvent::Fatal);
   }
 
   // 从当前位置重新规划：
