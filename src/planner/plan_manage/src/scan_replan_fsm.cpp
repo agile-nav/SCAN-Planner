@@ -34,6 +34,41 @@
 
 namespace
 {
+  // FSM 转换原因的名称，仅用于日志/诊断，不参与状态判定。
+  const char *fsmTransitionCauseName(scan_planner::FsmTransitionCause cause)
+  {
+    switch (cause)
+    {
+    case scan_planner::FsmTransitionCause::Startup:
+      return "startup";
+    case scan_planner::FsmTransitionCause::TargetStart:
+      return "target_start";
+    case scan_planner::FsmTransitionCause::InternalProgress:
+      return "internal_progress";
+    case scan_planner::FsmTransitionCause::Pause:
+      return "pause";
+    case scan_planner::FsmTransitionCause::Resume:
+      return "resume";
+    case scan_planner::FsmTransitionCause::CancelStart:
+      return "cancel_start";
+    case scan_planner::FsmTransitionCause::CancelDone:
+      return "cancel_done";
+    case scan_planner::FsmTransitionCause::GoalDone:
+      return "goal_done";
+    case scan_planner::FsmTransitionCause::FailureDone:
+      return "failure_done";
+    case scan_planner::FsmTransitionCause::WaitRebuild:
+      return "wait_rebuild";
+    case scan_planner::FsmTransitionCause::SafetyEnter:
+      return "safety_enter";
+    case scan_planner::FsmTransitionCause::SafetyRecover:
+      return "safety_recover";
+    case scan_planner::FsmTransitionCause::Fatal:
+      return "fatal";
+    }
+    return "unknown";
+  }
+
   // 小工具函数：读取一个 ROS 参数。
   // 如果参数还没声明过就先声明（用给定的默认值），然后返回它的值。
   // 这样可以避免“参数不存在”导致的报错。
@@ -431,7 +466,7 @@ namespace scan_planner
       beginLogicalTask();
       armPlannerStatus();
       // 成功 → 切换到“生成新轨迹”状态
-      changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
+      changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "TRIG");
     }
     else
     {
@@ -610,9 +645,9 @@ namespace scan_planner
       // 唤醒只会造成震荡，恢复交给 EMERGENCY_STOP 的 TF_RECOVERED 分支。
       if (exec_state_ == WAIT_TARGET ||
           (exec_state_ == EMERGENCY_STOP && !reference_tf_stop_))
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "TRIG");
       else if (exec_state_ == EXEC_TRAJ)
-        changeFSMExecState(REPLAN_TRAJ, "TRIG");
+        changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::TargetStart, "TRIG");
 
       // visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(1, 0, 0, 1), 0.3, 0);
       // 显示全局路径
@@ -1365,16 +1400,16 @@ namespace scan_planner
       if (exec_state_ == WAIT_TARGET ||
           (exec_state_ == EMERGENCY_STOP && !reference_tf_stop_))
       {
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "TRIG");
       }
       else if (exec_state_ == EXEC_TRAJ)
       {
-        changeFSMExecState(REPLAN_TRAJ, "TRIG");
+        changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::TargetStart, "TRIG");
       }
       else if (exec_state_ == REPLAN_TRAJ || exec_state_ == GEN_NEW_TRAJ)
       {
         // 新路径到达时，REPLAN_TRAJ/GEN_NEW_TRAJ 里的旧失败循环必须退出
-        changeFSMExecState(GEN_NEW_TRAJ, "NEW_PATH");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "NEW_PATH");
       }
 
       // 打日志确认已接受参考路径
@@ -1705,7 +1740,7 @@ namespace scan_planner
     endArrivalWait("fallback_stop");
     callEmergencyStop(odom_pos_);
     flag_escape_emergency_ = false;
-    changeFSMExecState(EMERGENCY_STOP, "FALLBACK_STOP");
+    changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "FALLBACK_STOP");
     return true;
   }
 
@@ -1842,7 +1877,7 @@ namespace scan_planner
       pathCallback(last_global_path_, /*is_resume=*/false);
       if (have_target_ && hasUsableGlobalTraj() && status_target_valid_)
       {
-        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "MOTION_ENABLE");
       }
       else
       {
@@ -1851,7 +1886,7 @@ namespace scan_planner
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: that /global_path produced no usable global traj yet; "
                     "retrying rebuild while running");
-        changeFSMExecState(WAIT_TARGET, "MOTION_ENABLE_PENDING");
+        changeFSMExecState(WAIT_TARGET, FsmTransitionCause::WaitRebuild, "MOTION_ENABLE_PENDING");
         armPlannerStatus();
         resume_rebuild_pending_ = true;
         setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
@@ -1870,7 +1905,7 @@ namespace scan_planner
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
         resetGuideAttemptForNewPlanningContext("motion_goal");
-        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "MOTION_ENABLE");
         armPlannerStatus();
       }
       else
@@ -1882,7 +1917,7 @@ namespace scan_planner
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: cached goal produced no usable global traj yet; "
                     "retrying rebuild while running");
-        changeFSMExecState(WAIT_TARGET, "MOTION_ENABLE_PENDING");
+        changeFSMExecState(WAIT_TARGET, FsmTransitionCause::WaitRebuild, "MOTION_ENABLE_PENDING");
         armPlannerStatus();
         resume_rebuild_pending_ = true;
         setStatusReason(ReplanFailure::GLOBAL_TRAJ_FAILED);
@@ -1898,7 +1933,7 @@ namespace scan_planner
       RCLCPP_INFO(node_->get_logger(), "motion enabled: planning from cached /global_path");
       pathCallback(last_global_path_, /*is_resume=*/true);
       if (have_target_ && hasUsableGlobalTraj())
-        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "MOTION_ENABLE");
       else
         RCLCPP_WARN(node_->get_logger(),
                     "motion enabled: cached /global_path did not yield a usable global traj; "
@@ -1910,7 +1945,7 @@ namespace scan_planner
       if (planGlobalFromWorldGoal(resume_goal_pt_))
       {
         resetGuideAttemptForNewPlanningContext("motion_cached_goal");
-        changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "MOTION_ENABLE");
         armPlannerStatus();
       }
       else
@@ -1927,7 +1962,7 @@ namespace scan_planner
     {
       RCLCPP_INFO(node_->get_logger(),
                   "motion enabled: replan current task from current odom");
-      changeFSMExecState(GEN_NEW_TRAJ, "MOTION_ENABLE");
+      changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "MOTION_ENABLE");
     }
   }
 
@@ -2449,7 +2484,7 @@ namespace scan_planner
   {
     externally_stopped_ = true;
     flag_escape_emergency_ = true;
-    changeFSMExecState(EMERGENCY_STOP, "PAUSE");
+    changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::Pause, "PAUSE");
     if (have_odom_)
       emitEmergencyStopIfPending();
     else
@@ -2467,7 +2502,7 @@ namespace scan_planner
   void SCANReplanFSM::applyResumeCommand()
   {
     externally_stopped_ = false;
-    changeFSMExecState(GEN_NEW_TRAJ, "RESUME");
+    changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::Resume, "RESUME");
     if (status_have_goal_)
       publishPlannerStatus("running");
     RCLCPP_INFO(node_->get_logger(),
@@ -2481,7 +2516,7 @@ namespace scan_planner
   void SCANReplanFSM::applyCancelCommand()
   {
     flag_escape_emergency_ = true;
-    changeFSMExecState(EMERGENCY_STOP, "CANCEL");
+    changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::CancelStart, "CANCEL");
     if (have_odom_)
       emitEmergencyStopIfPending(/*clear_trajectory=*/true);
     else
@@ -2549,7 +2584,7 @@ namespace scan_planner
       current_wp_ = 0;
     }
 
-    changeFSMExecState(WAIT_TARGET, "CANCEL");
+    changeFSMExecState(WAIT_TARGET, FsmTransitionCause::CancelDone, "CANCEL");
 
     // cancel 与 failed / goal_reached 一样是单发事件：立即发出一次，
     //   发布成功才清标记；失败则下一拍由 updatePlannerStatus() 补发。
@@ -2638,7 +2673,7 @@ namespace scan_planner
       current_wp_ = next_wp;
       if (planNextWaypoint())
       {
-        changeFSMExecState(GEN_NEW_TRAJ, "RESUME_WAYPOINT");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::Resume, "RESUME_WAYPOINT");
         armPlannerStatus();
         return true;
       }
@@ -2653,7 +2688,7 @@ namespace scan_planner
     //   写入 world 点会污染后续 pathCallback 的"目标是否变了"比较。
     status_target_valid_ = true;
     status_is_stop_ = false;
-    changeFSMExecState(EXEC_TRAJ, "RESUME_ARRIVED");
+    changeFSMExecState(EXEC_TRAJ, FsmTransitionCause::Resume, "RESUME_ARRIVED");
     // armPlannerStatus 会清等待状态，因此必须在它之后置位。
     armPlannerStatus();
     // resume 是任务回调/恢复流程中的新尝试：先把最新目标上下文发布出去，
@@ -3019,8 +3054,9 @@ namespace scan_planner
   }
 
   // 切换状态（例如 GEN_NEW_TRAJ → EXEC_TRAJ），同时打印一行日志。
-  // pos_call 只是日志里说明“是谁触发的切换”。
-  void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
+  // cause 是结构化切换原因；detail 只保留日志所需的额外上下文，不参与状态判断。
+  void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, FsmTransitionCause cause,
+                                         const string &detail)
   {
     // 同一状态的重复调用只表示“再次请求/通知”，不打印，也不累计重试次数。
     //   guide/random 的初值策略由显式上下文标志决定，不能依赖这里。
@@ -3051,14 +3087,17 @@ namespace scan_planner
     //   已经是 EXEC，这次“进入 EXEC”不会误清刚创建的最终等待。
     if (arrival_wait_.kind != ArrivalWaitKind::NONE &&
         new_state != arrival_wait_.expected_state)
-      endArrivalWait(pos_call.c_str());
+      endArrivalWait(detail.empty() ? "state_transition" : detail.c_str());
     if (new_state != EXEC_TRAJ)
       speed_replan_pending_ = false;
     // 真正切换进入 GEN_NEW_TRAJ 就是一轮新的局部轨迹生成；同状态重试不会走到这里。
     if (new_state == GEN_NEW_TRAJ)
       resetGuideAttemptForNewPlanningContext("state_enter_gen");
-    RCLCPP_INFO(node_->get_logger(), "[fsm] event=state from=%s to=%s trigger=%s",
-                state_str[pre_s].c_str(), state_str[int(new_state)].c_str(), pos_call.c_str());
+    RCLCPP_INFO(node_->get_logger(),
+                "[fsm] event=state from=%s to=%s cause=%s detail=%s",
+                state_str[pre_s].c_str(), state_str[int(new_state)].c_str(),
+                fsmTransitionCauseName(cause),
+                detail.empty() ? "-" : detail.c_str());
   }
 
   // 放弃当前任务：清目标、清轨迹、清控制器确认/等待，并让状态话题回到 idle。
@@ -3086,7 +3125,7 @@ namespace scan_planner
       resetReferenceTfStopState();
       clearResumeLatch();
       clearMissionGoalState();
-      changeFSMExecState(WAIT_TARGET, "FATAL");
+      changeFSMExecState(WAIT_TARGET, FsmTransitionCause::Fatal, "FATAL");
       return;
     }
 
@@ -3115,11 +3154,14 @@ namespace scan_planner
       current_wp_ = 0;
     }
 
-    changeFSMExecState(WAIT_TARGET, reason);
     // 唯一正常收尾 reason 是控制器确认后的 GOAL_REACHED。
     //   CLOSE_TO_GOAL / WAYPOINTS_DONE 不再自行结束任务；若旧路径意外走到这里，
     //   按任务失败收尾，避免绕过控制器确认。
     const bool normal_done = std::string(reason) == "GOAL_REACHED";
+    changeFSMExecState(WAIT_TARGET,
+                       normal_done ? FsmTransitionCause::GoalDone
+                                   : FsmTransitionCause::FailureDone,
+                       reason);
 
     // 【失败终止统一判定】各放弃出口（规划失败超限 / 急停退出 / resume 失败）
     //   都在这里收敛，不给调用点各打补丁，将来新增出口也不会漏。
@@ -3289,7 +3331,7 @@ namespace scan_planner
                         "[fsm] event=safety_replan_request state=EXEC");
             // 新轨迹即将替换当前最终轨迹，旧最终到达尝试必须先结束。
             endArrivalWait("safety_replan");
-            changeFSMExecState(REPLAN_TRAJ, "SAFETY");
+            changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "SAFETY");
             return;
           }
         }
@@ -3306,7 +3348,7 @@ namespace scan_planner
               reference_tf_stop_ = true;
             callEmergencyStop(odom_pos_);
             flag_escape_emergency_ = false;
-            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+            changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "SAFETY");
             return;
           }
         }
@@ -3351,7 +3393,7 @@ namespace scan_planner
           status_reason_ = ReplanFailure::NONE;
           status_reasons_.clear();
           resetGuideAttemptForNewPlanningContext("resume_retry");
-          changeFSMExecState(GEN_NEW_TRAJ, "RESUME_REBUILT");
+          changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::Resume, "RESUME_REBUILT");
           RCLCPP_INFO(node_->get_logger(),
                       "[fsm] event=resume_rebuilt rid=%llu retried=%d",
                       static_cast<unsigned long long>(replan_rid_), tries);
@@ -3436,7 +3478,7 @@ namespace scan_planner
         return;
       }
       // 两个条件都满足 → 进入 WAIT_TARGET
-      changeFSMExecState(WAIT_TARGET, "FSM");
+      changeFSMExecState(WAIT_TARGET, FsmTransitionCause::Startup, "FSM");
       break;
     }
 
@@ -3450,7 +3492,7 @@ namespace scan_planner
       else
       {
         // 有目标了 → 去生成新轨迹
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::TargetStart, "FSM");
       }
       break;
     }
@@ -3479,7 +3521,7 @@ namespace scan_planner
       {
 
         replan_fail_count_ = 0;
-        changeFSMExecState(EXEC_TRAJ, "FSM");
+        changeFSMExecState(EXEC_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
         // 允许后续从急停中恢复
         flag_escape_emergency_ = true;
       }
@@ -3493,7 +3535,7 @@ namespace scan_planner
           return;
         }
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
       }
       break;
     }
@@ -3520,7 +3562,7 @@ namespace scan_planner
       {
         // 成功 → 进入执行状态
         replan_fail_count_ = 0;
-        changeFSMExecState(EXEC_TRAJ, "FSM");
+        changeFSMExecState(EXEC_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
       }
       else
       {
@@ -3532,7 +3574,7 @@ namespace scan_planner
         }
         // 失败 → 计数 +1，保持重规划状态继续尝试
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        changeFSMExecState(REPLAN_TRAJ, "FSM");
+        changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
       }
 
       break;
@@ -3560,7 +3602,7 @@ namespace scan_planner
       if (speed_replan_pending_)
       {
         speed_replan_pending_ = false;
-        changeFSMExecState(REPLAN_TRAJ, "SPEED_LIMIT");
+        changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "SPEED_LIMIT");
         return;
       }
 
@@ -3575,13 +3617,13 @@ namespace scan_planner
         current_wp_ = next_wp;
         if (planNextWaypoint())
         {
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+          changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
           return;
         }
         // 规划失败 → 回退下标，留在本航点重试（计入失败次数）
         current_wp_ = next_wp - 1;
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
         return;
       }
 
@@ -3596,12 +3638,12 @@ namespace scan_planner
         current_wp_ = next_wp;
         if (planNextWaypoint())
         {
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+          changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
           return;
         }
         current_wp_ = next_wp - 1;
         if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
         return;
       }
 
@@ -3618,7 +3660,7 @@ namespace scan_planner
       // 其它情况 → 该重新规划了
       else
       {
-        changeFSMExecState(REPLAN_TRAJ, "FSM");
+        changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "FSM");
       }
       break;
     }
@@ -3666,7 +3708,7 @@ namespace scan_planner
           reference_tf_stop_since_ = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
           have_new_target_ = true;
           // 故障已解除：立即恢复规划
-          changeFSMExecState(GEN_NEW_TRAJ, "TF_RECOVERED");
+          changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::SafetyRecover, "TF_RECOVERED");
         }
         else if (emergency_expired && stopped)
         {
@@ -3700,7 +3742,7 @@ namespace scan_planner
         //   碰撞/TF 等原有急停仍遵守 fail_safe。
         const bool fallback_retry = fallback_stop_recovery_;
         if ((enable_fail_safe_ || fallback_retry) && odom_vel_.norm() < 0.1)
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+          changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::SafetyRecover, "FSM");
         else if (emergency_expired && odom_vel_.norm() < 0.1)
         {
           // fail_safe=false，或规划器长期无法自恢复：到时间后按失败收尾，
@@ -3739,12 +3781,12 @@ namespace scan_planner
       current_wp_ = next_wp;
       if (planNextWaypoint())
       {
-        changeFSMExecState(GEN_NEW_TRAJ, "NEXT_WAYPOINT");
+        changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "NEXT_WAYPOINT");
         return;
       }
       current_wp_ = next_wp - 1;
       if (!replanFailureIsBenign(status_reason_)) replan_fail_count_++;
-      changeFSMExecState(GEN_NEW_TRAJ, "NEXT_WAYPOINT_FAIL");
+      changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "NEXT_WAYPOINT_FAIL");
       return;
     }
 
@@ -3765,7 +3807,7 @@ namespace scan_planner
                            static_cast<unsigned long long>(replan_rid_),
                            static_cast<int>(local_target_is_traj_end_),
                            static_cast<int>(isFinalTaskGoalActive()));
-      changeFSMExecState(GEN_NEW_TRAJ, "CLOSE_TO_GOAL_DEGENERATE");
+      changeFSMExecState(GEN_NEW_TRAJ, FsmTransitionCause::InternalProgress, "CLOSE_TO_GOAL_DEGENERATE");
       return;
     }
     if (final_close)
@@ -3797,7 +3839,7 @@ namespace scan_planner
       need_hover_stop_ = true;
       flag_escape_emergency_ = true;
       setStatusReason(ReplanFailure::MEMORY_ERROR);
-      changeFSMExecState(EMERGENCY_STOP, "MEMORY_ERROR");
+      changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "MEMORY_ERROR");
       return;
     }
 
@@ -3811,7 +3853,7 @@ namespace scan_planner
       need_hover_stop_ = true;
       flag_escape_emergency_ = true;
       setStatusReason(ReplanFailure::MAX_REPLAN_FAIL);
-      changeFSMExecState(EMERGENCY_STOP, "finishProcess");
+      changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "finishProcess");
     }
   }
 
@@ -4112,7 +4154,7 @@ namespace scan_planner
           if (ok)
           {
             safety_stop_requested_ = false;
-            changeFSMExecState(EXEC_TRAJ, "SAFETY");
+            changeFSMExecState(EXEC_TRAJ, FsmTransitionCause::InternalProgress, "SAFETY");
             return;
           }
           if (ttc < emergency_time_)
@@ -4122,10 +4164,10 @@ namespace scan_planner
                         ttc);
             callEmergencyStop(odom_pos_);
             flag_escape_emergency_ = false;
-            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+            changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "SAFETY");
             return;
           }
-          changeFSMExecState(REPLAN_TRAJ, "SAFETY");
+          changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "SAFETY");
           return;
         }
         // 重规划优先：先置重规划请求；GEN/REPLAN 中已有规划在跑，不重复触发。
@@ -4728,7 +4770,7 @@ namespace scan_planner
         callEmergencyStop(odom_pos_);
         flag_escape_emergency_ = false;
         setStatusReason(ReplanFailure::EMERGENCY_TF_TIMEOUT);
-        changeFSMExecState(EMERGENCY_STOP, "TF_TIMEOUT");
+        changeFSMExecState(EMERGENCY_STOP, FsmTransitionCause::SafetyEnter, "TF_TIMEOUT");
       }
       // TF 拿不到时，本 tick 的 end_pt_/mission_goal_pt_ 已经不可信：
       //   立即让 target_valid 失效并清掉控制器确认，避免在宽限期内消费旧确认。
@@ -4766,7 +4808,7 @@ namespace scan_planner
       // 参考系跳变：旧目标/旧轨迹的控制器确认与等待一并作废
       resetControllerArrival();
       tf_jump_replan_pending_ = true;
-      changeFSMExecState(REPLAN_TRAJ, "TF_CHANGED");
+      changeFSMExecState(REPLAN_TRAJ, FsmTransitionCause::InternalProgress, "TF_CHANGED");
     }
     return true;
   }

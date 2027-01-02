@@ -70,6 +70,25 @@ using std::vector;
 
 namespace scan_planner
 {
+  // FSM 内部状态切换的结构化原因。
+  //   与日志文本解耦：日志字符串只用于诊断，不能参与状态/任务判断。
+  //   任务状态上报依据任务事件，FSM 转换原因用于稳定相位确认、日志和后续扩展。
+  enum class FsmTransitionCause
+  {
+    Startup,          // 初始化完成，开始等待目标
+    TargetStart,      // 新目标/新路径被正式接管
+    InternalProgress, // 规划/执行阶段内部推进
+    Pause,            // 外部 /mission/control=pause
+    Resume,           // 外部 /mission/control=resume 及恢复后的后续转换
+    CancelStart,      // 外部 cancel 开始清理
+    CancelDone,       // cancel 清理完成，回到等待目标
+    GoalDone,         // 正常到达并完成清理
+    FailureDone,      // 任务失败并完成清理
+    WaitRebuild,      // 任务仍在，等待目标/轨迹重建
+    SafetyEnter,      // 安全/内存/兜底原因进入急停
+    SafetyRecover,    // 从急停或安全状态恢复
+    Fatal             // 致命错误后的收尾转换
+  };
 
   class SCANReplanFSM
   {
@@ -478,8 +497,10 @@ namespace scan_planner
     bool fallbackFinalApproachActive() const;
 
     // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志。
+    //   cause 是结构化原因，detail 仅用于保留诊断上下文。
     //   只有真正的状态切换会重置各状态入口语义；同状态调用不再累计重试次数。
-    void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);
+    void changeFSMExecState(FSM_EXEC_STATE new_state, FsmTransitionCause cause,
+                            const string &detail = "");
     // 开始一轮新的局部轨迹生成上下文：归还 guide 的首次尝试机会。
     void resetGuideAttemptForNewPlanningContext(const char *reason);
     // GEN_NEW_TRAJ 的初值策略：本上下文第一次调用返回 kGuide，之后返回 kRandom。
