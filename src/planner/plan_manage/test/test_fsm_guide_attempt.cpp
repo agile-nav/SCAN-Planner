@@ -97,7 +97,8 @@ public:
   }
   static void changeStateToGen(SCANReplanFSM &fsm, std::string trigger)
   {
-    fsm.changeFSMExecState(SCANReplanFSM::GEN_NEW_TRAJ, trigger);
+    fsm.changeFSMExecState(SCANReplanFSM::GEN_NEW_TRAJ,
+                           FsmTransitionCause::InternalProgress, trigger);
   }
 
   // 最终目标上下文测试辅助：构造 mode3 参考系目标、设置权威目标点与快照。
@@ -188,11 +189,13 @@ public:
   }
   static void changeStateToExec(SCANReplanFSM &fsm)
   {
-    fsm.changeFSMExecState(SCANReplanFSM::EXEC_TRAJ, "test_exec");
+    fsm.changeFSMExecState(SCANReplanFSM::EXEC_TRAJ,
+                           FsmTransitionCause::InternalProgress, "test_exec");
   }
   static void changeStateToReplan(SCANReplanFSM &fsm)
   {
-    fsm.changeFSMExecState(SCANReplanFSM::REPLAN_TRAJ, "test_replan");
+    fsm.changeFSMExecState(SCANReplanFSM::REPLAN_TRAJ,
+                           FsmTransitionCause::InternalProgress, "test_replan");
   }
   static void refreshFinalGoalContext(SCANReplanFSM &fsm)
   {

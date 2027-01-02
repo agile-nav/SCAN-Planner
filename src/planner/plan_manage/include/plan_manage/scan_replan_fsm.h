@@ -70,6 +70,25 @@ using std::vector;
 
 namespace scan_planner
 {
+  // FSM 内部状态切换的结构化原因。
+  //   与日志文本解耦：日志字符串只用于诊断，不能参与状态/任务判断。
+  //   任务状态上报依据任务事件，FSM 转换原因用于稳定相位确认、日志和后续扩展。
+  enum class FsmTransitionCause
+  {
+    Startup,          // 初始化完成，开始等待目标
+    TargetStart,      // 新目标/新路径被正式接管
+    InternalProgress, // 规划/执行阶段内部推进
+    Pause,            // 外部 /mission/control=pause
+    Resume,           // 外部 /mission/control=resume 及恢复后的后续转换
+    CancelStart,      // 外部 cancel 开始清理
+    CancelDone,       // cancel 清理完成，回到等待目标
+    GoalDone,         // 正常到达并完成清理
+    FailureDone,      // 任务失败并完成清理
+    WaitRebuild,      // 任务仍在，等待目标/轨迹重建
+    SafetyEnter,      // 安全/内存/兜底原因进入急停
+    SafetyRecover,    // 从急停或安全状态恢复
+    Fatal             // 致命错误后的收尾转换
+  };
 
   class SCANReplanFSM
   {
@@ -296,7 +315,8 @@ namespace scan_planner
     //   end_pt_ 会被 adjustGlobalTargetIfOccupied / 局部目标逻辑改写；
     //   FinalGoal 只发送 mission_goal_pt_（截断后为实际可达终点）。
     Eigen::Vector3d mission_goal_pt_{Eigen::Vector3d::Zero()};
-    // 控制器确认后已发布 goal_reached（锁存，直到收到新目标）
+    // 控制器到达确认已通过校验（内部信号，用于触发任务收尾；
+    //   对外 goal_reached 由任务状态跟踪器在收尾事件时发布）
     bool status_is_stop_{false};
     // 是否已有"上一次目标点"，用于重复路径去重
     bool status_goal_valid_{false};
@@ -326,10 +346,9 @@ namespace scan_planner
     rclcpp::Time status_problem_since_{0, 0, RCL_ROS_TIME};
     // 上一次发布的状态（用于状态切换时立即上报）
     std::string status_last_state_;
-    // 单发事件（goal_reached/failed/cancel）已成功发布、尚未成功补发 idle。
-    //   正常情况下任务清理完成后立即补发 idle 并清零；补发失败时作为下一次
-    //   非 idle/error 状态发布前的兜底，保证观察到的状态序列仍然是 event -> idle。
-    bool status_idle_required_{false};
+    // 唯一的任务状态来源：所有上报状态都由任务事件更新，
+    //   待发布帧（单发事件、idle、稳定状态切换）由 tracker 内部排队。
+    TaskStatusTracker task_status_tracker_;
     // 当前状态从何时开始（用于 JSON 的 state_since_s；状态切换时更新）
     rclcpp::Time status_state_since_{0, 0, RCL_ROS_TIME};
     // 逻辑任务号：只有"新目标/新路径被真正接管"时 +1；pause→resume 同一任务不增加。
@@ -353,12 +372,6 @@ namespace scan_planner
     bool status_fatal_{false};
     // 置位时刻（供 diagnostics 输出持续时长）
     rclcpp::Time status_fatal_since_{0, 0, RCL_ROS_TIME};
-    // 【单发事件】本任务已判定"失败终结"，由 abandonMission() **立即发布**
-    //   一帧 failed；清理完成后紧接着补发 idle（发布失败则下一拍补发）。
-    bool status_task_failed_{false};
-    // 【单发事件】本任务已按 /mission/control=cancel 清理并结束；
-    //   立即发布一帧 cancel，成功后清除并紧接着补发 idle（发布失败则下一拍补发）。
-    bool status_task_canceled_{false};
     // 门控状态名（可配置；下游若需兼容旧的 stopped，可把 disabled 配成 stopped）
     std::string status_name_disabled_{"disabled"};
     std::string status_name_paused_{"pause"};
@@ -478,8 +491,10 @@ namespace scan_planner
     bool fallbackFinalApproachActive() const;
 
     // 切换状态（例如从 GEN_NEW_TRAJ 切到 EXEC_TRAJ），并打印日志。
+    //   cause 是结构化原因，detail 仅用于保留诊断上下文。
     //   只有真正的状态切换会重置各状态入口语义；同状态调用不再累计重试次数。
-    void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);
+    void changeFSMExecState(FSM_EXEC_STATE new_state, FsmTransitionCause cause,
+                            const string &detail = "");
     // 开始一轮新的局部轨迹生成上下文：归还 guide 的首次尝试机会。
     void resetGuideAttemptForNewPlanningContext(const char *reason);
     // GEN_NEW_TRAJ 的初值策略：本上下文第一次调用返回 kGuide，之后返回 kRandom。
@@ -575,26 +590,27 @@ namespace scan_planner
     bool pushStartPtOutOfInflation();
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
     void updateLocalTrajTimeFreeze();
-    // 收到新目标时调用：进入 running 并清掉 goal_reached/确认状态
+    // 收到新目标时调用：接管任务并产生 TargetStarted 任务事件
     void armPlannerStatus();
-    // 每个 tick 刷新最终目标上下文、校验控制器到达确认并用心跳周期重发状态
+    // 每个 tick 刷新上下文字段、校验控制器到达确认，并发布待发帧/稳定心跳
     void updatePlannerStatus();
     void motionEnabledCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     // 当前段已到达局部目标：推进航点或结束本段
     void completeCurrentSegment(const char *reason);
     // 把 local_data_ 里的当前轨迹打包发布；final_segment 表示该轨迹是否最终段。
     void publishCurrentTrajectory(bool final_segment = false);
-    // 向 /local_planner/status 发布状态（空串不发布）。
-    //   单发事件后若 idle 尚未补发，则任意非 idle/error 状态发布前先补一帧 idle；
-    //   正常情况下清理路径会立即补发，这里只作为补发失败时的兜底。
-    void publishPlannerStatus(const std::string &state);
-    // 实际发布一帧状态；不处理单发事件后的 idle 兜底（由 publishPlannerStatus 调度）。
-    void publishPlannerStatusFrame(const std::string &state);
-    // 单发事件清理完成后立即补发 idle；发布失败保留 status_idle_required_ 供后续兜底。
-    void publishIdleAfterSingleShot();
+    // 任务事件入口：更新任务状态跟踪器，并立即尝试发布它产生的帧。
+    void postTaskStatusEvent(TaskStatusEvent event);
+    // 依次发布跟踪器排队的帧；空闲心跳必须等队列为空后再发。
+    void flushTaskStatusFrames();
+    // 队列清空后按稳定状态和心跳周期决定是否重发当前状态。
+    void publishTaskStatusHeartbeatIfNeeded(const rclcpp::Time &now);
+    // 状态名映射（pause 名称可由参数覆盖）。
+    std::string taskStatusReportName(TaskState state) const;
+    // 实际发布一帧状态（只允许由任务状态跟踪器/心跳逻辑调用）。
+    void publishTaskStatusFrame(const std::string &state);
     // 同上，但把内存分配失败挡在 FSM 之外（fatal 期间堆可能仍不可用）。
-    //   返回 false = 这一帧没发出去，调用方据此保留单发标记以便下一拍补发。
-    bool publishPlannerStatusSafe(const std::string &state);
+    bool publishTaskStatusFrameSafe(const std::string &state);
     // 把门控（未使能/暂停/error 锁存）施加到状态名上。
     //   发布与"是否算状态切换"两处必须用同一个函数，否则会出现
     //   "比较用原始值、存储用门控值"导致每拍都判定为切换并重复发布。
@@ -610,7 +626,7 @@ namespace scan_planner
     std::string buildDiagnosticsJson();
     std::string buildFailureCountsJson() const;
     void logRunSummary(const char *event);
-    // “如果没有门控，本该报什么状态”（只读、无副作用），供 JSON 的 inner 字段使用
+    // 旧版 inner 诊断字段：只用于 JSON 展示，不参与任何任务状态迁移。
     std::string statusInnerState() const;
     // 距 stamp 过去的秒数；未置位（0）时返回 0
     double ageSince(const rclcpp::Time &stamp) const;

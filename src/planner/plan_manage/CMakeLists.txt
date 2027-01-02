@@ -195,6 +195,8 @@ if(BUILD_TESTING)
   add_launch_test(test/test_planner_fallback_stop.py TIMEOUT 35)
   add_launch_test(test/test_planner_mission_control.py TIMEOUT 35)
   add_launch_test(test/test_planner_motion_enable.py TIMEOUT 35)
+  add_launch_test(test/test_planner_idle_control.py TIMEOUT 30)
+  add_launch_test(test/test_planner_motion_command_contract.py TIMEOUT 50)
   add_launch_test(test/test_speed_limit_runtime.py TIMEOUT 25)
 
 endif()

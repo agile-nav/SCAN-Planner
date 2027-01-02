@@ -1,19 +1,19 @@
 #ifndef PLAN_MANAGE_TASK_STATUS_H
 #define PLAN_MANAGE_TASK_STATUS_H
 
+#include <deque>
 #include <string>
 
 namespace scan_planner
 {
 // /local_planner/status 的"任务生命周期"状态。
-//   · 只由事件驱动迁移，不做任何时间推断；
+//   · 只由任务事件驱动迁移，不做时间推断，也不在每拍根据分散标志重新计算；
 //   · 能自恢复的故障（碰撞急停 / TF 短暂缺失 / 目标降级……）**不**升级成这里的状态，
-//     只体现为 running + JSON 的 problem:true；
-//   · 判定顺序集中在 computeTaskState()，本文件是纯函数，可直接单测。
+//     只体现为 running + JSON 的 problem:true。
 enum class TaskState
 {
-  Idle,        // 无任务 / 已到达（goal_reached 之后）
-  Running,     // 有目标、未到达、未失败
+  Idle,        // 无任务 / 任务结束并清理完成
+  Running,     // 有任务、未暂停、未到达、未失败
   GoalReached, // 到达（单发一帧）
   Paused,      // 外部 pause 挂起（且确有任务）
   Failed,      // 任务终结且未成功（单发一帧）
@@ -53,57 +53,135 @@ inline bool taskStateIsSingleShot(TaskState state)
          state == TaskState::Canceled;
 }
 
-// updatePlannerStatus() 的全部输入。
-//   控制器确认的有效性由 FSM 校验后算成布尔量，
-//   这里只回答"同一时刻该报哪个状态"，因此是纯函数、可单测。
-struct TaskStatusInput
+// 会改变任务生命周期的任务事件。
+//   稳定状态可以由事件直接得到；goal/failed/cancel 的输出包含"单发帧 + idle"两帧。
+enum class TaskStatusEvent
 {
-  // 进程内终态（连停车轨迹都分配失败）
-  bool fatal = false;
-  // /mission/control = pause
-  bool externally_stopped = false;
-  // 确有任务目标（status_have_goal_）
-  bool has_task = false;
-  // 已判定"任务失败终结"、等待上报（单发）
-  bool task_failed = false;
-  // 已判定"任务被 cancel 终止"、等待上报（单发）
-  bool task_canceled = false;
-  // goal_reached 已经发过一次（status_is_stop_）
-  bool reached = false;
-  // 目标已换算到 world 系（status_target_valid_）
-  bool target_valid = false;
-  // 控制器已确认最终到达（GoalArrival 的 goal_id/traj_id 校验通过）
-  bool arrival_confirmed = false;
+  TargetStarted,   // 目标/路径被正式接管
+  PauseEntered,    // 外部暂停被接受
+  ResumeEntered,   // 外部恢复被接受
+  GoalCompleted,   // 到达并清理完成
+  CancelCompleted, // 取消并清理完成
+  MissionFailed,   // 任务失败并清理完成
+  Fatal            // 致命错误（终态）
 };
 
-// 判定顺序（命中即返回）：
-//   ① error   进程内终态
-//   ② failed   单发失败事件：必须先于一切稳定态。failed 一定 has_task==false，
-//               与 paused 互斥；若排在"无任务 pause"之后会被吞成 idle。
-//   ③ canceled 单发取消事件：cancel 清理任务后仍必须先上报 cancel，再补发 idle。
-//   ④ paused   外部暂停，且确有任务；无任务的 pause 维持 idle（任务还没开始）
-//   ⑤ idle     无任务目标
-//   ⑥ idle     已到达（goal_reached 已发过一次）
-//   ⑦ running  目标尚未换算到 world 系（mode3 刚收到路径、参考 TF 未就绪）
-//   ⑧ goal_reached / running  控制器确认最终到达（未确认时保持 running）
-inline TaskState computeTaskState(const TaskStatusInput &in)
+// 任务状态跟踪器。
+//   · state() 保存事件的最终稳定状态（单发事件之后是 Idle）；
+//   · 事件产生待发布帧队列；goal/failed/cancel 依次产生"事件帧 + idle"；
+//   · 只有帧发布成功后才从队列移除，发布失败由下一拍重试；
+//   · 心跳只在队列为空时按当前稳定状态发布；
+//   · Fatal 清空所有待发布帧并只保留 error，error 后不再接受任何事件。
+//   · 事件由操作/FSM 终态转换产生，状态判断不读取任何外部标志。
+class TaskStatusTracker
 {
-  if (in.fatal)
-    return TaskState::Error;
-  if (in.task_failed)
-    return TaskState::Failed;
-  if (in.task_canceled)
-    return TaskState::Canceled;
-  if (in.externally_stopped)
-    return in.has_task ? TaskState::Paused : TaskState::Idle;
-  if (!in.has_task)
-    return TaskState::Idle;
-  if (in.reached)
-    return TaskState::Idle;
-  if (!in.target_valid)
-    return TaskState::Running;
-  return in.arrival_confirmed ? TaskState::GoalReached : TaskState::Running;
-}
+public:
+  TaskState state() const { return state_; }
+
+  // 是否存在可控制的活动任务。
+  bool hasActiveTask() const
+  {
+    return state_ == TaskState::Running || state_ == TaskState::Paused;
+  }
+
+  bool hasPendingFrame() const
+  {
+    return error_frame_pending_ || !pending_frames_.empty();
+  }
+
+  TaskState nextPendingFrame() const
+  {
+    if (error_frame_pending_)
+      return TaskState::Error;
+    return pending_frames_.front();
+  }
+
+  // 一帧已成功发布：从待发布队列中消费。
+  void onFramePublished()
+  {
+    if (error_frame_pending_)
+    {
+      error_frame_pending_ = false;
+      return;
+    }
+    if (!pending_frames_.empty())
+      pending_frames_.pop_front();
+  }
+
+  void post(TaskStatusEvent event)
+  {
+    switch (event)
+    {
+    case TaskStatusEvent::Fatal:
+      // error 优先级最高：中断尚未完成的单发/idle 序列，直接进入终态。
+      //   使用独立布尔帧而不是向 deque push，避免致命内存错误路径再次分配。
+      if (state_ == TaskState::Error)
+        return;
+      state_ = TaskState::Error;
+      pending_frames_.clear();
+      error_frame_pending_ = true;
+      return;
+
+    case TaskStatusEvent::TargetStarted:
+      if (state_ == TaskState::Idle)
+      {
+        state_ = TaskState::Running;
+        pending_frames_.push_back(TaskState::Running);
+      }
+      // 已在 running 时是新目标/重新规划：稳定状态不变，不额外发帧；
+      // 暂停期间目标被接管也不能改变 pause 语义。
+      return;
+
+    case TaskStatusEvent::PauseEntered:
+      if (state_ == TaskState::Running)
+      {
+        state_ = TaskState::Paused;
+        pending_frames_.push_back(TaskState::Paused);
+      }
+      return;
+
+    case TaskStatusEvent::ResumeEntered:
+      if (state_ == TaskState::Paused)
+      {
+        state_ = TaskState::Running;
+        pending_frames_.push_back(TaskState::Running);
+      }
+      return;
+
+    case TaskStatusEvent::GoalCompleted:
+      if (state_ == TaskState::Running)
+      {
+        state_ = TaskState::Idle;
+        pending_frames_.push_back(TaskState::GoalReached);
+        pending_frames_.push_back(TaskState::Idle);
+      }
+      return;
+
+    case TaskStatusEvent::CancelCompleted:
+      if (state_ == TaskState::Running || state_ == TaskState::Paused)
+      {
+        state_ = TaskState::Idle;
+        pending_frames_.push_back(TaskState::Canceled);
+        pending_frames_.push_back(TaskState::Idle);
+      }
+      return;
+
+    case TaskStatusEvent::MissionFailed:
+      if (state_ == TaskState::Running || state_ == TaskState::Paused)
+      {
+        state_ = TaskState::Idle;
+        pending_frames_.push_back(TaskState::Failed);
+        pending_frames_.push_back(TaskState::Idle);
+      }
+      return;
+    }
+  }
+
+private:
+  TaskState state_{TaskState::Idle};
+  std::deque<TaskState> pending_frames_;
+  bool error_frame_pending_{false};
+};
 
 // "有问题但可自恢复"的判定：只用于 JSON 的 problem / problem_since_s 字段，
 //   **不参与**状态判定（能自恢复的故障不该升级成 failed/error）。任一成立即为 true：
