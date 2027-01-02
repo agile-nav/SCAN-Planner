@@ -2448,11 +2448,14 @@ namespace scan_planner
     //   · 只有 running 可以 pause，只有 pause 可以 resume，两者都可以 cancel。
     //   缓存但尚未接管的目标不构成活动任务。
     const TaskState lifecycle = task_status_tracker_.state();
-    const bool active_task = task_status_tracker_.hasActiveTask();
+    // 到达已确认但 FSM 还没完成清理的极短窗口内，任务仍不允许再被外部控制；
+    //   这与历史行为一致：控制命令只在"任务仍可操作"时生效。
+    const bool active_task =
+        task_status_tracker_.hasActiveTask() && !status_is_stop_;
 
     if (msg->data == "pause")
     {
-      if (lifecycle == TaskState::Running && !externally_stopped_)
+      if (active_task && lifecycle == TaskState::Running && !externally_stopped_)
         applyPauseCommand();
       else if (!active_task)
         logMissionControlIgnored(msg->data, "no_active_task");
@@ -2461,7 +2464,7 @@ namespace scan_planner
     }
     else if (msg->data == "resume")
     {
-      if (lifecycle == TaskState::Paused && externally_stopped_)
+      if (active_task && lifecycle == TaskState::Paused && externally_stopped_)
         applyResumeCommand();
       else if (!active_task)
         logMissionControlIgnored(msg->data, "no_active_task");
