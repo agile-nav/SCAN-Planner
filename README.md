@@ -106,9 +106,9 @@ ros2 topic pub --once /mission/control std_msgs/msg/String "{data: cancel}"
 
 `/mission/control` 只由 FSM 订阅。控制器只执行 `planning/bspline` 上的最新轨迹。各命令语义：
 
-- `pause`：保留当前任务上下文，FSM 切换到急停状态，并通过急停处理的前半段下发静止急停轨迹；状态上报为 `pause`。
-- `resume`：解除暂停门控，FSM 切回 `GEN_NEW_TRAJ`，从当前 odom 位置重新规划；状态上报恢复为 `running`。
-- `cancel`：先通过急停前半段下发静止轨迹，再清除当前任务、全局路径、局部轨迹等状态并切到 `WAIT_TARGET`；状态上报一帧 `cancel` 后回落 `idle`。这条停车 B 样条带 `clear_trajectory=true`：控制器收到后不执行该轨迹，而是清除当前轨迹并进入 `no_traj`，等待新轨迹。
+- `pause`：仅在存在活动任务且尚未暂停时生效。保留当前任务上下文，FSM 切换到急停状态，并通过急停处理的前半段下发静止急停轨迹；状态上报为 `pause`。
+- `resume`：仅在暂停且存在活动任务时生效。解除暂停门控，FSM 切回 `GEN_NEW_TRAJ`，从当前 odom 位置重新规划；状态上报恢复为 `running`。
+- `cancel`：仅在存在活动任务（`running` 或 `pause`）时生效；`idle` 等状态下会被忽略。先通过急停前半段下发静止轨迹，再清除当前任务、全局路径、局部轨迹等状态并切到 `WAIT_TARGET`；状态上报一帧 `cancel`，清理完成后立即补发 `idle`。这条停车 B 样条带 `clear_trajectory=true`：控制器收到后不执行该轨迹，而是清除当前轨迹并进入 `no_traj`，等待新轨迹。
 
 ## 日志与排查
 
@@ -128,7 +128,7 @@ ros2 topic echo /local_planner/status
 ros2 topic echo /local_planner/diagnostics
 ```
 
-`/local_planner/status` 面向任务状态（idle/running/goal_reached/pause/failed/cancel/error）；`/local_planner/diagnostics` 每秒发布计数器、失败原因分布和规划耗时。
+`/local_planner/status` 面向任务状态（idle/running/goal_reached/pause/failed/cancel/error）；`goal_reached`、`failed`、`cancel` 为单发事件，上报一帧后立即补发 `idle`，下一条非 `error` 状态不会跳过 `idle`。`/local_planner/diagnostics` 每秒发布计数器、失败原因分布和规划耗时。
 
 ## 配置与机型档案
 
