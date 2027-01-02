@@ -634,8 +634,6 @@ namespace scan_planner
     void setStatusReason(ReplanFailure r);
     // 任务控制回调：pause / resume / cancel
     void missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
-    // 统一记录被忽略的任务控制命令（限频），不改变控制逻辑。
-    void logMissionControlIgnored(const std::string &cmd, const char *reason);
     // 外部 pause：切到急停状态并用急停前半段下发静止轨迹，保留当前任务上下文
     void applyPauseCommand();
     // 外部 resume：解除暂停门控，切到 GEN_NEW_TRAJ 从当前 odom 重规划

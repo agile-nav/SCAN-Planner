@@ -2420,15 +2420,9 @@ namespace scan_planner
       status_reasons_.push_back(r);
   }
 
-  // 统一记录被忽略的任务控制命令。使用同一个日志点统一限频，避免重复命令刷屏。
-  void SCANReplanFSM::logMissionControlIgnored(const std::string &cmd, const char *reason)
-  {
-    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-                         "[fsm] event=mission_control_ignored reason=%s cmd=%s",
-                         reason, cmd.c_str());
-  }
-
   // 任务控制回调：/mission/control → pause / resume / cancel
+  //   被忽略的命令统一输出 "event=mission_control_ignored reason=... cmd=..."。
+  //   每个命令分支独立限频，避免某个命令刚打日志就把其他命令的诊断压掉。
   void SCANReplanFSM::missionControlCallback(const std_msgs::msg::String::ConstSharedPtr &msg)
   {
     if (!msg)
@@ -2439,7 +2433,9 @@ namespace scan_planner
     //   而"必须重启节点"的终态不该再被外部控制改动。
     if (status_fatal_)
     {
-      logMissionControlIgnored(msg->data, "fatal");
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                           "[fsm] event=mission_control_ignored reason=fatal cmd=%s",
+                           msg->data.c_str());
       return;
     }
 
@@ -2457,19 +2453,25 @@ namespace scan_planner
     {
       if (active_task && lifecycle == TaskState::Running && !externally_stopped_)
         applyPauseCommand();
-      else if (!active_task)
-        logMissionControlIgnored(msg->data, "no_active_task");
       else
-        logMissionControlIgnored(msg->data, "already_paused");
+      {
+        const char *reason = active_task ? "already_paused" : "no_active_task";
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                             "[fsm] event=mission_control_ignored reason=%s cmd=%s",
+                             reason, msg->data.c_str());
+      }
     }
     else if (msg->data == "resume")
     {
       if (active_task && lifecycle == TaskState::Paused && externally_stopped_)
         applyResumeCommand();
-      else if (!active_task)
-        logMissionControlIgnored(msg->data, "no_active_task");
       else
-        logMissionControlIgnored(msg->data, "not_paused");
+      {
+        const char *reason = active_task ? "not_paused" : "no_active_task";
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                             "[fsm] event=mission_control_ignored reason=%s cmd=%s",
+                             reason, msg->data.c_str());
+      }
     }
     else if (msg->data == "cancel")
     {
@@ -2478,11 +2480,14 @@ namespace scan_planner
       if (active_task)
         applyCancelCommand();
       else
-        logMissionControlIgnored(msg->data, "no_active_task");
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                             "[fsm] event=mission_control_ignored reason=no_active_task cmd=cancel");
     }
     else
     {
-      logMissionControlIgnored(msg->data, "unknown_command");
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                           "[fsm] event=mission_control_ignored reason=unknown_command cmd=%s",
+                           msg->data.c_str());
     }
   }
 
